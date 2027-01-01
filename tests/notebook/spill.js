@@ -20,11 +20,11 @@ async (suspend) => {
     // Each uncompressed column alone exceeds the 8 MB that the desk keeps resident.
     const ids = []
     for (const id of [1, 2]) {
-      const { table } = await ask({ Run: { id, text: `select range + ${id} as n from range(1200000)` } }, 'Done')
+      const { table } = await ask({ Run: { id, text: `select range + ${id} as n from range(1200000)`, effect: 'Reads' } }, 'Done')
       if (!table.result || table.rows !== 1200000) throw new Error(JSON.stringify(table))
       ids.push(table.result)
     }
-    await ask({ Run: { id: 3, text: 'select 42' } }, 'Done')
+    await ask({ Run: { id: 3, text: 'select 42', effect: 'Reads' } }, 'Done')
     for (const [i, result] of ids.entries()) {
       const span = { result, view_id: 0, row: 1199616, column: 0 }
       await ask({ Rows: { spans: [span] } }, 'Rows')

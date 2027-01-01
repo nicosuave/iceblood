@@ -1,0 +1,210 @@
+/// What several pools of one process share, so that statements which run beside each other don't read the same bytes twice.
+///
+/// A [[Pool]] belongs to one statement at a time: its progress, memory and cancellation are that statement's. Pools made with
+/// [[Pool.beside]] keep the bytes that they read in one place, and each says what it is fetching, as processes with shared memory do
+/// for each other (see disk.blood). Whoever wants such bytes too waits for them.
+namespace objstore
+
+/// Bytes `off..off + len` that pool `who` is fetching.
+@derive(Copy)
+priv struct Fetching {
+    priv off: u64,
+    priv len: u64,
+    priv who: u64,
+}
+
+priv struct Company {
+    priv coming: Map<str, Vec<Fetching>> = Map.new(),
+    priv pools: u64 = 1,
+    /// Those that run a statement.
+    priv busy: Vec<u64> = [],
+    /// The bytes of decompressed pages that each keeps.
+    priv pages: Map<u64, u64> = Map.new(),
+}
+
+/// The caches of a pool, for another one: see [[Pool.beside]].
+pub linear struct Caches {
+    priv ends: Cache,
+    priv data: Cache,
+}
+
+/// The same bytes for a pool with the same grants.
+fn Cache.again(c: Cache, move disk: Vec<Disk>, own: StoreConfig) -> Cache {
+    let me: u64 = c.company.with(|m: Mutex<Company>| -> u64 { m.with(|mut x: Company| -> u64 { x.pools += 1; x.pools }) })
+    Cache {
+        state: c.state.share(), cap: c.cap.share(), company: c.company.share(), me: me, disk: move disk,
+        claims: std.sync.Mutex.new<Claims>(Claims.of(own)), asked: std.sync.Mutex.new<Asked>(new_asked()),
+    }
+}
+
+pub fn Pool.caches(p: Pool) -> Caches { Caches { ends: p.cache.again(Vec.new_linear<Disk>(), p.cfg), data: p.data.again(Vec.new_linear<Disk>(), p.cfg) } }
+
+pub fn Caches.close(move c: Caches) needs { std.sys.Fs } {
+    let Caches { ends, data } = move c
+    ends.close()
+    data.close()
+}
+
+/// A pool for statements that run beside those of the pool with `caches`. It should be closed when that pool gets other grants.
+/// Without a cache there is nothing to share.
+pub fn Pool.beside(config: StoreConfig, workers: u64, caches: Caches) -> Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { StoreError } requires workers > 0 {
+    if config.cache_bytes == 0 { return Pool.open(config, workers)? }
+    let p: Pool = open_over(config, workers, caches.ends.again(disk_for(config, "ends"), config), caches.data.again(disk_for(config, "data"), config))?
+    p.pages[0].set_limit(config.cache_bytes / SIDE_PART)
+    p
+}
+
+/// The part of the cache that the decompressed pages of each pool but the first may take. What one keeps while it has nothing to do,
+/// nobody makes it give back.
+priv const SIDE_PART: u64 = 8
+
+fn Cache.in_company<R>(c: Cache, body: |mut Company| -> R from {}) -> R { c.company.with(|m: Mutex<Company>| -> R { m.with(body) }) }
+
+/// Notes that this pool keeps `bytes` of pages, and returns what the others do.
+fn Cache.pages_of_others(c: Cache, bytes: u64) -> u64 {
+    c.in_company(|mut x: Company| -> u64 {
+        if x.pools == 1 { return 0 }
+        x.pages.insert(c.me, bytes)
+        let all: u64 = 0
+        for n in x.pages.values_view() { all += n }
+        all - bytes
+    })
+}
+
+/// Whether this pool was made beside another.
+fn Cache.is_side(c: Cache) -> bool { c.me > 1 }
+
+/// Notes whether a statement runs on `p`, for those beside it. [[Pool.governed]] does so by itself.
+pub fn Pool.set_busy(p: Pool, now: bool) { p.data.set_busy(now) }
+
+/// Notes whether a statement runs on this pool.
+fn Cache.set_busy(c: Cache, now: bool) {
+    c.in_company(|mut x: Company| {
+        x.busy = [b for b in x.busy if b != c.me]
+        if now { x.busy.push(c.me) }
+    })
+}
+
+/// Whether another pool is fetching any of `wanted`, an object called `url` here.
+fn Cache.is_coming_here(c: Cache, url: str, wanted: Vec<Range>) -> bool {
+    c.in_company(|mut x: Company| -> bool { claimed_by_others(x, c.me, url, wanted) })
+}
+
+priv fn claimed_by_others(x: Company, me: u64, url: str, wanted: Vec<Range>) -> bool {
+    let .Some(all) = x.coming.get_view(url) else { return false }
+    all.any(|k: Fetching| -> bool { k.who != me && wanted.any(|r: Range| -> bool { k.off < r.off + r.len && r.off < k.off + k.len }) })
+}
+
+/// Says that this pool fetches `at` now. False if another said so for a part of it first.
+fn Cache.claim_here(c: Cache, url: str, at: ReadPlan) -> bool {
+    // What the cache has no room for, nobody should wait for.
+    if at.total > c.most() / 4 { return true }
+    let all: Vec<Range> = [Range { off: at.offs[i], len: at.lens[i] } for i in 0..at.offs.len()]
+    c.in_company(|mut x: Company| -> bool {
+        if x.pools == 1 { return true }
+        if claimed_by_others(x, c.me, url, all) { return false }
+        let now: Vec<Fetching> = x.coming.remove(url) ?? []
+        for r in all { now.push(Fetching { off: r.off, len: r.len, who: c.me }) }
+        x.coming.insert(url.clone(), move now)
+        true
+    })
+}
+
+/// All of an object, however long it is.
+priv const WHOLE: Range = Range { off: 0, len: std.u64.MAX }
+
+/// Says that this pool fetches `url`, or as much of its end as says what is in it, and will keep that here. False if another is
+/// at it, so that it's better to wait. For what never changes.
+pub fn Cache.claim_object(c: Cache, url: str) -> bool {
+    if is_local(url) { return true }
+    let key: str = c.key(url)
+    c.in_company(|mut x: Company| -> bool {
+        if x.pools == 1 { return true }
+        if claimed_by_others(x, c.me, key, [WHOLE]) { return false }
+        x.coming.push_entry(key.clone(), Fetching { off: WHOLE.off, len: WHOLE.len, who: c.me })
+        true
+    })
+}
+
+/// Takes back [[Cache.claim_object]].
+pub fn Cache.unclaim_object(c: Cache, url: str) { if !is_local(url) { c.unclaim_here(c.key(url), ReadPlan.identity(std.u64.MAX)) } }
+
+/// Takes back [[Cache.claim]] of what wasn't kept, for the pools beside this one.
+pub fn Cache.unclaim(c: Cache, url: str, at: ReadPlan) { if !is_local(url) { c.unclaim_here(c.key(url), at) } }
+
+/// How long to leave what another pool is fetching.
+priv const LEAVE_NS: u64 = 2_000_000
+
+/// Waits until no other pool is fetching any of `wanted`, which is `ranges[i]` of `urls[i]`. Whoever calls this holds no claim
+/// that it only takes back afterwards, except on what its own scans fetch, for which nobody waits here.
+fn Pool.await_others(p: Pool, urls: Vec<str>, ranges: Vec<Range>) needs { std.sys.Clock } {
+    for i in 0..urls.len() {
+        if is_local(urls[i]) { continue }
+        let key: str = p.cache.key(urls[i])
+        while !p.stopped() && !p.was_cancelled() && !p.is_told() && p.cache.is_coming_here(key, [ranges[i]]) { std.sys.Clock.sleep(std.time.nanos(LEAVE_NS)) }
+    }
+}
+
+/// Waits until no other pool is fetching any of `urls` as a whole, and says that this one fetches those that aren't there.
+/// Returns them, for [[Pool.unclaim_objects]].
+fn Pool.claim_objects(p: Pool, urls: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    p.await_others(urls, [WHOLE for _ in urls])
+    [u.clone() for u in urls if !p.cache.has(u) && p.cache.claim_object(u)]
+}
+
+/// Takes back [[Cache.claim_object]] of each.
+pub fn Pool.unclaim_objects(p: Pool, urls: Vec<str>) { for u in urls { p.cache.unclaim_object(u) } }
+
+/// Keeps `bytes`, which have come, if others may be waiting for them, and lets those go on. The statement that fetched them keeps
+/// them too once it is done with them, but until then it may itself wait for what one of the others fetches.
+fn Cache.publish_here(c: Cache, url: str, at: ReadPlan, bytes: [u8]) {
+    let (others, mine): (bool, bool) = c.in_company(|mut x: Company| -> (bool, bool) { (x.busy.any(|b: u64| -> bool { b != c.me }), x.coming.contains(url)) })
+    if !mine { return }
+    if others && at.total == bytes.len() { c.keep_shared(url, at, std.sync.Shared.new<Vec<u8>>(copy_of(bytes))) }
+    c.unclaim_here(url, at)
+}
+
+/// Takes back that this pool is fetching what `at` has of `url`.
+fn Cache.unclaim_here(c: Cache, url: str, at: ReadPlan) {
+    c.in_company(|mut x: Company| {
+        let .Some(all) = x.coming.remove(url) else { return }
+        let rest: Vec<Fetching> = [k for k in all if k.who != c.me || at.locate(k.off, k.len) is .None]
+        if rest.len() > 0 { x.coming.insert(url.clone(), move rest) }
+    })
+}
+
+/// Takes back all that it said so of.
+fn Cache.unclaim_all_here(c: Cache) {
+    c.in_company(|mut x: Company| {
+        if x.coming.len() == 0 { return }
+        let was: Map<str, Vec<Fetching>> = std.mem.replace(mut x.coming, Map.new())
+        for n in was.keys_view() {
+            let rest: Vec<Fetching> = [k for k in was.lookup(n) ?? [] if k.who != c.me]
+            if rest.len() > 0 { x.coming.insert(n.clone(), move rest) }
+        }
+    })
+}
+
+/// Leaves the company for good.
+fn Cache.leave(c: Cache) {
+    c.unclaim_all_here()
+    c.in_company(|mut x: Company| {
+        x.busy = [b for b in x.busy if b != c.me]
+        let _ = x.pages.remove(c.me)
+    })
+}
+
+/// Has operators of the statement that starts next gather only one part in `n` of what the limit leaves them, as others run beside it.
+/// The limit itself is for all that the process holds.
+pub fn Pool.among(p: Pool, n: u64) { p.gauge.among.store(std.num.max(n, 1), .Release) }
+
+/// Stops the statement of a pool whose thread is away from it: see [[Pool.stopper]].
+pub linear struct Stopper { priv told: Shared<Halt> }
+
+/// For a module with one thread, whose statements wait beside each other. While one does, the pool itself is out of reach.
+pub fn Pool.stopper(p: Pool) -> Stopper { Stopper { told: p.told.share() } }
+
+/// Ends the statement's waits with [[FAULT_STOPPED]], until [[Pool.resume]].
+pub fn Stopper.stop(s: Stopper) { s.told.with(|h: Halt| { h.cancelled.store(true, .Release); h.halted.store(true, .Release) }) }
+
+pub fn Stopper.close(move s: Stopper) { let Stopper { told } = move s; told.release() }

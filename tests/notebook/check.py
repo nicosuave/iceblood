@@ -34,8 +34,13 @@ class Engine:
 
     def hear(self, kind): return self.hear_with(kind)[0]
 
+    def start(self, id, text, effect=None):
+        """Asks for a run, as the window does once those that have to come first are over."""
+        reads = text.lstrip().lower().startswith(("select", "with", "from", "values"))
+        self.say("Run", id=id, text=text, effect=effect or ("Reads" if reads else "Changes"))
+
     def run(self, text, want="Done"):
-        self.say("Run", id=7, text=text)
+        self.start(7, text)
         reply, rows = self.hear_with(want)
         assert reply["id"] == 7, reply
         return filled(reply["table"], rows) if want == "Done" else reply
@@ -100,7 +105,7 @@ def large(e):
     same((q["what"], len(lines), lines[:2], lines[-1]), ("", 1501, ["r\ts", "1000\tn0"], "2499\tn499"))
     # Blocks come while a query runs, and long values are cut in them.
     long = e.run("select repeat('é', 1000) as s from range(20000)")["result"]
-    e.say("Run", id=8, text=SLOW)
+    e.start(8, SLOW)
     time.sleep(0.3)
     same(e.block(long, 0, 10240)[0][0], "é" * 256 + "…")
     e.say("Stop", id=8)
@@ -113,11 +118,55 @@ def large(e):
     assert e.hear("Rows")["what"]
 
 
+def beside(e):
+    """Queries go beside each other in the state that the session had when they started."""
+    e.run("set variable wanted = 41")
+    e.run("create temp table few as select range as n from range(3)")
+    e.run("create macro twice(x) as x * 2")
+    e.start(11, SLOW)
+    time.sleep(0.3)
+    if e.ready["lanes"] < 3:
+        e.say("Stop", id=11)
+        same(e.hear("Failed")["id"], 11)
+        return
+    for id in (12, 13):
+        e.start(id, "select getvariable('wanted') + 1, (select sum(n) from few), twice(4)")
+        reply, rows = e.hear_with("Done")
+        same((reply["id"], filled(reply["table"], rows)["cells"]), (id, ["42", "3", "8"]))
+    # A result of another lane is there for all questions, also while the first one is busy.
+    big = e.run("select range as n from range(50000)")["result"]
+    same(e.block(big, 0, 49_920)[0][-1], "49999")
+    # One that is stopped or fails leaves the others alone.
+    e.start(14, SLOW)
+    time.sleep(0.3)
+    e.say("Stop", id=14)
+    reply = e.hear("Failed")
+    same((reply["id"], "interrupted" in reply["what"]), (14, True))
+    e.run("select nope", want="Failed")
+    same(e.run("select 5")["cells"], ["5"])
+    e.say("Stop", id=11)
+    same(e.hear("Failed")["id"], 11)
+    # A setting goes past a query that runs, which doesn't see it.
+    e.start(16, "select getvariable('wanted') + 0 * max(x.range * y.range) from range(30000) x, range(30000) y")
+    e.start(17, "set variable wanted = 7", "Repeats")
+    same(e.hear("Done")["id"], 17)
+    reply, rows = e.hear_with("Done")
+    same((reply["id"], filled(reply["table"], rows)["cells"]), (16, ["41"]))
+    # What changes afterwards, they see.
+    e.run("set variable wanted = 1")
+    e.run("drop table few")
+    e.start(15, SLOW)
+    same(e.run("select getvariable('wanted')")["cells"], ["1"])
+    e.run("select * from few", want="Failed")
+    e.say("Stop", id=15)
+    same(e.hear("Failed")["id"], 15)
+
+
 def overfull(folder):
     """A client that keeps queueing commands while a query runs gets a definite end."""
     e = Engine(folder)
     try:
-        e.say("Run", id=1, text=SLOW)
+        e.start(1, SLOW, "Changes")  # where the session is, as the commands are
         try:
             e.p.stdin.write(b'{"Look":{"path":[]}}\n' * 4097)
             e.p.stdin.flush()
@@ -146,7 +195,7 @@ def no_reader(folder):
             if blocks:
                 e.say("Rows", spans=[dict(result=result, view_id=0, row=0, column=0)])
             else:
-                e.say("Run", id=1, text="select 1")
+                e.start(1, "select 1")
             same(e.p.wait(10), 1)
         finally:
             e.p.stdin.close()
@@ -175,6 +224,7 @@ def main():
         same((t["rows"], len(t["cells"]), t["cells"][-1]), (25000, 10000, "9999"))
         same(t["result"] > 0, True)
         large(e)
+        beside(e)
         # The app view filters a result from the outside, and its rows keep their order.
         by, place = "((range * 7919) % 100003)", '"row\'s place"'
         want = [str(r) for r in sorted(range(100000), key=lambda r: r * 7919 % 100003) if r >= 50000][:10000]
@@ -211,7 +261,7 @@ def main():
         e.say("Suggest", id=7, text="select * from t where ", at=22)
         assert "s" in e.hear("Suggested")["names"]
         # A run ends when it is told to, and the next isn't touched by that.
-        e.say("Run", id=8, text=SLOW)
+        e.start(8, SLOW)
         time.sleep(0.5)
         start = time.time()
         # A late stop for a previous cell must not mask this one.
@@ -226,7 +276,7 @@ def main():
         assert time.time() - start < 5, "a run took too long to stop"
         same(e.run("select 1 as a")["cells"], ["1"])
         # A window that is gone takes the engine with it, a running query too.
-        e.say("Run", id=9, text=SLOW)
+        e.start(9, SLOW)
         time.sleep(0.3)
         e.p.stdin.close()
         e.p.wait(10)
