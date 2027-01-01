@@ -72,10 +72,12 @@ priv enum YardJob {
 /// What a worker needs besides the program to go on with the rows of a batch at a join or spread.
 pub struct Parcel {
     priv branch: u64,
-    /// The instruction to go on from, the rows, and the pairs/elements that they have, or 0 if one worker must go through all of them.
+    /// The instruction to go on from, the rows, and about how many pairs/elements they have, or 0 if one worker must go through all of them.
     priv at: u64,
     priv n: u64,
     priv pairs: u64,
+    /// The pairs of a join parcel in more detail.
+    priv count: PairCount = PairCount { places: 0, pairs: 0, shares: 0 },
     /// The registers read from there on, cut off after `n` rows.
     priv regs: Vec<(u32, Reg)>,
     /// The columns of the scan that are fetched later on, with row `i` in place `i`.
@@ -456,11 +458,11 @@ priv fn copy_batch_cols(b: scan.Batch, names: [parquet.StrTable], cols: [u64], r
     }
 }
 
-/// Puts the batch at hand aside, which has `pairs` matches at join `j`, which is instruction `at`.
-pub fn Worker.put_aside(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], at: u64, j: u64, load: Load, n: u64, pairs: u64) {
+/// Puts the batch at hand aside, which has `count` matches at join `j`, which is instruction `at`.
+pub fn Worker.put_aside(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], at: u64, j: u64, load: Load, n: u64, count: PairCount) {
     let p: view Prog = cx.progs[w.branch]
     let out = Parcel {
-        branch: w.branch, at: at, n: n, pairs: if splits(p.joins[j].kind, p.ins[at].cond is .Some(_)) { pairs } else { 0 }, regs: [], names: [parquet.StrTable.gone() for _ in names], own: [parquet.StrTable.gone() for _ in w.own], bytes: 0,
+        branch: w.branch, at: at, n: n, pairs: if splits(p.joins[j].kind, p.ins[at].cond is .Some(_)) { count.pairs } else { 0 }, count: count, regs: [], names: [parquet.StrTable.gone() for _ in names], own: [parquet.StrTable.gone() for _ in w.own], bytes: 0,
         batch: scan.Batch { n: n, file: b.file, sel: [], ints: [[] for _ in b.ints], high: [[] for _ in b.ints], ids: [[] for _ in b.ints], has_nulls: Vec.filled<bool>(b.ints.len(), false), valid: [[] for _ in b.ints] },
         piece: w.piece,
     }
@@ -1269,47 +1271,54 @@ pub fn Context.clear_yard_with_spill(cx: Context, left: Vec<Parcel>, move done: 
     }, pour)
 }
 
+/// What the parcels of program `b` among `left` are cut into.
+priv fn yard_jobs(cx: Context, left: Vec<Parcel>, b: u64) -> Vec<YardJob> {
+    let total_spread: u64 = 0
+    let total_join: u64 = 0
+    for p in left {
+        if p.branch != b { continue }
+        if p.spread is .Some(_) { total_spread += p.pairs } else if p.pairs > 0 { total_join += p.pairs }
+    }
+    let lo: u64 = std.num.min(MIN_SPREAD_SHARE, SHARED_PAIRS)
+    let target: u64 = std.num.clamp(total_spread / std.num.max(cx.workers * 4, 1), lo, SHARED_PAIRS)
+    let join_lo: u64 = std.num.min(MIN_JOIN_SHARE, SHARED_PAIRS)
+    let join_target: u64 = std.num.clamp(total_join / std.num.max(cx.workers * 8, 1), join_lo, SHARED_PAIRS)
+    let jobs: Vec<YardJob> = []
+    for i in 0..left.len() {
+        if left[i].branch != b { continue }
+        if left[i].spread is .Some(_) {
+            build_spread_jobs(i, left[i], cx, cx.progs[b], target, mut jobs)
+            continue
+        }
+        if left[i].pairs == 0 {
+            if left[i].n >= 2 {
+                let slices: u64 = std.num.min(left[i].n, std.num.max(cx.workers * 8, 1))
+                for k in 0..slices {
+                    let r0: u64 = k * left[i].n / slices
+                    let r1: u64 = (k + 1) * left[i].n / slices
+                    if r0 < r1 { jobs.push(.Join { parcel: i, slice: .Rows { from: r0, to: r1 } }) }
+                }
+            } else {
+                jobs.push(.Join { parcel: i, slice: .Pairs(.None) })
+            }
+            continue
+        }
+        if left[i].pairs <= join_target {
+            jobs.push(.Join { parcel: i, slice: .Pairs(.None) })
+            continue
+        }
+        let size: u64 = left[i].count.share_size(join_target)
+        for k in 0..(left[i].count.places + size - 1) / size { jobs.push(.Join { parcel: i, slice: .Pairs(.Some((k * size, (k + 1) * size))) }) }
+    }
+    jobs
+}
+
 /// Runs what is `left` in a yard after a scan or table pass, with all workers.
 pub fn Context.clear_yard(cx: Context, left: Vec<Parcel>, move done: Vec<Worker>, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, sets: DistinctSets, outlet: Option<view Outlet>, spill: Option<view SpillOut> = .None) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
     let ws: Vec<Worker> = move done
     if left.len() == 0 || ws.any(|w: Worker| -> bool { w.error is .Some(_) }) { return ws }
     for b in 0..cx.progs.len() {
-        let total_spread: u64 = 0
-        let total_join: u64 = 0
-        for p in left {
-            if p.branch != b { continue }
-            if p.spread is .Some(_) { total_spread += p.pairs } else if p.pairs > 0 { total_join += p.pairs }
-        }
-        let lo: u64 = std.num.min(MIN_SPREAD_SHARE, SHARED_PAIRS)
-        let target: u64 = std.num.clamp(total_spread / std.num.max(cx.workers * 4, 1), lo, SHARED_PAIRS)
-        let join_lo: u64 = std.num.min(MIN_JOIN_SHARE, SHARED_PAIRS)
-        let join_target: u64 = std.num.clamp(total_join / std.num.max(cx.workers * 8, 1), join_lo, SHARED_PAIRS)
-        let jobs: Vec<YardJob> = []
-        for i in 0..left.len() {
-            if left[i].branch != b { continue }
-            if left[i].spread is .Some(_) {
-                build_spread_jobs(i, left[i], cx, cx.progs[b], target, mut jobs)
-                continue
-            }
-            if left[i].pairs == 0 {
-                if left[i].n >= 2 {
-                    let slices: u64 = std.num.min(left[i].n, std.num.max(cx.workers * 8, 1))
-                    for k in 0..slices {
-                        let r0: u64 = k * left[i].n / slices
-                        let r1: u64 = (k + 1) * left[i].n / slices
-                        if r0 < r1 { jobs.push(.Join { parcel: i, slice: .Rows { from: r0, to: r1 } }) }
-                    }
-                } else {
-                    jobs.push(.Join { parcel: i, slice: .Pairs(.None) })
-                }
-                continue
-            }
-            if left[i].pairs <= join_target {
-                jobs.push(.Join { parcel: i, slice: .Pairs(.None) })
-                continue
-            }
-            for k in 0..(left[i].pairs + join_target - 1) / join_target { jobs.push(.Join { parcel: i, slice: .Pairs(.Some((k * join_target, (k + 1) * join_target))) }) }
-        }
+        let jobs: Vec<YardJob> = yard_jobs(cx, left, b)
         if jobs.len() == 0 { continue }
         let (mine, rest): (Vec<Worker>, Vec<Worker>) = ([], [])
         for w in move ws { if w.branch == b { mine.push(move w) } else { rest.push(move w) } }

@@ -112,8 +112,19 @@ def step():
         c = C([x for x in cols if cols[x] in w] or ['']); return ('widen', f'alter table {t} alter column {c} type {w[cols[c]]}', {t: {**cols, c: w[cols[c]]}}) if c else ('none', None, {})
     if k < .96:
         c = C([x for x in cols if cols[x] in ('integer', 'varchar', 'bigint')] or ['']); return ('default', f"alter table {t} alter column {c} {C(['set default ' + (VAL[cols[c]]() if c else ''), 'drop default'])}", {}) if c else ('none', None, {})
-    if k < .97: new = next(x for x in ('t1', 't2', 't3', 't4', 't5') if x not in tables); return 'rename', f'alter table {t} rename to {new}', {t: None, new: cols}
-    return 'transaction', '; '.join(['begin', f'insert into {t} values {rows(cols, 2)}', f'delete from {t} where {where(cols)}', f'update {t} set a = 3 where {where(cols)}', C(['commit', 'commit', 'rollback'])]), {}
+    if k < .965: new = next(x for x in ('t1', 't2', 't3', 't4', 't5') if x not in tables); return 'rename', f'alter table {t} rename to {new}', {t: None, new: cols}
+    return 'transaction', '; '.join(['begin'] + [change(C(list(tables))) for _ in range(R.randint(2, 8))] + [C(['commit', 'commit', 'rollback'])]), {}
+
+
+def change(t):
+    """A statement of a transaction."""
+    cols = tables[t]; k = R.random()
+    if k < .35: return f'insert into {t} values {rows(cols, C([1, 3, 30]))}'
+    if k < .45: return f"insert into {t} (id, a) select id + 1000000, a from {C(list(tables))} where id % 3 = 1"
+    if k < .65: return f'delete from {t} where {where(cols)}'
+    if k < .85: c = C(list(cols)); return f'update {t} set {c} = ({v(cols[c])})::{cols[c]} where {where(cols)}'
+    if k < .97: return f"merge into {t} using (select distinct on (id) * from {t} where id % 3 = 1) s on {t}.id = s.id and s.id % 2 = 0 when matched then {C(['update set a = 2', 'delete'])} when not matched then insert values (s.id + 2000000, {', '.join('s.' + c for c in cols)})"
+    return f'truncate {t}'
 
 
 VAL['usmallint'] = lambda: '9'
@@ -150,12 +161,6 @@ for i in range(STEPS):
     if not q: continue
     by = 'duck' if ONLY or MIXED and R.random() < .5 else 'ice'
     log.write(f'{by}: {q}\n'); log.flush()
-    if by == 'ice' and how == 'transaction':
-        r = ice(q)
-        if isinstance(r, list) or 'commits by itself' not in r: bad += 1; print(f'TAKEN {SEED} [{q[:300]}] {r}'); break
-        count[how] = count.get(how, 0) + 1
-        if not check(q): break
-        continue
     try:
         for x in q.split('; '): M.execute(x)
         ok = True
