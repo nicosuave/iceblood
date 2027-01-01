@@ -115,6 +115,8 @@ CALL system.rollback_to_timestamp('sales.orders', TIMESTAMP '2026-12-01 09:00:00
 
 `rollback_to_snapshot('sales.orders', <id>)` (or `iceberg_rollback_to_snapshot(sales.orders, <id>)`) does the same by id. Both accept only ancestors of the current snapshot, while `set_current_snapshot` accepts any. A rollback changes a pointer: no data is written or deleted, and the snapshots that were rolled back can be made current again until they expire.
 
+The table keeps its present columns. One that was added since is its default or `NULL` in the old rows, and so is one whose type an `ALTER COLUMN ... TYPE` changed by rewriting it, as that makes a new column. A snapshot with nulls in a column that is `NOT NULL` by now is refused, also as the place for a branch: `ALTER TABLE ... ALTER COLUMN c DROP NOT NULL` comes first.
+
 To check first, read the old state with [`VERSION AS OF`](tables.md#time-travel-and-branching).
 
 ## Importing and moving tables
