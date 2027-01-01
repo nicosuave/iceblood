@@ -45,6 +45,7 @@ Every technique from our research, with what the source engine really does, its 
 - [Iceberg metadata and writes](research/iceberg-metadata-writes.md)
 - [Parquet decoding, encodings and layout](research/parquet-decoding.md)
 - [Academic papers](research/academic.md)
+- [TPC-H choke points](research/tpch-choke-points.md)
 - [Frontier engines and papers (2025–2026)](research/frontier-2026.md)
 
 The [design](design.md) came before them; rows that come from it say "design" and its section.
@@ -862,6 +863,16 @@ The whole write-up, with what was measured, what was set aside and why: [researc
 | K9 | Cache eviction by size and latency ([cloud OLAP caches](https://arxiv.org/abs/2611.33977)) | | **Missing:** C1 and C2 go by use alone |
 | K10 | Totals per data file kept in Puffin (after [JetStream](https://arxiv.org/abs/2610.20527)) | Ours: ignored for files with deletes; made only on request | **Missing** |
 | K11 | Sparse batches merged before the next operator ([Data Chunk Compaction](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf)) | Only when small enough to pay | **Not worth it here:** joins already gather their pairs into full batches. Over TPC-DS at SF10 only 2.1 of 6.2 million instruction runs see fewer than 64 rows, and one such run costs 50 ns, so 0.1 of 60 seconds ([write-up](research/academic.md#sparse-batches)) |
+
+## TPC-H choke points
+
+What "TPC-H Analyzed" (TPCTC 2013) and "Quantifying TPC-H Choke Points" (PVLDB 13) list and iceblood lacks. All of their points, with measurements: [research/tpch-choke-points.md](research/tpch-choke-points.md).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| CP1 | A date range on one table implies one on the table joined to it (SQL Server [`DATE_CORRELATION_OPTIMIZATION`](https://learn.microsoft.com/nl-be/previous-versions/sql/sql-server-2008-r2/ms177416(v=sql.105))) | SQL Server: a single-column foreign key, both dates NOT NULL, one of them clustered or the partition column; the implied range is checked against the current data. Ours: exact differences per pair of snapshots, not for anti joins or kept rows of outer joins | **Missing.** By hand on tables sorted by date, SF10: Q3 and Q4 3x, Q5 and Q8 1.9x, Q12 1.5x faster. Mixed on unsorted tables |
+| CP2 | GroupJoin: aggregation into the hash table of the join on the same key | | **Missing.** Bounded at about a fifth of Q13 |
+| CP3 | Group keys that a join key determines through a further join (`n_name` by `c_custkey`) | Needs proof of uniqueness; ours can't come from identifier fields, see K4 | **Partly:** columns of the keyed table itself are left out. By hand, Q10 1.15x faster with the join delayed too |
 
 ## ClickHouse and StarRocks execution, second pass
 
