@@ -1,0 +1,185 @@
+/// Changes of search indexes in a REST catalog while another one comes in between. The catalog here is a small one, over a real socket: it checks what
+/// a commit needs and makes its changes, as the specification has it.
+namespace ledger
+
+/// What the catalog has of its only table.
+priv struct Shop {
+    priv doc: str,
+    priv version: u64 = 1,
+    /// What is done before the first commit about statistics is looked at.
+    priv rival: Option<Deal> = .None,
+}
+
+/// Something that changes what indexes the table has.
+@derive(Copy, Eq, Show)
+priv enum Deal {
+    /// Adds a part with this number.
+    Add { n: u64 }
+    /// Drops the index that the table had from the start.
+    Drop
+    Expire
+}
+
+priv const SERVERS: u64 = 6
+
+priv fn add_part(mut o: Open, n: u64, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let blob = puffin.Blob { typ: "iceblood-text-v1", fields: [1], snapshot: 1, seq: 1, props: [("name", "index$n"), (puffin.ID, "$n")] }
+    let _ = attach(mut o, [Piece { blob: move blob, bytes: [.Held { bytes: [1, 2, 3] }] }], [], mut cat, pool)?
+}
+
+priv fn strike(d: Deal, port: u16) needs { objstore.Host, std.sys.Fs } fails { LedgerError, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+    defer pool.close()
+    let cats: Vec<catalog.Catalog> = [catalog.Catalog.of(catalog.Config { uri: "http://127.0.0.1:$port" })]
+    let o: Open = open_whole(["default", "t"], mut cats[0], pool)?
+    match d {
+        .Add { n } => add_part(mut o, n, mut cats, pool)?,
+        .Drop => { let _ = drop_blobs(mut o, "index0", [], mut cats, pool)? }
+        .Expire => { let _ = expire(mut o, Expiry { older_than: .Some(std.i64.MAX), keep_last: .Some(1), files: false }, objstore.wall_ms().to_i64(), mut cats, pool)? }
+    }
+}
+
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let text: str = std.text.from_utf8_lossy(b.view_of())
+        if (try text.find("\r\n\r\n")) is .Ok(head) {
+            let n: u64 = 0
+            for l in text[0..head].clone().split("\r\n") { if std.text.lower(l).starts_with("content-length:") { n = (try std.text.parse_u64(l[15..l.len()].trim())).ok() ?? 0 } }
+            if b.len() >= head + 4 + n { return text }
+        }
+        if std.sys.Net.recv(fd, mut b)? == 0 { return "" }
+    }
+}
+
+priv fn need_of(d: Doc) -> Need {
+    if d.text("type") == .Some("assert-table-uuid") { return .Uuid { uuid: d.text("uuid") ?? "" } }
+    .At { ref: d.text("ref") ?? "", snapshot: d.long("snapshot-id") }
+}
+
+priv fn update_of(d: Doc) -> Option<Update> fails { std.json.Bad } {
+    let id: i64 = d.long("snapshot-id") ?? -1
+    match d.text("action") ?? "" {
+        "add-snapshot" => .Some(.AddSnapshot { snapshot: d.get("snapshot") ?? "" }),
+        "set-snapshot-ref" => .Some(.SetRef { ref: Ref { name: d.text("ref-name") ?? "", branch: d.text("type") == .Some("branch"), snapshot: id } }),
+        "set-statistics" => .Some(.SetStats { entry: d.get("statistics") ?? "" }),
+        "remove-statistics" => .Some(.RemoveStats { snapshot: id }),
+        "remove-snapshots" => .Some(.RemoveSnapshots { ids: [(try std.text.parse_i64(x)).ok() ?? -1 for x in d.list("snapshot-ids")?] }),
+        "set-properties" => {
+            let p: Doc = d.object("updates")?
+            .Some(.SetProps { items: [(k.clone(), p.text(k) ?? "") for k in p.keys()] })
+        }
+        "remove-properties" => .Some(.RemoveProps { keys: [std.json.decode<str>(x)? for x in d.list("removals")?] }),
+        _ => .None,
+    }
+}
+
+/// The status and the body of the answer to `text`.
+priv fn answer_to(text: str, shop: std.sync.Shared<std.sync.Mutex<Shop>>, port: u16) -> (str, str) needs { objstore.Host, std.sys.Fs } fails { std.json.Bad } {
+    if text.contains("/v1/config") { return ("200 OK", "{\"defaults\":{},\"overrides\":{}}") }
+    if !text.contains("/tables/t") { return ("404 Not Found", "{\"error\":{\"message\":\"no\",\"type\":\"NoSuchTableException\",\"code\":404}}") }
+    let status: str = "200 OK"
+    if text.starts_with("POST ") {
+        let body: str = text[(text.find("\r\n\r\n") ?? 0) + 4..text.len()].clone()
+        if body.contains("-statistics\"") {
+            let rival: Option<Deal> = std.sync.Shared.with_mutex<Shop, Option<Deal>>(shop, |mut s: Shop| -> Option<Deal> { std.mem.replace<Option<Deal>>(mut s.rival, .None) })
+            if rival is .Some(d) {
+                let done: Option<()> = try strike(d, port)
+                if done is .None { return ("500 Internal Server Error", "{}") }
+            }
+        }
+        let asked: Doc = Doc.parse(body)?
+        let needs_: Vec<Need> = [need_of(Doc.parse(x)?) for x in asked.list("requirements")?]
+        let updates: Vec<Update> = []
+        for x in asked.list("updates")? { if update_of(Doc.parse(x)?)? is .Some(u) { updates.push(move u) } else { return ("400 Bad Request", "{}") } }
+        let made: Result<bool, std.json.Bad> = std.sync.Shared.with_mutex<Shop, Result<bool, std.json.Bad>>(shop, |mut s: Shop| -> Result<bool, std.json.Bad> { try {
+            let o: Open = at_version(Doc.parse(s.doc)?)
+            if unmet(o, Asking { name: ["default", "t"], needs_: needs_, updates: updates.clone() })? is .Some(_) { false } else {
+                apply(mut o.doc, updates, s.version.to_i64())?
+                s.doc = o.doc.encode()
+                s.version += 1
+                true
+            }
+        } })
+        if !made? { status = "409 Conflict" }
+    }
+    let (doc, version): (str, u64) = std.sync.Shared.with_mutex<Shop, (str, u64)>(shop, |mut s: Shop| -> (str, u64) { (s.doc.clone(), s.version) })
+    if status != "200 OK" { return (status, "{\"error\":{\"message\":\"moved on\",\"type\":\"CommitFailedException\",\"code\":409}}") }
+    (status, "{\"metadata-location\":\"/nowhere/$version.metadata.json\",\"metadata\":$doc,\"config\":{}}")
+}
+
+/// Answers one request a connection, until it is told to stop.
+priv fn tend(l: std.os.Fd, shop: std.sync.Shared<std.sync.Mutex<Shop>>, port: u16) needs { objstore.Host, std.sys.Fs } {
+    loop {
+        let .Ok(fd) = try std.sys.Net.accept(l) else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        let text: str = (try read_request(fd)).ok() ?? ""
+        if text.starts_with("STOP") { return }
+        if text.len() == 0 { continue }
+        let (status, body): (str, str) = answer_to(text, shop, port) catch { e => ("500 Internal Server Error", "$e") }
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")) ?? ()
+    }
+}
+
+/// The ids of the parts that the table names in the end, if `first` is about to commit while `rival` is done. Fails if an entry is of no snapshot.
+priv fn named_after(doc: str, first: Deal, rival: Deal) -> str needs { objstore.Host, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let port: u16 = std.sys.Net.local_port(l)?
+    let shop = std.sync.Shared.new_mutex<Shop>(Shop { doc: doc.clone(), rival: .Some(rival) })
+    defer std.sync.Shared.release_mutex<Shop>(move shop)
+    let done: bool = false
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..SERVERS { all.push_linear(fork { tend(l, shop, port) }) }
+        let struck: Option<()> = try strike(first, port)
+        done = struck is .Some(_)
+        for _ in 0..SERVERS {
+            let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { continue }
+            std.sys.Net.send(fd, std.bytes.of_str("STOP\r\n\r\n")) ?? ()
+            std.sys.Net.close_quiet(move fd)
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move all) { move t => t.join_ok() }
+    }
+    if !done { return "failed" }
+    let d: Doc = Doc.parse(std.sync.Shared.with_mutex<Shop, str>(shop, |mut s: Shop| -> str { s.doc.clone() }))?
+    let known: Vec<i64> = [s.id for s in snaps_in(d)?]
+    let out: Vec<str> = []
+    for s in whole_entries(d)? {
+        let e: Doc = Doc.parse(s)?
+        if !known.contains(e.long("snapshot-id") ?? -1) { out.push("an entry of no snapshot") }
+        for b in e.list("blob-metadata")? { out.push(Doc.parse(b)?.object("properties")?.text(puffin.ID) ?? "?") }
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "changes of a catalog table's indexes don't undo each other" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-turns-${fresh_name()?}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let none: Vec<catalog.Catalog> = []
+        let o: Open = new_folder(NewTable { name: ["t"], columns: [NewColumn { name: "a", typ: Shape.One { name: "string" } }] }, dir)?
+        create_empty(mut o, pool)?
+        // Part 0 hangs on a snapshot that expires.
+        for i in 0..2 {
+            o = open_folder(["t"], dir, pool)?
+            commit_work(mut o, Work { operation: "append", added: [iceberg.FileRecord { url: "$dir/data/$i.parquet", rows: 1, size: 1 }] }, mut none, pool)?
+            if i == 0 { add_part(mut o, 0, mut none, pool)? }
+        }
+        let doc: str = open_folder(["t"], dir, pool)?.doc.encode()
+        let bad: Vec<str> = []
+        for (first, rival, want) in [
+            (Deal.Add { n: 1 }, Deal.Expire, "0 1"), (.Expire, .Add { n: 1 }, "0 1"),
+            (.Drop, .Expire, ""), (.Expire, .Drop, ""),
+            (.Drop, .Add { n: 1 }, "1"), (.Add { n: 1 }, .Drop, "1"),
+            (.Add { n: 1 }, .Add { n: 2 }, "0 1 2"),
+        ] {
+            let got: str = named_after(doc, first, rival)?
+            if got != want { bad.push("$first, $rival before it commits: $got") }
+        }
+        assert bad == []
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
