@@ -198,4 +198,4 @@ The default weight suits a vector search as the second input; [the research note
 | `files`, `files_indexed` | Data files in the table, and how many of them the index covers |
 | `rows`, `rows_indexed` | The same in rows, including deleted rows that are still stored |
 
-If `files_indexed` is lower than `files`, the remaining files are scanned at query time until the next automatic update or `REINDEX`. An index with 0 parts was dropped by another engine; `REINDEX` rebuilds it.
+If `files_indexed` is lower than `files`, the remaining files are scanned at query time until the next automatic update or `REINDEX`. An index with 0 parts was dropped by another engine, or its files are gone; `REINDEX` rebuilds it.
