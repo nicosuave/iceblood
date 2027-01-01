@@ -13,6 +13,21 @@ pub const MAX_BATCH_BYTES: u64 = 16_777_216
 priv const MAX_SAFE_ROWS: u64 = 0x7fff_ffff
 priv const DAY_MS: i64 = 86_400_000
 
+// Engine infinite date/timestamp sentinels (matching pkg/exec/values.blood FAR_DAY / FAR).
+priv const ENGINE_FAR_DAY: i32 = 2_147_483_647
+priv const ENGINE_NEG_FAR_DAY: i32 = -2_147_483_647
+priv const ENGINE_FAR_TS: i64 = 9_223_372_036_854_775_807
+priv const ENGINE_NEG_FAR_TS: i64 = -9_223_372_036_854_775_807
+
+// PostgreSQL ADBC wrapped infinities (PG epoch 2000-01-01 added to INT32/INT64 MIN/MAX with wrap)
+// and minimum valid PostgreSQL BC date/timestamp (4714-11-24 BC = Julian day 0; -1 day TZ margin for ts).
+priv const PG_DATE_POS_INF: i32 = -2_147_472_692
+priv const PG_DATE_NEG_INF: i32 = -2_147_472_691
+priv const PG_DATE_MIN: i32 = -2_440_588
+priv const PG_TS_POS_INF: i64 = -9_222_425_352_054_775_809
+priv const PG_TS_NEG_INF: i64 = -9_222_425_352_054_775_808
+priv const PG_TS_MIN: i64 = -210_866_889_600_000_000
+
 /// Releases an `ArrowSchema` via its `release` callback exactly once and zeroes the struct.
 pub fn release_c_schema(ptr: u64) needs { Driver, std.Unsafe } {
     if ptr == 0 { return }
@@ -144,7 +159,7 @@ pub fn is_pg_numeric_meta(meta: [arrow.MetadataEntry]) -> bool {
 }
 
 /// Per-column conversion plan for a query stream or table schema.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ColumnPlan {
     pub target: TargetType = .Leave
     pub is_pg_numeric: bool = false
@@ -153,15 +168,18 @@ pub struct ColumnPlan {
 
 /// Imports a top-level record-batch `ArrowSchema` into an `arrow.Schema` and per-column conversion plan.
 /// When `sql_types` is true, annotates `iceblood:type` for known extension types (`arrow.json`, `arrow.uuid`).
-/// When `include_source` is true, annotates `iceblood:source` from driver type metadata.
+/// When `include_source` is true, annotates `iceblood:source` from driver type metadata (and `iceblood:read`
+/// for PostgreSQL raw binary opaque / money / oid / numeric[] columns).
 /// When `allow_unsupported` is true (used by `/v1/adbc/table`), columns with unsupported types are
 /// returned as `Null` with `iceblood:unsupported` metadata instead of failing the whole schema.
 priv fn import_schema(
     schema_ptr: u64,
     overrides: [TargetType],
     pg_numerics: [(str, u8, i8)],
+    sqlite_overrides: [(str, arrow.DataType, str)],
     sql_types: bool,
     include_source: bool,
+    is_postgres: bool = false,
     allow_unsupported: bool = false,
 ) -> (arrow.Schema, Vec<ColumnPlan>) needs { C, std.Unsafe } fails { HostError } {
     let s: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
@@ -177,47 +195,114 @@ priv fn import_schema(
         let child_s: ArrowSchema = at<ArrowSchema>(child_ptr).read()
         let raw_meta: Vec<arrow.MetadataEntry> = read_schema_metadata(child_s.metadata)
         let col_name: str = read_cstr_lossy(child_s.name) ?? "col_$i"
-        let ov: TargetType = if i < overrides.len() { overrides[i] } else { .Leave }
+        let ov: TargetType = if i < overrides.len() { overrides[i].clone() } else { .Leave }
         let pg_num: bool = is_pg_numeric_meta(raw_meta)
-        let plan = ColumnPlan { target: ov, is_pg_numeric: pg_num }
+        let plan = ColumnPlan { target: move ov, is_pg_numeric: pg_num }
 
         // Resolve PostgreSQL NUMERIC when no explicit Iceblood-Column-Types override was supplied.
-        if plan.target == .Leave && pg_num {
+        if plan.target is .Leave && pg_num {
             let found_prec: Option<(u8, i8)> = .None
             for (cname, p, sc) in pg_numerics {
                 if cname == col_name { found_prec = .Some((p, sc)); break }
             }
             if found_prec is .Some((p, sc)) && p >= 1 && p <= 38 && sc >= 0 && sc.to_u8() <= p {
-                plan.target = .Decimal { precision: p, scale: sc }
+                plan.target = .Exact { data_type: .Decimal128 { precision: p, scale: sc } }
             } else {
-                plan.target = .Double
+                plan.target = .Exact { data_type: .Float64 }
                 plan.converted_unbounded = true
             }
         }
 
-        let field: arrow.Field = if plan.target != .Leave {
-            let dt: arrow.DataType = target_arrow_type(plan.target)
-            let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, dt, sql_types, include_source, plan.converted_unbounded)
-            if sql_types && plan.target == .Json { meta_set(mut meta, "iceblood:type", "JSON") }
-            if sql_types && plan.target == .Uuid { meta_set(mut meta, "iceblood:type", "UUID") }
-            arrow.Field { name: col_name.clone(), data_type: move dt, nullable: child_s.flags & ARROW_FLAG_NULLABLE != 0 || true, dict_id: .None, metadata: move meta }
-        } else if allow_unsupported {
-            match try import_field_schema(child_ptr, col_name, mut dict_ids, 0, sql_types, include_source) {
-                .Ok(f) => arrow.Field { nullable: true, ..f }
-                .Err(_) => {
-                    let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, .Null, false, include_source, false)
-                    meta_set(mut meta, "iceblood:unsupported", unsupported_type_label(child_s, raw_meta))
-                    arrow.Field { name: col_name.clone(), data_type: .Null, nullable: true, dict_id: .None, metadata: move meta }
+        let field: arrow.Field = match plan.target {
+            .Exact { data_type, sql_type } => {
+                let dt: arrow.DataType = data_type.clone()
+                let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, dt, sql_types, include_source, plan.converted_unbounded)
+                if sql_types && sql_type.len() > 0 { meta_set(mut meta, "iceblood:type", sql_type) }
+                arrow.Field { name: col_name.clone(), data_type: move dt, nullable: true, dict_id: .None, metadata: move meta }
+            }
+            .Leave => {
+                // PostgreSQL table schema: opaque binary types, money, oid, and numeric[] advertise `iceblood:read`.
+                let pg_cast: Option<(arrow.DataType, str)> = if is_postgres && include_source {
+                    pg_read_cast_override(child_s, raw_meta)
+                } else { .None }
+                if move pg_cast is .Some((dt, cast_to)) {
+                    let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, dt, false, include_source, cast_to == "float8[]")
+                    meta_set(mut meta, "iceblood:read", cast_to)
+                    arrow.Field { name: col_name.clone(), data_type: move dt, nullable: true, dict_id: .None, metadata: move meta }
+                } else {
+                    // SQLite table schema: combine declared type affinity with driver guess.
+                    let sq_ov: Option<(arrow.DataType, str)> = find_sqlite_override(sqlite_overrides, col_name)
+                    if move sq_ov is .Some((dt, decl)) {
+                        let meta: Vec<arrow.MetadataEntry> = []
+                        if include_source && decl.len() > 0 { meta_set(mut meta, "iceblood:source", decl) }
+                        arrow.Field { name: col_name.clone(), data_type: move dt, nullable: true, dict_id: .None, metadata: move meta }
+                    } else if allow_unsupported {
+                        match try import_field_schema(child_ptr, col_name, mut dict_ids, 0, sql_types, include_source) {
+                            .Ok(f) => arrow.Field { nullable: true, ..f }
+                            .Err(_) => {
+                                let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, .Null, false, include_source, false)
+                                meta_set(mut meta, "iceblood:unsupported", unsupported_type_label(child_s, raw_meta))
+                                arrow.Field { name: col_name.clone(), data_type: .Null, nullable: true, dict_id: .None, metadata: move meta }
+                            }
+                        }
+                    } else {
+                        let f: arrow.Field = import_field_schema(child_ptr, col_name, mut dict_ids, 0, sql_types, include_source)?
+                        arrow.Field { nullable: true, ..f }
+                    }
                 }
             }
-        } else {
-            let f: arrow.Field = import_field_schema(child_ptr, col_name, mut dict_ids, 0, sql_types, include_source)?
-            arrow.Field { nullable: true, ..f }
         }
         fields.push(move field)
-        plans.push(plan)
+        plans.push(move plan)
     }
     (arrow.Schema.new(move fields), move plans)
+}
+
+priv fn find_sqlite_override(overrides: [(str, arrow.DataType, str)], col_name: str) -> Option<(arrow.DataType, str)> {
+    for (name, dt, decl) in overrides {
+        if name == col_name { return .Some((dt.clone(), decl.clone())) }
+    }
+    .None
+}
+
+/// Identifies PostgreSQL columns that arrive as raw opaque binary, `money`, `oid`, or `numeric[]`
+/// and maps them to the Arrow type + `iceblood:read` PostgreSQL cast target for `/v1/adbc/table`.
+priv fn pg_read_cast_override(s: ArrowSchema, raw_meta: [arrow.MetadataEntry]) -> Option<(arrow.DataType, str)> needs { C, std.Unsafe } {
+    let ext_name: str = meta_get(raw_meta, "ARROW:extension:name") ?? ""
+    let pg_type: str = meta_get(raw_meta, "POSTGRESQL:type") ?? ""
+    let fmt: str = read_cstr_lossy(s.format) ?? ""
+
+    // Opaque binary types: timetz, inet, cidr, macaddr, xml, point, ranges, bit, varbit, etc.
+    if ext_name == "arrow.opaque" && (fmt == "z" || fmt == "Z") {
+        return .Some((.Utf8, "text"))
+    }
+    if pg_type == "money" {
+        return .Some((.Utf8, "text"))
+    }
+    if pg_type == "oid" {
+        return .Some((.Int64, "int8"))
+    }
+    // Array columns whose elements are numeric, money, oid, or opaque binary.
+    if (fmt == "+l" || fmt == "+L") && s.n_children == 1 && s.children != 0 {
+        let elem_ptr: u64 = at<u64>(s.children).read()
+        let elem_s: ArrowSchema = at<ArrowSchema>(elem_ptr).read()
+        let elem_meta: Vec<arrow.MetadataEntry> = read_schema_metadata(elem_s.metadata)
+        let elem_ext: str = meta_get(elem_meta, "ARROW:extension:name") ?? ""
+        let elem_fmt: str = read_cstr_lossy(elem_s.format) ?? ""
+        if pg_type == "_numeric" || is_pg_numeric_meta(elem_meta) {
+            let item = arrow.Field { name: "item", data_type: .Float64, nullable: true, dict_id: .None, metadata: [] }
+            return .Some((.List { item: std.Box.new(move item) }, "float8[]"))
+        }
+        if pg_type == "_money" || (elem_ext == "arrow.opaque" && (elem_fmt == "z" || elem_fmt == "Z")) {
+            let item = arrow.Field { name: "item", data_type: .Utf8, nullable: true, dict_id: .None, metadata: [] }
+            return .Some((.List { item: std.Box.new(move item) }, "text[]"))
+        }
+        if pg_type == "_oid" {
+            let item = arrow.Field { name: "item", data_type: .Int64, nullable: true, dict_id: .None, metadata: [] }
+            return .Some((.List { item: std.Box.new(move item) }, "int8[]"))
+        }
+    }
+    .None
 }
 
 priv fn unsupported_type_label(s: ArrowSchema, raw_meta: [arrow.MetadataEntry]) -> str needs { C, std.Unsafe } {
@@ -226,30 +311,6 @@ priv fn unsupported_type_label(s: ArrowSchema, raw_meta: [arrow.MetadataEntry]) 
     let fmt: str = read_cstr_lossy(s.format) ?? ""
     if fmt.len() > 0 { return fmt }
     "unknown"
-}
-
-priv fn target_arrow_type(t: TargetType) -> arrow.DataType {
-    match t {
-        .Decimal { precision, scale } => .Decimal128 { precision, scale }
-        .Double => .Float64
-        .Float => .Float32
-        .Int64 => .Int64
-        .Int32 => .Int32
-        .Int16 => .Int16
-        .Int8 => .Int8
-        .UInt64 => .UInt64
-        .UInt32 => .UInt32
-        .UInt16 => .UInt16
-        .UInt8 => .UInt8
-        .Bool => .Boolean
-        .Utf8 | .Json => .Utf8
-        .Binary => .Binary
-        .Date32 => .Date32
-        .TimestampUs => .Timestamp { unit: .Microsecond, timezone: .None }
-        .TimestampTzUs => .Timestamp { unit: .Microsecond, timezone: .Some("UTC") }
-        .Uuid => .FixedSizeBinary { byte_width: 16 }
-        .Leave => .Null
-    }
 }
 
 priv fn build_field_meta(
@@ -567,7 +628,7 @@ priv fn dt_has_map(dt: arrow.DataType) -> bool {
 
 /// Converts a row range `[row_from, row_from + row_count)` of C `ArrowArray` into an encoded
 /// Arrow IPC message (including any needed `DictionaryBatch`es) appended into `out`.
-pub fn encode_c_batch_slice(
+priv fn encode_c_batch_slice(
     a: ArrowArray,
     c_schema_ptr: u64,
     out_schema: arrow.Schema,
@@ -576,6 +637,7 @@ pub fn encode_c_batch_slice(
     row_count: u64,
     row_base: u64,
     use_map_body: bool,
+    is_postgres: bool,
     mut scratch: arrow.IpcCompressScratch,
     mut emitted_dicts: Vec<arrow.EmittedDict>,
     mut out: std.bytes.Bytes,
@@ -593,11 +655,9 @@ pub fn encode_c_batch_slice(
         let child_s_ptr: u64 = at<u64>(cs.children + i * 8).read()
         let child_a: ArrowArray = at<ArrowArray>(at<u64>(a.children + i * 8).read()).read()
         let col_name: str = out_schema.fields[i].name.clone()
-        let plan: ColumnPlan = plans[i]
-        let arr: arrow.Array = if plan.target != .Leave {
-            import_converted_column(child_a, child_s_ptr, abs_from, row_count, row_base, col_name, plan.target)?
-        } else {
-            import_array(child_a, child_s_ptr, out_schema.fields[i].data_type, abs_from, row_count, col_name, 0)?
+        let arr: arrow.Array = match plans[i].target {
+            .Exact { data_type, .. } => import_converted_column(child_a, child_s_ptr, abs_from, row_count, row_base, col_name, data_type, is_postgres)?
+            .Leave => import_array(child_a, child_s_ptr, out_schema.fields[i].data_type, abs_from, row_count, row_base, col_name, is_postgres, 0)?
         }
         cols.push(move arr)
     }
@@ -783,7 +843,9 @@ priv fn import_array(
     expected_dt: arrow.DataType,
     from: u64,
     n: u64,
+    row_base: u64,
     what: str,
+    is_postgres: bool,
     depth: u64,
 ) -> arrow.Array needs { C, std.Unsafe } fails { HostError } {
     if depth > 32 { fail HostError.new(400, "22000", "column \"$what\" exceeds nesting depth") }
@@ -802,7 +864,7 @@ priv fn import_array(
             let dict_a: ArrowArray = at<ArrowArray>(a.dictionary).read()
             if dict_a.length < 0 { fail HostError.new(500, "XX000", "column \"$what\" has negative dictionary length") }
             validate_dict_keys(keys_raw, key_type, nulls, n, dict_a.length.to_u64(), what)?
-            let vals: arrow.Array = import_array(dict_a, s.dictionary, value_type.view(), 0, dict_a.length.to_u64(), what, depth + 1)?
+            let vals: arrow.Array = import_array(dict_a, s.dictionary, value_type.view(), 0, dict_a.length.to_u64(), 0, what, is_postgres, depth + 1)?
             let keys_arr: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(key_type.to_data_type(), arrow.Buffer.from_slice(keys_raw), move nulls, 0, n) catch { e => {
                 fail HostError.new(500, "XX000", "column \"$what\" dictionary keys: $e")
             } }
@@ -811,12 +873,12 @@ priv fn import_array(
             } })
         }
         // Decode dictionary to flat array when value type couldn't remain dictionary-encoded.
-        return materialize_dictionary(a, s, key_type, expected_dt, i, n, move nulls, what, depth)?
+        return materialize_dictionary(a, s, key_type, expected_dt, i, n, move nulls, what, is_postgres, depth)?
     }
 
     // Run-End Encoded (+r): decode to flat array.
     if fmt == "+r" {
-        return import_run_end_encoded(a, s, expected_dt, from, n, what, depth)?
+        return import_run_end_encoded(a, s, expected_dt, from, n, what, is_postgres, depth)?
     }
 
     // arrow.bool8 extension (Int8 storage -> Bool).
@@ -850,9 +912,9 @@ priv fn import_array(
         } })
     }
     if fmt.starts_with("+") {
-        return import_nested(a, s, fmt, expected_dt, i, n, move nulls, what, depth)?
+        return import_nested(a, s, fmt, expected_dt, i, n, row_base, move nulls, what, is_postgres, depth)?
     }
-    import_fixed(a, fmt, i, n, move nulls, what)?
+    import_fixed(a, fmt, i, n, row_base, move nulls, what, is_postgres)?
 }
 
 priv fn validate_dict_keys(raw: [u8], key_type: arrow.DictKeyType, nulls: arrow.NullBuffer, n: u64, dict_len: u64, what: str) fails { HostError } {
@@ -887,13 +949,14 @@ priv fn materialize_dictionary(
     n: u64,
     move nulls: arrow.NullBuffer,
     what: str,
+    is_postgres: bool,
     depth: u64,
 ) -> arrow.Array needs { C, std.Unsafe } fails { HostError } {
     let keys_raw: Vec<u8> = read_c_fixed_buf(a, 1, i, n, key_type.byte_width(), what)?
     let dict_a: ArrowArray = at<ArrowArray>(a.dictionary).read()
     if dict_a.length < 0 { fail HostError.new(500, "XX000", "column \"$what\" has negative dictionary length") }
     validate_dict_keys(keys_raw, key_type, nulls, n, dict_a.length.to_u64(), what)?
-    let dict_arr: arrow.Array = import_array(dict_a, s.dictionary, expected_dt, 0, dict_a.length.to_u64(), what, depth + 1)?
+    let dict_arr: arrow.Array = import_array(dict_a, s.dictionary, expected_dt, 0, dict_a.length.to_u64(), 0, what, is_postgres, depth + 1)?
     let idx: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
     for r in 0..n {
         if !nulls.is_valid(r) {
@@ -922,6 +985,7 @@ priv fn import_run_end_encoded(
     from: u64,
     n: u64,
     what: str,
+    is_postgres: bool,
     depth: u64,
 ) -> arrow.Array needs { C, std.Unsafe } fails { HostError } {
     if a.n_children != 2 || s.n_children != 2 {
@@ -950,7 +1014,7 @@ priv fn import_run_end_encoded(
         prev = e.to_u64()
         ends.push(prev)
     }
-    let vals: arrow.Array = import_array(val_a, val_s_ptr, expected_dt, 0, runs, what, depth + 1)?
+    let vals: arrow.Array = import_array(val_a, val_s_ptr, expected_dt, 0, runs, 0, what, is_postgres, depth + 1)?
     let logical_start: u64 = a.offset.to_u64() + from
     let idx: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
     let run_i: u64 = 0
@@ -1109,8 +1173,10 @@ priv fn import_nested(
     expected_dt: arrow.DataType,
     i: u64,
     n: u64,
+    row_base: u64,
     move nulls: arrow.NullBuffer,
     what: str,
+    is_postgres: bool,
     depth: u64,
 ) -> arrow.Array needs { C, std.Unsafe } fails { HostError } {
     if fmt == "+s" {
@@ -1119,7 +1185,7 @@ priv fn import_nested(
         for k in 0..exp_fields.len() {
             let ca: ArrowArray = at<ArrowArray>(at<u64>(a.children + k * 8).read()).read()
             let cs_ptr: u64 = at<u64>(s.children + k * 8).read()
-            cols.push(import_array(ca, cs_ptr, exp_fields[k].data_type, i, n, what, depth + 1)?)
+            cols.push(import_array(ca, cs_ptr, exp_fields[k].data_type, i, n, row_base, what, is_postgres, depth + 1)?)
         }
         return arrow.Array.Struct(arrow.StructArray.from_parts(exp_fields.clone(), move cols, move nulls, n) catch { e => {
             fail HostError.new(500, "XX000", "column \"$what\": $e")
@@ -1130,7 +1196,7 @@ priv fn import_nested(
         let sz: u64 = list_size.to_u64()
         let ca: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
         let cs_ptr: u64 = at<u64>(s.children).read()
-        let vals: arrow.Array = import_array(ca, cs_ptr, item.view().data_type, i * sz, n * sz, what, depth + 1)?
+        let vals: arrow.Array = import_array(ca, cs_ptr, item.view().data_type, i * sz, n * sz, row_base, what, is_postgres, depth + 1)?
         return arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(item.view().to_owned(), list_size, move vals, move nulls, 0, n) catch { e => {
             fail HostError.new(500, "XX000", "column \"$what\": $e")
         } })
@@ -1148,7 +1214,7 @@ priv fn import_nested(
         let ca: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
         let cs_ptr: u64 = at<u64>(s.children).read()
         let child_len: u64 = if ca.length > 0 { ca.length.to_u64() } else { 0 }
-        let child_all: arrow.Array = import_array(ca, cs_ptr, item_field.data_type, 0, child_len, what, depth + 1)?
+        let child_all: arrow.Array = import_array(ca, cs_ptr, item_field.data_type, 0, child_len, row_base, what, is_postgres, depth + 1)?
         let out_offs: Vec<u8> = Vec.with_capacity<u8>((n + 1) * ow)
         let gather_idx: Vec<Option<u64>> = []
         if large { out_offs.push_u64_le(0) } else { out_offs.push_u32_le(0) }
@@ -1179,7 +1245,7 @@ priv fn import_nested(
         let count: u64 = if large { std.bytes.load_u64_le(ends, n * 8) } else { std.bytes.load_u32_le(ends, n * 4).to_u64() }
         let ca: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
         let cs_ptr: u64 = at<u64>(s.children).read()
-        let vals: arrow.Array = import_array(ca, cs_ptr, item_field.data_type, first, count, what, depth + 1)?
+        let vals: arrow.Array = import_array(ca, cs_ptr, item_field.data_type, first, count, row_base, what, is_postgres, depth + 1)?
         return arrow.Array.List(arrow.ListArray.from_parts(move item_field, large, arrow.Buffer.from_slice(ends), move vals, move nulls, 0, n) catch { e => {
             fail HostError.new(500, "XX000", "column \"$what\": $e")
         } })
@@ -1192,8 +1258,10 @@ priv fn import_fixed(
     fmt: str,
     i: u64,
     n: u64,
+    row_base: u64,
     move nulls: arrow.NullBuffer,
     what: str,
+    is_postgres: bool,
 ) -> arrow.Array needs { C, std.Unsafe } fails { HostError } {
     if fmt == "e" {
         let raw: Vec<u8> = read_c_fixed_buf(a, 1, i, n, 2, what)?
@@ -1329,7 +1397,35 @@ priv fn import_fixed(
         }
     }
     let .Some(w) = kind.primitive_byte_width() else { fail unsupported_col_type(what, fmt) }
-    make_prim(kind, read_c_fixed_buf(a, 1, i, n, w, what)?, move nulls, n, what)?
+    let raw: Vec<u8> = read_c_fixed_buf(a, 1, i, n, w, what)?
+    if is_postgres && fmt == "tdD" {
+        for r in 0..n {
+            if !nulls.is_valid(r) { continue }
+            let d: i32 = std.bytes.load_i32_le(raw, r * 4)
+            let mapped: i32 = if d == PG_DATE_POS_INF {
+                ENGINE_FAR_DAY
+            } else if d == PG_DATE_NEG_INF {
+                ENGINE_NEG_FAR_DAY
+            } else if d < PG_DATE_MIN {
+                fail HostError.new(400, "22008", "row ${row_base + r}, column \"$what\": PostgreSQL date value out of range (wrapped overflow)")
+            } else { continue }
+            std.bytes.store_u32_le_slice(mut raw, r * 4, mapped.to_u32())
+        }
+    } else if is_postgres && fmt.starts_with("tsu:") {
+        for r in 0..n {
+            if !nulls.is_valid(r) { continue }
+            let ts: i64 = std.bytes.load_i64_le(raw, r * 8)
+            let mapped: i64 = if ts == PG_TS_POS_INF {
+                ENGINE_FAR_TS
+            } else if ts == PG_TS_NEG_INF {
+                ENGINE_NEG_FAR_TS
+            } else if ts < PG_TS_MIN {
+                fail HostError.new(400, "22008", "row ${row_base + r}, column \"$what\": PostgreSQL timestamp value out of range (wrapped overflow)")
+            } else { continue }
+            std.bytes.store_u64_le_slice(mut raw, r * 8, mapped.to_u64())
+        }
+    }
+    make_prim(kind, raw, move nulls, n, what)?
 }
 
 priv fn make_prim(move kind: arrow.DataType, data: Vec<u8>, move nulls: arrow.NullBuffer, n: u64, what: str) -> arrow.Array fails { HostError } {
@@ -1392,8 +1488,124 @@ priv fn half_to_f32_bits(h: u32) -> u32 {
 // Value Conversion for PostgreSQL NUMERIC and `Iceblood-Column-Types`
 // ---------------------------------------------------------------------------
 
+/// Checks whether a C `ArrowSchema` already matches `target` so `import_converted_column` can
+/// import directly with zero extra copy.
+priv fn c_schema_matches_target(schema_ptr: u64, target: arrow.DataType) -> bool needs { C, std.Unsafe } {
+    let s: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
+    if s.dictionary != 0 { return false }
+    let fmt: str = read_cstr_lossy(s.format) ?? ""
+    match target {
+        .Null => fmt == "n"
+        .Boolean => fmt == "b"
+        .Int8 => fmt == "c"
+        .UInt8 => fmt == "C"
+        .Int16 => fmt == "s"
+        .UInt16 => fmt == "S"
+        .Int32 => fmt == "i"
+        .UInt32 => fmt == "I"
+        .Int64 => fmt == "l"
+        .UInt64 => fmt == "L"
+        .Float32 => fmt == "f" || fmt == "e"
+        .Float64 => fmt == "g"
+        .Utf8 => fmt == "u"
+        .LargeUtf8 => fmt == "U" || fmt == "vu"
+        .Binary => fmt == "z"
+        .LargeBinary => fmt == "Z" || fmt == "vz"
+        .FixedSizeBinary { byte_width } => fmt == "w:$byte_width"
+        .Date32 => fmt == "tdD" || fmt == "tdm"
+        .Time64 { unit: .Microsecond } => fmt == "ttu" || fmt == "tts" || fmt == "ttm"
+        .Time64 { unit: .Nanosecond } => fmt == "ttn"
+        .Timestamp { unit, timezone } => {
+            let uc: str = match unit { .Second => "s", .Millisecond => "m", .Microsecond => "u", .Nanosecond => "n" }
+            if !fmt.starts_with("ts$uc:") { return false }
+            match timezone {
+                .None => fmt.len() == 4
+                .Some(_) => fmt.len() > 4
+            }
+        }
+        .IntervalMonthDayNano => fmt == "tin" || fmt == "tiM" || fmt == "tiD" || fmt == "tDs" || fmt == "tDm" || fmt == "tDu" || fmt == "tDn"
+        .Decimal128 { precision, scale } => {
+            if !fmt.starts_with("d:") { return false }
+            match try parse_c_decimal_fmt(fmt, "") {
+                .Ok(df) => !df.wide && df.precision == precision && df.scale == scale
+                .Err(_) => false
+            }
+        }
+        .List { item } => {
+            if (fmt != "+l" && fmt != "+vl") || s.n_children != 1 || s.children == 0 { return false }
+            c_schema_matches_target(at<u64>(s.children).read(), item.view().data_type)
+        }
+        .LargeList { item } => {
+            if (fmt != "+L" && fmt != "+vL") || s.n_children != 1 || s.children == 0 { return false }
+            c_schema_matches_target(at<u64>(s.children).read(), item.view().data_type)
+        }
+        .Struct { fields } => {
+            if fmt != "+s" || s.n_children.to_u64() != fields.len() || (fields.len() > 0 && s.children == 0) { return false }
+            for k in 0..fields.len() {
+                if !c_schema_matches_target(at<u64>(s.children + k * 8).read(), fields[k].data_type) { return false }
+            }
+            true
+        }
+        .Map { entries, .. } => {
+            if fmt != "+m" || s.n_children != 1 || s.children == 0 { return false }
+            c_schema_matches_target(at<u64>(s.children).read(), entries.view().data_type)
+        }
+        _ => false
+    }
+}
+
+/// Builds an array of `n` NULLs (or empty when `n == 0`) for any `arrow.DataType`, including `Map`.
+priv fn make_all_null_array(dt: arrow.DataType, n: u64, what: str) -> arrow.Array fails { HostError } {
+    let nb: arrow.NullBuffer = if n == 0 {
+        arrow.NullBuffer.none(0)
+    } else {
+        arrow.NullBuffer.from_buffer(arrow.Buffer.zeroed((n + 7) / 8), 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") }
+    }
+    match dt {
+        .Null => arrow.Array.Null(arrow.NullArray.new(n))
+        .Boolean => arrow.Array.Boolean(arrow.BooleanArray.from_parts(arrow.Buffer.zeroed((n + 7) / 8), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        .Utf8 => arrow.Array.Binary(arrow.BinaryArray.from_parts(.Utf8, arrow.Buffer.zeroed((n + 1) * 4), arrow.Buffer.empty(), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        .LargeUtf8 => arrow.Array.Binary(arrow.BinaryArray.from_parts(.LargeUtf8, arrow.Buffer.zeroed((n + 1) * 8), arrow.Buffer.empty(), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        .Binary => arrow.Array.Binary(arrow.BinaryArray.from_parts(.Binary, arrow.Buffer.zeroed((n + 1) * 4), arrow.Buffer.empty(), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        .LargeBinary => arrow.Array.Binary(arrow.BinaryArray.from_parts(.LargeBinary, arrow.Buffer.zeroed((n + 1) * 8), arrow.Buffer.empty(), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        .FixedSizeBinary { byte_width } => arrow.Array.FixedSizeBinary(
+            arrow.FixedSizeBinaryArray.from_parts(byte_width, arrow.Buffer.zeroed(n * byte_width.to_u64()), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") }
+        )
+        .List { item } => {
+            let f: arrow.Field = item.view().to_owned()
+            let child: arrow.Array = make_all_null_array(f.data_type, 0, what)?
+            arrow.Array.List(arrow.ListArray.from_parts(move f, false, arrow.Buffer.zeroed((n + 1) * 4), move child, move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        }
+        .LargeList { item } => {
+            let f: arrow.Field = item.view().to_owned()
+            let child: arrow.Array = make_all_null_array(f.data_type, 0, what)?
+            arrow.Array.List(arrow.ListArray.from_parts(move f, true, arrow.Buffer.zeroed((n + 1) * 8), move child, move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        }
+        .Map { entries, .. } => {
+            let f: arrow.Field = entries.view().to_owned()
+            let child: arrow.Array = make_all_null_array(f.data_type, 0, what)?
+            arrow.Array.List(arrow.ListArray.from_parts(move f, false, arrow.Buffer.zeroed((n + 1) * 4), move child, move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        }
+        .FixedSizeList { item, list_size } => {
+            let f: arrow.Field = item.view().to_owned()
+            let child: arrow.Array = make_all_null_array(f.data_type, n * list_size.to_u64(), what)?
+            arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(move f, list_size, move child, move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        }
+        .Struct { fields } => {
+            let cols: Vec<arrow.Array> = Vec.with_capacity<arrow.Array>(fields.len())
+            for f in fields { cols.push(make_all_null_array(f.data_type, n, what)?) }
+            arrow.Array.Struct(arrow.StructArray.from_parts(fields.clone(), move cols, move nb, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        }
+        _ => {
+            let .Some(w) = dt.primitive_byte_width() else { fail HostError.new(501, "0A000", "column \"$what\" unsupported target type $dt") }
+            arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.zeroed(n * w), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        }
+    }
+}
+
 /// Imports a column and converts its values (typically text from PostgreSQL NUMERIC or SQLite)
-/// to `target`. Errors name the row, column, and target type.
+/// to `target`. Zero-copy when the driver already produced `target`; all-NULL / empty slices
+/// convert cleanly to any `target`; unconvertible non-null values fail with row, column, and type.
 priv fn import_converted_column(
     a: ArrowArray,
     schema_ptr: u64,
@@ -1401,48 +1613,107 @@ priv fn import_converted_column(
     n: u64,
     row_base: u64,
     what: str,
-    target: TargetType,
+    target: arrow.DataType,
+    is_postgres: bool,
 ) -> arrow.Array needs { C, std.Unsafe } fails { HostError } {
     if n == 0 {
-        return arrow.Array.new_empty(target_arrow_type(target)) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") }
+        return make_all_null_array(target, 0, what)?
     }
-    let s: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
-    let fmt: str = read_cstr_lossy(s.format) ?? ""
-    // Fast path: if the driver already produced the exact target Arrow type, import directly.
-    let already: bool = match target {
-        .Double => fmt == "g" && s.dictionary == 0
-        .Float => fmt == "f" && s.dictionary == 0
-        .Int64 => fmt == "l" && s.dictionary == 0
-        .Int32 => fmt == "i" && s.dictionary == 0
-        .Int16 => fmt == "s" && s.dictionary == 0
-        .Int8 => fmt == "c" && s.dictionary == 0
-        .UInt64 => fmt == "L" && s.dictionary == 0
-        .UInt32 => fmt == "I" && s.dictionary == 0
-        .UInt16 => fmt == "S" && s.dictionary == 0
-        .UInt8 => fmt == "C" && s.dictionary == 0
-        .Bool => fmt == "b" && s.dictionary == 0
-        .Utf8 | .Json => fmt == "u" && s.dictionary == 0
-        .Binary => fmt == "z" && s.dictionary == 0
-        .Date32 => (fmt == "tdD" || fmt == "tdm") && s.dictionary == 0
-        .TimestampUs => fmt == "tsu:" && s.dictionary == 0
-        .TimestampTzUs => fmt.starts_with("tsu:") && fmt.len() > 4 && s.dictionary == 0
-        .Uuid => fmt == "w:16" && s.dictionary == 0
-        _ => false
+    // Zero-copy fast path: driver already emitted the exact target type.
+    if c_schema_matches_target(schema_ptr, target) {
+        return import_array(a, schema_ptr, target, from, n, row_base, what, is_postgres, 0)?
     }
-    if already {
-        return import_array(a, schema_ptr, target_arrow_type(target), from, n, what, 0)?
+    // All-NULL fast path: convert an all-NULL slice of any source type to any requested target type.
+    if a.length < 0 || a.offset < 0 || from + n > a.length.to_u64() {
+        fail HostError.new(500, "XX000", "column \"$what\" slice exceeds length")
+    }
+    let i: u64 = a.offset.to_u64() + from
+    let nulls_check: arrow.NullBuffer = read_c_nulls(a, i, n)?
+    if nulls_check.null_count() == n {
+        return make_all_null_array(target, n, what)?
     }
 
-    // Import raw column in its native Arrow type first (handles Utf8, LargeUtf8, Utf8View, Dictionary, ints, floats, etc.).
+    // Import raw column in its native Arrow type first, then convert.
     let dummy_ids: i64 = 0
     let src_field: arrow.Field = import_field_schema(schema_ptr, what, mut dummy_ids, 0, false, false)?
-    let src: arrow.Array = import_array(a, schema_ptr, src_field.data_type, from, n, what, 0)?
+    let src: arrow.Array = import_array(a, schema_ptr, src_field.data_type, from, n, row_base, what, is_postgres, 0)?
     convert_array_to_target(src, target, row_base, what)?
 }
 
-priv fn convert_array_to_target(src: arrow.Array, target: TargetType, row_base: u64, what: str) -> arrow.Array fails { HostError } {
+priv fn convert_array_to_target(src: arrow.Array, target: arrow.DataType, row_base: u64, what: str) -> arrow.Array fails { HostError } {
     let n: u64 = src.len()
-    // Extract text representation per row for conversion.
+    if n == 0 { return make_all_null_array(target, 0, what)? }
+
+    // Recursive List conversion (e.g. List<Utf8> -> List<Float64> or List<Int32>).
+    if target is .List { item } {
+        if src is .List(la) {
+            let item_f: arrow.Field = item.view().to_owned()
+            let converted_vals: arrow.Array = convert_array_to_target(la.values().to_owned(), item_f.data_type, row_base, what)?
+            let nb: arrow.NullBuffer = copy_nulls_of_list(la, what)?
+            let offs_buf: arrow.Buffer = if la.is_large() {
+                let raw: [u8] = la.offsets_bytes()
+                let out: Vec<u8> = Vec.with_capacity<u8>((n + 1) * 4)
+                for k in 0..n + 1 { out.push_u32_le(std.bytes.load_i64_le(raw, k * 8).to_u32()) }
+                arrow.Buffer.from_slice(out)
+            } else {
+                arrow.Buffer.from_slice(la.offsets_bytes())
+            }
+            return arrow.Array.List(arrow.ListArray.from_parts(move item_f, false, move offs_buf, move converted_vals, move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
+        }
+        fail HostError.new(400, "22P02", "row $row_base, column \"$what\": cannot convert non-list values to $target")
+    }
+
+    // Binary target: preserve Binary / LargeBinary / FixedSizeBinary bytes; refuse non-binary scalars.
+    if target is .Binary | .LargeBinary {
+        let large: bool = target is .LargeBinary
+        let kind: arrow.BinaryKind = if large { .LargeBinary } else { .Binary }
+        match src {
+            .Binary(b) => {
+                if b.is_utf8() {
+                    fail HostError.new(400, "22P02", "row $row_base, column \"$what\": cannot convert text column to BLOB")
+                }
+                let offs: Vec<u8> = Vec.with_capacity<u8>((n + 1) * (if large { 8 } else { 4 }))
+                let data: Vec<u8> = []
+                let valid: Vec<u8> = Vec.filled<u8>((n + 7) / 8, 0)
+                let any_null: bool = false
+                if large { offs.push_u64_le(0) } else { offs.push_u32_le(0) }
+                for r in 0..n {
+                    if b.is_valid(r) {
+                        valid[r / 8] |= 1u8 << (r % 8).to_u8()
+                        data.push_bytes(b.bytes_at(r))
+                    } else { any_null = true }
+                    if large { offs.push_u64_le(data.len()) } else { offs.push_u32_le(data.len().to_u32()) }
+                }
+                let nb: arrow.NullBuffer = if any_null {
+                    arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice(valid), 0, n) catch { e => fail HostError.new(500, "XX000", "$e") }
+                } else { arrow.NullBuffer.none(n) }
+                return arrow.Array.Binary(arrow.BinaryArray.from_parts(kind, arrow.Buffer.from_slice(offs), arrow.Buffer.from_slice(data), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "$e") })
+            }
+            .FixedSizeBinary(f) => {
+                let w: u64 = f.byte_width()
+                let raw: [u8] = f.raw_data()
+                let offs: Vec<u8> = Vec.with_capacity<u8>((n + 1) * (if large { 8 } else { 4 }))
+                let data: Vec<u8> = []
+                let valid: Vec<u8> = Vec.filled<u8>((n + 7) / 8, 0)
+                let any_null: bool = false
+                if large { offs.push_u64_le(0) } else { offs.push_u32_le(0) }
+                for r in 0..n {
+                    if f.is_valid(r) {
+                        valid[r / 8] |= 1u8 << (r % 8).to_u8()
+                        for k in 0..w { data.push(raw[r * w + k]) }
+                    } else { any_null = true }
+                    if large { offs.push_u64_le(data.len()) } else { offs.push_u32_le(data.len().to_u32()) }
+                }
+                let nb: arrow.NullBuffer = if any_null {
+                    arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice(valid), 0, n) catch { e => fail HostError.new(500, "XX000", "$e") }
+                } else { arrow.NullBuffer.none(n) }
+                return arrow.Array.Binary(arrow.BinaryArray.from_parts(kind, arrow.Buffer.from_slice(offs), arrow.Buffer.from_slice(data), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "$e") })
+            }
+            _ => fail HostError.new(400, "22P02", "row $row_base, column \"$what\": cannot convert non-binary values to BLOB")
+        }
+    }
+
+    // Extract text representation per row for scalar conversion.
     let texts: Vec<Option<str>> = array_to_opt_texts(src, what)?
     let valid: Vec<u8> = Vec.filled<u8>((n + 7) / 8, 0)
     let any_null: bool = false
@@ -1454,7 +1725,7 @@ priv fn convert_array_to_target(src: arrow.Array, target: TargetType, row_base: 
     } else { arrow.NullBuffer.none(n) }
 
     match target {
-        .Decimal { precision, scale } => {
+        .Decimal128 { precision, scale } => {
             let out: Vec<u8> = Vec.with_capacity<u8>(n * 16)
             for r in 0..n {
                 let .Some(txt) = texts[r] else {
@@ -1472,7 +1743,7 @@ priv fn convert_array_to_target(src: arrow.Array, target: TargetType, row_base: 
             }
             make_prim(.Decimal128 { precision, scale }, out, move nb, n, what)?
         }
-        .Double => {
+        .Float64 => {
             let out: Vec<u8> = Vec.with_capacity<u8>(n * 8)
             for r in 0..n {
                 let .Some(txt) = texts[r] else { out.push_u64_le(0); continue }
@@ -1483,7 +1754,7 @@ priv fn convert_array_to_target(src: arrow.Array, target: TargetType, row_base: 
             }
             make_prim(.Float64, out, move nb, n, what)?
         }
-        .Float => {
+        .Float32 => {
             let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
             for r in 0..n {
                 let .Some(txt) = texts[r] else { out.push_u32_le(0); continue }
@@ -1547,7 +1818,7 @@ priv fn convert_array_to_target(src: arrow.Array, target: TargetType, row_base: 
             }
             make_prim(.Int8, out, move nb, n, what)?
         }
-        .Bool => {
+        .Boolean => {
             let bits: Vec<u8> = Vec.filled<u8>((n + 7) / 8, 0)
             for r in 0..n {
                 let .Some(txt) = texts[r] else { continue }
@@ -1607,7 +1878,7 @@ priv fn convert_array_to_target(src: arrow.Array, target: TargetType, row_base: 
             }
             make_prim(.UInt8, out, move nb, n, what)?
         }
-        .Utf8 | .Json => {
+        .Utf8 => {
             let offs: Vec<u8> = Vec.with_capacity<u8>((n + 1) * 4)
             let data: Vec<u8> = []
             offs.push_u32_le(0)
@@ -1617,20 +1888,32 @@ priv fn convert_array_to_target(src: arrow.Array, target: TargetType, row_base: 
             }
             arrow.Array.Binary(arrow.BinaryArray.from_parts(.Utf8, arrow.Buffer.from_slice(offs), arrow.Buffer.from_slice(data), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "$e") })
         }
-        .Binary => {
-            let offs: Vec<u8> = Vec.with_capacity<u8>((n + 1) * 4)
+        .LargeUtf8 => {
+            let offs: Vec<u8> = Vec.with_capacity<u8>((n + 1) * 8)
             let data: Vec<u8> = []
-            offs.push_u32_le(0)
+            offs.push_u64_le(0)
             for r in 0..n {
                 if texts[r] is .Some(txt) { data.push_bytes(std.bytes.of_str(txt)) }
-                offs.push_u32_le(data.len().to_u32())
+                offs.push_u64_le(data.len())
             }
-            arrow.Array.Binary(arrow.BinaryArray.from_parts(.Binary, arrow.Buffer.from_slice(offs), arrow.Buffer.from_slice(data), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "$e") })
+            arrow.Array.Binary(arrow.BinaryArray.from_parts(.LargeUtf8, arrow.Buffer.from_slice(offs), arrow.Buffer.from_slice(data), move nb, 0, n) catch { e => fail HostError.new(500, "XX000", "$e") })
         }
-        .Date32 | .TimestampUs | .TimestampTzUs | .Uuid => {
-            fail HostError.new(400, "22P02", "column \"$what\" cannot convert driver values to $target")
-        }
-        .Leave => src
+        .Null => arrow.Array.Null(arrow.NullArray.new(n))
+        _ => fail HostError.new(400, "22P02", "row $row_base, column \"$what\": cannot convert driver values to $target")
+    }
+}
+
+priv fn copy_nulls_of_list(la: arrow.ListArray, what: str) -> arrow.NullBuffer fails { HostError } {
+    let n: u64 = la.len()
+    let valid: Vec<u8> = Vec.filled<u8>((n + 7) / 8, 0)
+    let any_null: bool = false
+    for r in 0..n {
+        if la.is_valid(r) { valid[r / 8] |= 1u8 << (r % 8).to_u8() } else { any_null = true }
+    }
+    if any_null {
+        arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice(valid), 0, n) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") }
+    } else {
+        arrow.NullBuffer.none(n)
     }
 }
 
