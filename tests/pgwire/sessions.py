@@ -314,6 +314,50 @@ def cancels(binary):
         check("one that comes when nothing is under way is ignored", rows(c.query("SELECT 2")) == [["2"]])
         c.sendall(make_parse("", "SELECT 3") + make_bind("", "", [], []) + make_execute("") + make_sync())
         check("with the extended protocol too", rows(c.read_until_rfq()) == [["3"]])
+        c.query("CREATE TABLE cc (a INT)")
+        # Enough to be inserted, or to fail, before CopyDone.
+        for what, data in (("cancelled", b"1\n" * 2_000_000), ("malformed", b"x\n" * 2_000_000)):
+            for ending in (b"", make_copy_done()):
+                c.sendall(make_query("COPY cc FROM STDIN"))
+                while c.read_msg()[0] != b"G":
+                    pass
+                if what == "cancelled":
+                    cancel()
+                c.sendall(make_copy_data(data))
+                got = error(c.read_until_rfq())
+                c.sendall(ending)
+                time.sleep(0.1)
+                cancel()
+                then = rows(c.query("SELECT 4"))
+                check(f"a cancel during or after a {what} COPY{' and its late CopyDone' * bool(ending)} leaves the next statement alone", got == {"cancelled": "57014", "malformed": "22P02"}[what] and then == [["4"]], (got, then))
+        # As libpq sends it: a Sync before the rows, which the server ignores.
+        c.sendall(make_parse("", "COPY cc FROM STDIN") + make_bind("", "") + make_execute("", 0) + make_sync())
+        while c.read_msg()[0] != b"G":
+            pass
+        time.sleep(0.1)
+        cancel()
+        c.sendall(make_copy_data(b"1\n") + make_copy_done() + make_sync())
+        got = error(c.read_until_rfq())
+        check("a cancel during a COPY of the extended protocol counts after its first Sync too", got == "57014" and rows(c.query("SELECT 6")) == [["6"]], got)
+        check("and nothing was copied", rows(c.query("SELECT count(*) FROM cc")) == [["0"]])
+        c.close()
+    with PgServer(binary, tls=False, queries=1) as srv:
+        c = srv.connect()
+        c.settimeout(60)
+        others = [srv.connect() for _ in range(6)]
+        for k in others:
+            k.settimeout(60)
+            k.sendall(make_query("SELECT sum(a.i * b.i) FROM range(0, 20000) a(i), range(0, 20000) b(i)"))
+        time.sleep(0.3)
+        began = time.time()
+        c.query("SELECT pg_backend_pid()")
+        waited = time.time() - began
+        for k in others:
+            k.read_until_rfq()
+            k.close()
+        cancel()
+        then = rows(c.query("SELECT 5"))
+        check("nor does one after a statement that waited and needed no engine", waited > 0.05 and then == [["5"]], (waited, then))
         c.close()
 
 
