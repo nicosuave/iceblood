@@ -173,6 +173,21 @@ try:
                 assert not set(others) - set(before) or len(files()) < len(others)
         print("rows and deletes that DuckDB keeps in the catalog are changed, and conflict")
 
+        # DuckDB joins what others did after the transaction began with the files that it sees, before it comes to the table.
+        for theirs, mine in (
+            (["insert into late values (77, 'theirs')", "call ducklake_merge_adjacent_files('lake')"], "merge into lake.late using (select 77 as k) s on late.k = s.k when not matched then insert values (s.k, 'mine')"),
+            (["insert into late values (77, 'theirs')", "call ducklake_merge_adjacent_files('lake')"], 'truncate lake.late'),
+            (['#delete from late where k = 2', "call ducklake_flush_inlined_data('lake')"], "update lake.late set v = 'mine' where k = 2"),
+        ):
+            duck('drop table if exists late'); duck('create table late (k int, v varchar)')
+            for q in ("insert into late select i, 'old' from range(6) r(i)", "insert into late values (50, 'old')", '#delete from late where k = 1'): duck(q.lstrip('#'), 10 if q[0] == '#' else 0)
+            turn = S.begin('select count(*) from lake.orders')
+            for q in theirs: duck(q.lstrip('#'), 10 if q[0] == '#' else 0)
+            now = duck('select * from late order by k')
+            S.run(mine, turn); assert S.commit(turn) == '40001', (theirs, mine, duck('select * from late order by k'))
+            assert duck('select * from late order by k') == now
+        print('changes that DuckDB has joined with older files conflict')
+
     # Conflicts have the SQLSTATE of Iceberg's, and leave nothing.
     turn = S.begin(*change)
     ice('update imports set last_batch = 50 where source_id = 7')
