@@ -6,10 +6,12 @@ Usage:
 """
 import argparse
 import concurrent.futures
+from decimal import Decimal
 import glob
 import http.client
 import json
 import os
+import random
 import secrets
 import shutil
 import signal
@@ -297,6 +299,30 @@ def test_sqlite(binary: str, drv_path: str, tmp: Path, run_10m: bool) -> None:
         assert s_reader.schema.names == ["id", "name"]
         assert s_reader.read_all().num_rows == 0
 
+        # Review #4: /v1/schema without ExecuteSchema refuses DML & WITH+DML with 0A000 and does not execute them
+        for bad_sql in [
+            "INSERT INTO items(id) VALUES (9999)",
+            "/* comment */ (INSERT INTO items(id) VALUES (9999))",
+            "WITH x AS (SELECT 1) INSERT INTO items(id) VALUES (9999)",
+            "UPDATE items SET price = 0",
+            "DELETE FROM items",
+            "SELECT 1; INSERT INTO items(id) VALUES (9999)",
+        ]:
+            st_ro, _, body_ro = child.request("POST", "/v1/schema", bad_sql.encode("utf-8"))
+            assert st_ro >= 400, (bad_sql, st_ro, body_ro)
+            assert json.loads(body_ro)["error"]["sqlstate"] == "0A000", (bad_sql, body_ro)
+        # Ensure nothing was inserted
+        cnt_tbl, _ = child.query_table("SELECT count(*) FROM items WHERE id = 9999")
+        assert cnt_tbl.column(0)[0].as_py() == 0, "refused /v1/schema DML executed!"
+        # Allowed read-only shapes with comments, parens, and quoted DML words inside WITH still work
+        for ok_sql in [
+            "/* ok */ -- line\n SELECT id, name FROM items",
+            "WITH cte AS (SELECT 'INSERT' AS tag, \"delete\" AS d FROM (SELECT 1 AS \"delete\")) SELECT * FROM cte",
+        ]:
+            st_ok, _, body_ok = child.request("POST", "/v1/schema", ok_sql.encode("utf-8"))
+            assert st_ok == 200, (ok_sql, st_ok, body_ok)
+        print("  [sqlite] /v1/schema read-only guard OK")
+
         # Error before stream starts
         st, _, body = child.request("POST", "/v1/query", b"SELECT * FROM definitely_missing_xyz")
         assert st >= 400, (st, body)
@@ -367,6 +393,94 @@ def test_sqlite(binary: str, drv_path: str, tmp: Path, run_10m: bool) -> None:
         assert qinfo["state"] == "failed", qinfo
         assert "NaN" in qinfo["error"]["message"] or "infinity" in qinfo["error"]["message"], qinfo
         assert "d" in qinfo["error"]["message"], qinfo
+
+        # Review #2: 12 open unread queries must not deadlock (pool limit raised to 32 open, 4 idle)
+        big_sql = (
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300000) "
+            "SELECT x, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' AS pad FROM c"
+        )
+        open_conns: list[http.client.HTTPConnection] = []
+        open_resps: list[http.client.HTTPResponse] = []
+        try:
+            for idx in range(12):
+                c12 = http.client.HTTPConnection("127.0.0.1", child.port, timeout=20.0)
+                c12.request(
+                    "POST",
+                    "/v1/query",
+                    body=big_sql.encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {child.token}",
+                        "Iceblood-Query-Id": f"open12_{idx}",
+                        "Content-Length": str(len(big_sql)),
+                    },
+                )
+                r12 = c12.getresponse()
+                assert r12.status == 200, (idx, r12.status)
+                open_conns.append(c12)
+                open_resps.append(r12)
+            # Without reading the first 11 at all, read the 12th completely to its end!
+            raw_12 = open_resps[11].read()
+            tbl_12 = ipc.open_stream(raw_12).read_all()
+            assert tbl_12.num_rows == 300_000, tbl_12.num_rows
+        finally:
+            for c12 in open_conns:
+                try:
+                    c12.close()
+                except Exception:
+                    pass
+        # Verify pool remains healthy after closing the 11 unread clients
+        tbl_after, _ = child.query_table("SELECT 123 AS ok")
+        assert tbl_after.column(0)[0].as_py() == 123
+        print("  [sqlite] 12 open unread queries + read 12th to end OK")
+
+        # Review #2b: cancelling a 33rd query waiting at the 32-connection limit stops waiting immediately
+        open32: list[http.client.HTTPConnection] = []
+        try:
+            for idx in range(32):
+                c32 = http.client.HTTPConnection("127.0.0.1", child.port, timeout=20.0)
+                c32.request(
+                    "POST",
+                    "/v1/query",
+                    body=big_sql.encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {child.token}",
+                        "Iceblood-Query-Id": f"hold32_{idx}",
+                        "Content-Length": str(len(big_sql)),
+                    },
+                )
+                r32 = c32.getresponse()
+                assert r32.status == 200, (idx, r32.status)
+                open32.append(c32)
+            q33_res: list[tuple[int, bytes]] = []
+            q33_done = threading.Event()
+            def run_33():
+                st33, _, b33 = child.request(
+                    "POST",
+                    "/v1/query",
+                    b"SELECT 1",
+                    headers={"Iceblood-Query-Id": "wait33_cancel"},
+                    timeout=15.0,
+                )
+                q33_res.append((st33, b33))
+                q33_done.set()
+            t33 = threading.Thread(target=run_33, daemon=True)
+            t33.start()
+            time.sleep(0.15)
+            t0_33 = time.monotonic()
+            st_c33, _, _ = child.request("DELETE", "/v1/query/wait33_cancel")
+            assert st_c33 == 204
+            assert q33_done.wait(timeout=2.0), "cancelled 33rd query kept waiting at pool limit"
+            dt33_ms = (time.monotonic() - t0_33) * 1000.0
+            assert dt33_ms < 500.0, f"cancelled 33rd query took {dt33_ms:.1f} ms"
+            assert q33_res[0][0] == 499 and json.loads(q33_res[0][1])["error"]["sqlstate"] == "57014", q33_res
+            print(f"  [sqlite] cancel while waiting at 32-conn limit stopped in {dt33_ms:.1f} ms OK")
+        finally:
+            for c32 in open32:
+                try:
+                    c32.close()
+                except Exception:
+                    pass
+            time.sleep(0.1)
 
         # 8 concurrent SQLite scans at once
         def run_scan(k: int) -> int:
@@ -591,6 +705,60 @@ def test_postgres(binary: str, drv_path: str) -> None:
         assert elapsed_ms < 300.0, f"PostgreSQL cancel took {elapsed_ms:.1f} ms (limit 300 ms)"
         print(f"  [postgres] cancel pg_sleep(30) completed in {elapsed_ms:.1f} ms OK")
 
+        # Review #3: DELETE right after request, 50 times with random delays 0..5 ms (cancel must never be lost)
+        rng = random.Random(42)
+        t_race_start = time.monotonic()
+        for r_idx in range(50):
+            qid_r = f"pg_cancel_race_{r_idx}"
+            ev_r = threading.Event()
+            completed_sleep: list[bool] = []
+            def run_race(q=qid_r, ev=ev_r, comp=completed_sleep):
+                try:
+                    child.query_table("SELECT pg_sleep(30)", headers={"Iceblood-Query-Id": q}, timeout=10.0)
+                    comp.append(True)
+                except Exception:
+                    pass
+                finally:
+                    ev.set()
+            tr = threading.Thread(target=run_race, daemon=True)
+            tr.start()
+            delay = rng.uniform(0.0, 0.005)
+            if delay > 0:
+                time.sleep(delay)
+            st_r, _, _ = child.request("DELETE", f"/v1/query/{qid_r}")
+            assert st_r == 204
+            assert ev_r.wait(timeout=3.0), f"cancel race iteration {r_idx} (delay={delay*1000:.2f}ms) lost cancel!"
+            assert not completed_sleep, f"cancel race iteration {r_idx} ran pg_sleep to completion!"
+        print(f"  [postgres] 50x random 0..5ms cancel race completed in {time.monotonic() - t_race_start:.2f} s OK")
+
+        # Review #1: broken connections evicted after pg_terminate_backend (at most one error, then works)
+        t_pre, _ = child.query_table("SELECT 77 AS pre")
+        assert t_pre.column(0)[0].as_py() == 77
+        pst_kill = adbc_driver_manager.AdbcStatement(pcn)
+        pst_kill.set_sql_query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE pid <> pg_backend_pid() AND datname = current_database()"
+        )
+        ps_k, _ = pst_kill.execute_query()
+        pa.RecordBatchReader._import_from_c(ps_k.address).read_all()
+        pst_kill.close()
+        errors_after_kill = 0
+        succeeded_after_kill = False
+        for _ in range(2):
+            try:
+                t_post, _ = child.query_table("SELECT 88 AS post")
+                if t_post.column(0)[0].as_py() == 88:
+                    succeeded_after_kill = True
+                    break
+            except RuntimeError:
+                errors_after_kill += 1
+        assert succeeded_after_kill and errors_after_kill <= 1, (errors_after_kill, succeeded_after_kill)
+        # Follow-up queries must all succeed cleanly too
+        for k in range(4):
+            t_ok, _ = child.query_table(f"SELECT {k} AS v")
+            assert t_ok.column(0)[0].as_py() == k
+        print(f"  [postgres] pg_terminate_backend recovery OK (transient errors={errors_after_kill})")
+
         # 8 concurrent PostgreSQL queries
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             futs = [ex.submit(child.query_table, f"SELECT sum(i) FROM generate_series(1, 10000) AS s(i) WHERE i > {k}") for k in range(8)]
@@ -657,6 +825,9 @@ def test_flightsql(binary: str, drv_path: str) -> None:
             print("  [flightsql] Go driver query OK")
         finally:
             child.close()
+
+        # Review #5a: DECIMAL256 ("d:P,S,256") end-to-end via real Go Flight SQL driver + pyarrow.flight
+        _test_flightsql_decimal256(binary, drv_path)
     finally:
         srv.terminate()
         try:
@@ -666,15 +837,110 @@ def test_flightsql(binary: str, drv_path: str) -> None:
             srv.wait(timeout=5)
 
 
-def test_duckdb(binary: str, drv_info: dict) -> None:
+def _pb_varint(n: int) -> bytes:
+    out = bytearray()
+    while n >= 0x80:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def _pb_bytes(field_no: int, data: bytes) -> bytes:
+    return _pb_varint((field_no << 3) | 2) + _pb_varint(len(data)) + data
+
+
+def _test_flightsql_decimal256(binary: str, drv_path: str) -> None:
+    import pyarrow.flight as fl
+
+    d256_tbl = pa.table(
+        {
+            "c_narrow": pa.array(
+                [Decimal("123456.7890"), Decimal("-0.0005"), None],
+                type=pa.decimal256(38, 4),
+            ),
+            "c_wide": pa.array(
+                [Decimal("1234567890123456789012345678901234567890.123456"), Decimal("-2.500000"), None],
+                type=pa.decimal256(50, 6),
+            ),
+        }
+    )
+    ticket_val = _pb_bytes(1, b"dec256_q")
+    ticket_any = (
+        _pb_bytes(1, b"type.googleapis.com/arrow.flight.protocol.sql.TicketStatementQuery")
+        + _pb_bytes(2, ticket_val)
+    )
+
+    class Dec256FlightServer(fl.FlightServerBase):
+        def get_flight_info(self, context, descriptor):
+            if descriptor.command and b"CommandStatementQuery" not in descriptor.command:
+                raise fl.FlightUnimplementedError("only CommandStatementQuery implemented")
+            return fl.FlightInfo(
+                d256_tbl.schema,
+                descriptor,
+                [fl.FlightEndpoint(ticket_any, [])],
+                d256_tbl.num_rows,
+                -1,
+            )
+
+        def do_get(self, context, ticket):
+            return fl.RecordBatchStream(d256_tbl)
+
+    port = find_free_port()
+    srv = Dec256FlightServer(f"grpc+tcp://127.0.0.1:{port}")
+    t = threading.Thread(target=srv.serve, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                break
+        except OSError:
+            time.sleep(0.02)
+    try:
+        child = ChildClient(binary, drv_path, {"uri": f"grpc+tcp://127.0.0.1:{port}"})
+        try:
+            assert child.port is not None, child.handshake
+            got, _ = child.query_table("SELECT 1")
+            assert got.num_rows == 3
+            f_narrow = got.schema.field("c_narrow")
+            f_wide = got.schema.field("c_wide")
+            assert f_narrow.type == pa.decimal128(38, 4), f_narrow
+            assert not (f_narrow.metadata and b"iceblood:converted" in f_narrow.metadata), f_narrow.metadata
+            assert str(got.column("c_narrow")[0].as_py()) == "123456.7890"
+            assert str(got.column("c_narrow")[1].as_py()) == "-0.0005"
+            assert got.column("c_narrow")[2].as_py() is None
+
+            assert f_wide.type == pa.float64(), f_wide
+            assert f_wide.metadata and f_wide.metadata.get(b"iceblood:converted") == b"true", f_wide.metadata
+            assert abs(got.column("c_wide")[0].as_py() - 1.2345678901234568e39) / 1.2345678901234568e39 < 1e-12
+            assert got.column("c_wide")[1].as_py() == -2.5
+            assert got.column("c_wide")[2].as_py() is None
+            print("  [flightsql] DECIMAL256 narrow (Decimal128) & wide (DOUBLE + iceblood:converted) OK")
+        finally:
+            child.close()
+    finally:
+        srv.shutdown()
+        t.join(timeout=5)
+
+
+def test_duckdb(binary: str, drv_info: dict, tmp: Path) -> None:
     print("=== Testing DuckDB ADBC driver ===")
+    import duckdb as _ddb_mod
+
+    ddb_path = tmp / "test.duckdb"
+    dcon = _ddb_mod.connect(str(ddb_path))
+    dcon.execute("CREATE TABLE t_mixed (id INT, u UNION(num INT, txt VARCHAR), label VARCHAR)")
+    dcon.execute("INSERT INTO t_mixed VALUES (1, 42, 'ok')")
+    dcon.close()
+
     env_extra = {}
     if drv_info.get("ld_preload"):
         env_extra["LD_PRELOAD"] = drv_info["ld_preload"]
     child = ChildClient(
         binary,
         drv_info["path"],
-        {"path": ":memory:"},
+        {"path": str(ddb_path)},
         entrypoint=drv_info["entrypoint"],
         env_extra=env_extra,
     )
@@ -734,7 +1000,26 @@ def test_duckdb(binary: str, drv_info: dict) -> None:
             "POST", "/v1/adbc/tables", json.dumps({"catalog": d_schemas[0][0], "schema": d_schemas[0][1]}).encode()
         )
         assert st_dt == 200, (st_dt, body_dt)
-        print(f"  [duckdb] DuckDB ADBC query (nested, Map, rich types, {len(batches)} split batches, metadata) OK")
+
+        # Review #5b: /v1/adbc/table marks unsupported column (DuckDB UNION) as Null + iceblood:unsupported
+        st_ut, _, body_ut = child.request(
+            "POST",
+            "/v1/adbc/table",
+            json.dumps({"catalog": d_schemas[0][0], "schema": d_schemas[0][1], "name": "t_mixed"}).encode(),
+        )
+        assert st_ut == 200, (st_ut, body_ut)
+        u_sch = ipc.open_stream(body_ut).schema
+        assert u_sch.field("id").type == pa.int32(), u_sch
+        assert u_sch.field("label").type == pa.string(), u_sch
+        fu = u_sch.field("u")
+        assert fu.type == pa.null(), fu
+        assert fu.metadata and fu.metadata.get(b"iceblood:unsupported"), fu.metadata
+        # Selecting readable columns succeeds; selecting the unsupported column fails 501 / 0A000
+        t_good, _ = child.query_table("SELECT id, label FROM t_mixed")
+        assert t_good.column("id")[0].as_py() == 1 and t_good.column("label")[0].as_py() == "ok"
+        st_bad_u, _, body_bad_u = child.request("POST", "/v1/query", b"SELECT u FROM t_mixed")
+        assert st_bad_u == 501 and json.loads(body_bad_u)["error"]["sqlstate"] == "0A000", (st_bad_u, body_bad_u)
+        print(f"  [duckdb] DuckDB ADBC query (nested, Map, rich types, {len(batches)} split batches, metadata, unsupported col) OK")
     finally:
         child.close()
 
@@ -848,7 +1133,7 @@ def main() -> int:
         if "flightsql" in wanted and "flightsql" in discovered:
             test_flightsql(binary, discovered["flightsql"]["path"])
         if "duckdb" in wanted and "duckdb" in discovered:
-            test_duckdb(binary, discovered["duckdb"])
+            test_duckdb(binary, discovered["duckdb"], tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("ALL ADBC CHILD TESTS PASSED")

@@ -154,12 +154,15 @@ pub struct ColumnPlan {
 /// Imports a top-level record-batch `ArrowSchema` into an `arrow.Schema` and per-column conversion plan.
 /// When `sql_types` is true, annotates `iceblood:type` for known extension types (`arrow.json`, `arrow.uuid`).
 /// When `include_source` is true, annotates `iceblood:source` from driver type metadata.
+/// When `allow_unsupported` is true (used by `/v1/adbc/table`), columns with unsupported types are
+/// returned as `Null` with `iceblood:unsupported` metadata instead of failing the whole schema.
 priv fn import_schema(
     schema_ptr: u64,
     overrides: [TargetType],
     pg_numerics: [(str, u8, i8)],
     sql_types: bool,
     include_source: bool,
+    allow_unsupported: bool = false,
 ) -> (arrow.Schema, Vec<ColumnPlan>) needs { C, std.Unsafe } fails { HostError } {
     let s: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
     let fmt: str = read_cstr_lossy(s.format) ?? ""
@@ -171,8 +174,9 @@ priv fn import_schema(
     let dict_ids: i64 = 0
     for i in 0..s.n_children.to_u64() {
         let child_ptr: u64 = at<u64>(s.children + i * 8).read()
-        let raw_meta: Vec<arrow.MetadataEntry> = read_schema_metadata(at<ArrowSchema>(child_ptr).read().metadata)
-        let col_name: str = read_cstr_lossy(at<ArrowSchema>(child_ptr).read().name) ?? "col_$i"
+        let child_s: ArrowSchema = at<ArrowSchema>(child_ptr).read()
+        let raw_meta: Vec<arrow.MetadataEntry> = read_schema_metadata(child_s.metadata)
+        let col_name: str = read_cstr_lossy(child_s.name) ?? "col_$i"
         let ov: TargetType = if i < overrides.len() { overrides[i] } else { .Leave }
         let pg_num: bool = is_pg_numeric_meta(raw_meta)
         let plan = ColumnPlan { target: ov, is_pg_numeric: pg_num }
@@ -192,12 +196,20 @@ priv fn import_schema(
         }
 
         let field: arrow.Field = if plan.target != .Leave {
-            let cs: ArrowSchema = at<ArrowSchema>(child_ptr).read()
             let dt: arrow.DataType = target_arrow_type(plan.target)
             let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, dt, sql_types, include_source, plan.converted_unbounded)
             if sql_types && plan.target == .Json { meta_set(mut meta, "iceblood:type", "JSON") }
             if sql_types && plan.target == .Uuid { meta_set(mut meta, "iceblood:type", "UUID") }
-            arrow.Field { name: col_name.clone(), data_type: move dt, nullable: cs.flags & ARROW_FLAG_NULLABLE != 0 || true, dict_id: .None, metadata: move meta }
+            arrow.Field { name: col_name.clone(), data_type: move dt, nullable: child_s.flags & ARROW_FLAG_NULLABLE != 0 || true, dict_id: .None, metadata: move meta }
+        } else if allow_unsupported {
+            match try import_field_schema(child_ptr, col_name, mut dict_ids, 0, sql_types, include_source) {
+                .Ok(f) => arrow.Field { nullable: true, ..f }
+                .Err(_) => {
+                    let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, .Null, false, include_source, false)
+                    meta_set(mut meta, "iceblood:unsupported", unsupported_type_label(child_s, raw_meta))
+                    arrow.Field { name: col_name.clone(), data_type: .Null, nullable: true, dict_id: .None, metadata: move meta }
+                }
+            }
         } else {
             let f: arrow.Field = import_field_schema(child_ptr, col_name, mut dict_ids, 0, sql_types, include_source)?
             arrow.Field { nullable: true, ..f }
@@ -206,6 +218,14 @@ priv fn import_schema(
         plans.push(plan)
     }
     (arrow.Schema.new(move fields), move plans)
+}
+
+priv fn unsupported_type_label(s: ArrowSchema, raw_meta: [arrow.MetadataEntry]) -> str needs { C, std.Unsafe } {
+    if source_type_name(raw_meta) is .Some(src) && src.len() > 0 { return src }
+    if meta_get(raw_meta, "ARROW:extension:name") is .Some(ext) && ext.len() > 0 { return ext }
+    let fmt: str = read_cstr_lossy(s.format) ?? ""
+    if fmt.len() > 0 { return fmt }
+    "unknown"
 }
 
 priv fn target_arrow_type(t: TargetType) -> arrow.DataType {
@@ -319,8 +339,8 @@ priv fn import_field_schema(
         return arrow.Field { name: move name, data_type: vf.data_type, nullable: true, dict_id: vf.dict_id, metadata: move meta }
     }
 
-    let dt: arrow.DataType = parse_c_format_type(s, fmt, what, mut dict_ids, depth, sql_types)?
-    let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, dt, sql_types, include_source, false)
+    let (dt, converted): (arrow.DataType, bool) = parse_c_format_type(s, fmt, what, mut dict_ids, depth, sql_types)?
+    let meta: Vec<arrow.MetadataEntry> = build_field_meta(raw_meta, dt, sql_types, include_source, converted)
     arrow.Field { name: move name, data_type: move dt, nullable: nullable, dict_id: .None, metadata: move meta }
 }
 
@@ -347,37 +367,38 @@ priv fn parse_c_format_type(
     mut dict_ids: i64,
     depth: u64,
     sql_types: bool,
-) -> arrow.DataType needs { C, std.Unsafe } fails { HostError } {
+) -> (arrow.DataType, bool) needs { C, std.Unsafe } fails { HostError } {
     match fmt {
-        "n" => return .Null
-        "b" => return .Boolean
-        "c" => return .Int8
-        "C" => return .UInt8
-        "s" => return .Int16
-        "S" => return .UInt16
-        "i" => return .Int32
-        "I" => return .UInt32
-        "l" => return .Int64
-        "L" => return .UInt64
-        "e" | "f" => return .Float32
-        "g" => return .Float64
-        "u" => return .Utf8
-        "U" | "vu" => return .LargeUtf8
-        "z" => return .Binary
-        "Z" | "vz" => return .LargeBinary
-        "tdD" | "tdm" => return .Date32
-        "tts" | "ttm" | "ttu" => return .Time64 { unit: .Microsecond }
-        "ttn" => return .Time64 { unit: .Nanosecond }
-        "tin" | "tiM" | "tiD" | "tDs" | "tDm" | "tDu" | "tDn" => return .IntervalMonthDayNano
+        "n" => return (.Null, false)
+        "b" => return (.Boolean, false)
+        "c" => return (.Int8, false)
+        "C" => return (.UInt8, false)
+        "s" => return (.Int16, false)
+        "S" => return (.UInt16, false)
+        "i" => return (.Int32, false)
+        "I" => return (.UInt32, false)
+        "l" => return (.Int64, false)
+        "L" => return (.UInt64, false)
+        "e" | "f" => return (.Float32, false)
+        "g" => return (.Float64, false)
+        "u" => return (.Utf8, false)
+        "U" | "vu" => return (.LargeUtf8, false)
+        "z" => return (.Binary, false)
+        "Z" | "vz" => return (.LargeBinary, false)
+        "tdD" | "tdm" => return (.Date32, false)
+        "tts" | "ttm" | "ttu" => return (.Time64 { unit: .Microsecond }, false)
+        "ttn" => return (.Time64 { unit: .Nanosecond }, false)
+        "tin" | "tiM" | "tiD" | "tDs" | "tDm" | "tDu" | "tDn" => return (.IntervalMonthDayNano, false)
         _ => ()
     }
     if fmt.starts_with("w:") {
         let width: u64 = std.text.parse_u64(fmt[2..fmt.len()]) catch { _ => fail unsupported_col_type(what, fmt) }
-        return .FixedSizeBinary { byte_width: width.to_i32() }
+        return (.FixedSizeBinary { byte_width: width.to_i32() }, false)
     }
     if fmt.starts_with("d:") {
-        let (prec, scale, _width, _zeros) = parse_c_decimal_fmt(fmt, what)?
-        return .Decimal128 { precision: prec, scale: scale }
+        let df: DecimalFmt = parse_c_decimal_fmt(fmt, what)?
+        if df.wide { return (.Float64, true) }
+        return (.Decimal128 { precision: df.precision, scale: df.scale }, false)
     }
     if fmt.starts_with("ts") && fmt.len() >= 4 && fmt.byte(3) == ':' {
         let unit: arrow.TimeUnit = match fmt.byte(2) {
@@ -385,7 +406,7 @@ priv fn parse_c_format_type(
             _ => fail unsupported_col_type(what, fmt)
         }
         let tz: Option<str> = if fmt.len() == 4 { .None } else { .Some(fmt[4..fmt.len()].clone()) }
-        return .Timestamp { unit: unit, timezone: tz }
+        return (.Timestamp { unit: unit, timezone: tz }, false)
     }
     if fmt == "+s" {
         if s.n_children < 0 { fail unsupported_col_type(what, fmt) }
@@ -394,23 +415,23 @@ priv fn parse_c_format_type(
             let kf: arrow.Field = import_field_schema(at<u64>(s.children + k * 8).read(), what, mut dict_ids, depth + 1, sql_types, false)?
             kids.push(arrow.Field { nullable: true, ..kf })
         }
-        return .Struct { fields: move kids }
+        return (.Struct { fields: move kids }, false)
     }
     if fmt == "+l" || fmt == "+vl" {
         if s.n_children != 1 { fail unsupported_col_type(what, fmt) }
         let item: arrow.Field = import_field_schema(at<u64>(s.children).read(), what, mut dict_ids, depth + 1, sql_types, false)?
-        return .List { item: std.Box.new(arrow.Field { nullable: true, ..item }) }
+        return (.List { item: std.Box.new(arrow.Field { nullable: true, ..item }) }, false)
     }
     if fmt == "+L" || fmt == "+vL" {
         if s.n_children != 1 { fail unsupported_col_type(what, fmt) }
         let item: arrow.Field = import_field_schema(at<u64>(s.children).read(), what, mut dict_ids, depth + 1, sql_types, false)?
-        return .LargeList { item: std.Box.new(arrow.Field { nullable: true, ..item }) }
+        return (.LargeList { item: std.Box.new(arrow.Field { nullable: true, ..item }) }, false)
     }
     if fmt.starts_with("+w:") {
         if s.n_children != 1 { fail unsupported_col_type(what, fmt) }
         let size: u64 = std.text.parse_u64(fmt[3..fmt.len()]) catch { _ => fail unsupported_col_type(what, fmt) }
         let item: arrow.Field = import_field_schema(at<u64>(s.children).read(), what, mut dict_ids, depth + 1, sql_types, false)?
-        return .FixedSizeList { item: std.Box.new(arrow.Field { nullable: true, ..item }), list_size: size.to_i32() }
+        return (.FixedSizeList { item: std.Box.new(arrow.Field { nullable: true, ..item }), list_size: size.to_i32() }, false)
     }
     if fmt == "+m" {
         if s.n_children != 1 { fail unsupported_col_type(what, fmt) }
@@ -425,10 +446,10 @@ priv fn parse_c_format_type(
             nullable: false,
             ..entries
         }
-        return .Map {
+        return (.Map {
             entries: std.Box.new(move fixed_entries),
             sorted: s.flags & ARROW_FLAG_MAP_KEYS_SORTED != 0,
-        }
+        }, false)
     }
     fail unsupported_col_type(what, fmt)
 }
@@ -437,18 +458,38 @@ priv fn unsupported_col_type(what: str, fmt: str) -> HostError {
     HostError.new(501, "0A000", "column \"$what\" has unsupported Arrow type \"$fmt\"")
 }
 
-priv fn parse_c_decimal_fmt(fmt: str, what: str) -> (u8, i8, u64, u64) fails { HostError } {
+@derive(Copy)
+priv struct DecimalFmt {
+    precision: u8 = 0
+    scale: i8 = 0
+    raw_scale: i64 = 0
+    width: u64 = 16
+    zeros: u64 = 0
+    wide: bool = false
+}
+
+priv fn parse_c_decimal_fmt(fmt: str, what: str) -> DecimalFmt fails { HostError } {
     let parts: Vec<str> = [p.clone() for p in fmt[2..fmt.len()].clone().split(",")]
     if parts.len() != 2 && parts.len() != 3 { fail unsupported_col_type(what, fmt) }
     let bits: str = if parts.len() == 3 { parts[2].clone() } else { "128" }
-    let width: u64 = match bits { "32" => 4, "64" => 8, "128" => 16, _ => fail unsupported_col_type(what, fmt) }
+    let width: u64 = match bits { "32" => 4, "64" => 8, "128" => 16, "256" => 32, _ => fail unsupported_col_type(what, fmt) }
     let precision: u64 = std.text.parse_u64(parts[0]) catch { _ => fail unsupported_col_type(what, fmt) }
     let scale: i64 = std.text.parse_i64(parts[1]) catch { _ => fail unsupported_col_type(what, fmt) }
+    if precision == 0 { fail unsupported_col_type(what, fmt) }
+    if width == 32 {
+        if precision > 76 || scale < -76 || scale > 76 { fail unsupported_col_type(what, fmt) }
+        let zeros: u64 = if scale < 0 { (0 - scale).to_u64() } else { 0 }
+        let digits: u64 = precision + zeros
+        if precision > 38 || digits > 38 || scale > 38 {
+            return DecimalFmt { raw_scale: scale, width: 32, wide: true }
+        }
+        return DecimalFmt { precision: digits.to_u8(), scale: std.num.max(scale, 0).to_i8(), raw_scale: scale, width: 32, zeros: zeros, wide: false }
+    }
     let zeros: u64 = if scale < 0 { std.num.min((0 - std.num.max(scale, -39)).to_u64(), 39) } else { 0 }
-    if scale > 38 || precision == 0 { fail unsupported_col_type(what, fmt) }
+    if scale > 38 { fail unsupported_col_type(what, fmt) }
     let digits: u64 = std.num.min(precision, 39) + zeros
     if digits < 1 || digits > 38 { fail unsupported_col_type(what, fmt) }
-    (digits.to_u8(), std.num.max(scale, 0).to_i8(), width, zeros)
+    DecimalFmt { precision: digits.to_u8(), scale: std.num.max(scale, 0).to_i8(), raw_scale: scale, width: width, zeros: zeros, wide: false }
 }
 
 // ---------------------------------------------------------------------------
@@ -494,6 +535,7 @@ priv fn estimate_col_bytes(a: ArrowArray, schema_ptr: u64, from: u64, n: u64) ->
         }
     }
     if fmt is "vu" | "vz" { return n * 24 }
+    if fmt.starts_with("d:") && fmt.ends_with(",256") { return n * 32 }
     if fmt is "d:38,0" || fmt.starts_with("d:") || fmt == "tin" { return n * 16 }
     if fmt is "l" | "L" | "g" | "tdm" | "ttu" | "ttn" || fmt.starts_with("ts") { return n * 8 }
     if fmt is "i" | "I" | "f" | "tdD" | "tts" | "ttm" { return n * 4 }
@@ -1222,20 +1264,45 @@ priv fn import_fixed(
         return make_prim(.IntervalMonthDayNano, out, move nulls, n, what)?
     }
     if fmt.starts_with("d:") {
-        let (prec, scale, width, zeros) = parse_c_decimal_fmt(fmt, what)?
-        let kind = arrow.DataType.Decimal128 { precision: prec, scale: scale }
-        let raw: Vec<u8> = read_c_fixed_buf(a, 1, i, n, width, what)?
-        if width == 16 && zeros == 0 {
+        let df: DecimalFmt = parse_c_decimal_fmt(fmt, what)?
+        let raw: Vec<u8> = read_c_fixed_buf(a, 1, i, n, df.width, what)?
+        if df.wide {
+            let out: Vec<u8> = Vec.with_capacity<u8>(n * 8)
+            for r in 0..n {
+                let f: f64 = if !nulls.is_valid(r) { 0.0 } else {
+                    let w0: u64 = std.bytes.load_u64_le(raw, r * 32)
+                    let w1: u64 = std.bytes.load_u64_le(raw, r * 32 + 8)
+                    let w2: u64 = std.bytes.load_u64_le(raw, r * 32 + 16)
+                    let w3: u64 = std.bytes.load_u64_le(raw, r * 32 + 24)
+                    decimal256_to_f64(w0, w1, w2, w3, df.raw_scale)
+                }
+                out.push_u64_le(std.f64.to_bits(f))
+            }
+            return make_prim(.Float64, out, move nulls, n, what)?
+        }
+        let kind = arrow.DataType.Decimal128 { precision: df.precision, scale: df.scale }
+        if df.width == 16 && df.zeros == 0 {
             return make_prim(kind, raw, move nulls, n, what)?
         }
-        let .Some(factor) = Int128.pow10(zeros.to_u32()) else { fail unsupported_col_type(what, fmt) }
+        let .Some(factor) = Int128.pow10(df.zeros.to_u32()) else { fail unsupported_col_type(what, fmt) }
         let out: Vec<u8> = Vec.with_capacity<u8>(n * 16)
         for r in 0..n {
             let v: Int128 = if !nulls.is_valid(r) { Int128.of(0) } else {
-                match width {
+                match df.width {
                     4 => Int128.of(std.bytes.load_i32_le(raw, r * 4).to_i64())
                     8 => Int128.of(std.bytes.load_i64_le(raw, r * 8))
-                    _ => Int128 { lo: std.bytes.load_u64_le(raw, r * 16), hi: std.bytes.load_i64_le(raw, r * 16 + 8) }
+                    16 => Int128 { lo: std.bytes.load_u64_le(raw, r * 16), hi: std.bytes.load_i64_le(raw, r * 16 + 8) }
+                    _ => {
+                        let w0: u64 = std.bytes.load_u64_le(raw, r * 32)
+                        let w1: u64 = std.bytes.load_u64_le(raw, r * 32 + 8)
+                        let w2: u64 = std.bytes.load_u64_le(raw, r * 32 + 16)
+                        let w3: u64 = std.bytes.load_u64_le(raw, r * 32 + 24)
+                        let sign_ext: u64 = if w1.to_i64() < 0 { 0xffff_ffff_ffff_ffff } else { 0 }
+                        if w2 != sign_ext || w3 != sign_ext {
+                            fail HostError.new(400, "22003", "column \"$what\" decimal256 value overflows 38 digits")
+                        }
+                        Int128 { lo: w0, hi: w1.to_i64() }
+                    }
                 }
             }
             let .Some(scaled) = v.mul(factor) else {
@@ -1269,6 +1336,46 @@ priv fn make_prim(move kind: arrow.DataType, data: Vec<u8>, move nulls: arrow.Nu
     arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move kind, arrow.Buffer.from_slice(data), move nulls, 0, n) catch { e => {
         fail HostError.new(500, "XX000", "column \"$what\": $e")
     } })
+}
+
+@overflow(wrap)
+priv fn decimal256_to_f64(w0: u64, w1: u64, w2: u64, w3: u64, scale: i64) -> f64 {
+    let neg: bool = w3.to_i64() < 0
+    let (m0, m1, m2, m3): (u64, u64, u64, u64) = if !neg {
+        (w0, w1, w2, w3)
+    } else {
+        let i0: u64 = (0xffff_ffff_ffff_ffff - w0) + 1
+        let c0: u64 = if i0 == 0 { 1 } else { 0 }
+        let i1: u64 = (0xffff_ffff_ffff_ffff - w1) + c0
+        let c1: u64 = if c0 == 1 && i1 == 0 { 1 } else { 0 }
+        let i2: u64 = (0xffff_ffff_ffff_ffff - w2) + c1
+        let c2: u64 = if c1 == 1 && i2 == 0 { 1 } else { 0 }
+        let i3: u64 = (0xffff_ffff_ffff_ffff - w3) + c2
+        (i0, i1, i2, i3)
+    }
+    let two64: f64 = 18446744073709551616.0
+    let val: f64 = ((m3.to_f64() * two64 + m2.to_f64()) * two64 + m1.to_f64()) * two64 + m0.to_f64()
+    if val == 0.0 { return 0.0 }
+    if scale > 0 {
+        let rem: i64 = scale
+        while rem >= 18 {
+            val = val / 1_000_000_000_000_000_000.0
+            rem -= 18
+        }
+        let div: f64 = 1.0
+        for _ in 0..rem.to_u64() { div = div * 10.0 }
+        val = val / div
+    } else if scale < 0 {
+        let rem: i64 = 0 - scale
+        while rem >= 18 {
+            val = val * 1_000_000_000_000_000_000.0
+            rem -= 18
+        }
+        let mult: f64 = 1.0
+        for _ in 0..rem.to_u64() { mult = mult * 10.0 }
+        val = val * mult
+    }
+    if neg { 0.0 - val } else { val }
 }
 
 @overflow(wrap)
