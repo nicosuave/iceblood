@@ -29,4 +29,5 @@ Each file in `queries/` gives its reason in its header. A case can be in several
 ## Packaging
 
 - The library needs glibc 2.34. The Foundry's default limit is 2.17, so its checks need `manylinux = "manylinux_2_34"`.
+- On macOS, the library needs macOS 15, which is what Blood builds for. The Foundry's default limit is 13.0, so its checks need `macos-deployment-target = "15.0"`.
 - On Windows, the library exports 51 functions besides the entry points of ADBC. The Foundry checks this on Linux and macOS only. Up to 0.5.0, the libraries for Linux and macOS export them too and fail that check.

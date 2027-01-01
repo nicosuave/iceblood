@@ -424,10 +424,16 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
     if draws_in(fixed_step) { return .None }
     let col_types: Vec<exec.Type> = [r.columns[id].typ for id in ids]
     let has_keep: bool = c.all && c.keep.len() > 0
+    let batch_keep: bool = has_keep && c.limit is .None && c.reader is .None
     let narrowed: bool = c.all && (has_keep || c.keep_ids is .Some(_))
     let out_ids: Vec<u64> = if narrowed { c.keep_ids.clone() ?? ids.clone() } else { ids.clone() }
     let keep_cols: Option<Vec<u64>> = if c.all && c.keep_ids is .Some(ks) {
         .Some([k for k in 0..ids.len() if ks.contains(ids[k])])
+    } else { .None }
+    let pending_cols_opt: Option<Vec<u64>> = if batch_keep {
+        let pcols: Vec<u64> = [k for k in 0..ids.len() if out_ids.contains(ids[k]) || c.keep.any(|e: exec.Ex| -> bool { e.touches([ids[k]]) })]
+        if pcols.len() == 0 { pcols.push(0) }
+        .Some(move pcols)
     } else { .None }
     let total: u64 = 0
     let kept: u64 = 0
@@ -457,15 +463,19 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                 return .Some(base_table)
             }
         }
-        let .Some(p) = r.ctx.prepare_rerun(base_table, ids, col_types, keep_cols, has_keep) else { return .None }
+        let .Some(p) = r.ctx.prepare_rerun(base_table, ids, col_types, keep_cols, has_keep, pending_cols_opt) else { return .None }
         prep = move p
     }
     let work_table: u64 = prep.work
     let out_table: u64 = prep.out
+    let pending_table: Option<u64> = prep.pending
+    let pending_cols: Vec<u64> = prep.pending_cols.clone()
+    let keep_src: u64 = pending_table ?? work_table
     let keep_rr: Vec<exec.Rerun> = if has_keep {
-        let .Some(kr) = build_keep_rerun(mut r, c, work_table, out_table, out_ids, prep.out_dicts, prep.out_types, pool)? else {
+        let .Some(kr) = build_keep_rerun(mut r, c, keep_src, out_table, out_ids, prep.out_dicts, prep.out_types, pool)? else {
             r.ctx.empty(work_table)
             r.ctx.empty(out_table)
+            if pending_table is .Some(pt) { r.ctx.empty(pt) }
             return .None
         }
         [move kr]
@@ -476,6 +486,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
         if std.mem.replace<Option<exec.Known>>(mut seen, .None) is .Some(k2) { k2.release() }
         r.ctx.empty(work_table)
         r.ctx.empty(out_table)
+        if pending_table is .Some(pt) { r.ctx.empty(pt) }
         return .None
     }
     let built: Option<exec.Rerun> = if std.mem.replace<Option<exec.Known>>(mut seen, .None) is .Some(k2) {
@@ -488,19 +499,28 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
     let .Some(runner) = built else {
         r.ctx.empty(work_table)
         r.ctx.empty(out_table)
+        if pending_table is .Some(pt) { r.ctx.empty(pt) }
         return .None
     }
     if r.ctx.is_alone(base_table) { r.ctx.empty(base_table) }
     if narrowed {
-        let first_kept: u64 = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { total }
-        kept = if c.reader is .Some(reader) {
-            if first_kept > 0 { rows_read(mut r, c, reader.view(), work_table, pool)? } else { 0 }
-        } else { first_kept }
-        if c.limit is .Some(n) && kept >= n {
-            r.ctx.empty(work_table)
-            r.trace.push("recursion: 0 turns, $total rows")
-            restore(mut r, c, shared, known.clone())
-            return .Some(out_table)
+        if batch_keep {
+            if total >= exec.BATCH {
+                let _ = keep_rr[0].filter_table_into_out(mut r.ctx, work_table, pending_cols, pool.halted())?
+            } else if total > 0 {
+                runner.append_work_to_pending(mut r.ctx)
+            }
+        } else {
+            let first_kept: u64 = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { total }
+            kept = if c.reader is .Some(reader) {
+                if first_kept > 0 { rows_read(mut r, c, reader.view(), work_table, pool)? } else { 0 }
+            } else { first_kept }
+            if c.limit is .Some(n) && kept >= n {
+                r.ctx.empty(work_table)
+                r.trace.push("recursion: 0 turns, $total rows")
+                restore(mut r, c, shared, known.clone())
+                return .Some(out_table)
+            }
         }
     }
     let reader_rr: Vec<exec.Rerun> = build_reader_rerun(mut r, c, work_table, pool)?
@@ -539,15 +559,35 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                             if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) { done_parts.push(part) }
                         }
                     } else if added > 0 {
-                        added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
-                        if runner.maybe_compact_work_dicts(mut r.ctx) {
-                            if has_keep { keep_rr[0].reset_caches() }
-                            if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
-                        }
-                        if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
-                            done_parts.push(part)
-                            if has_keep { keep_rr[0].reset_caches() }
-                            if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                        if batch_keep {
+                            if added >= exec.BATCH {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                let _ = keep_rr[0].filter_table_into_out(mut r.ctx, work_table, pending_cols, pool.halted())?
+                            } else if runner.pending_over_limit(r.ctx, pool.tight()) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                            }
+                            if runner.needs_compact_work_dicts(r.ctx) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                if runner.compact_work_dicts(mut r.ctx) { keep_rr[0].reset_caches() }
+                            }
+                            if runner.would_spill(r.ctx, pool.tight()) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                    done_parts.push(part)
+                                    keep_rr[0].reset_caches()
+                                }
+                            }
+                        } else {
+                            added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                            if runner.maybe_compact_work_dicts(mut r.ctx) {
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
+                            if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                done_parts.push(part)
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
                         }
                     }
                 }
@@ -559,15 +599,38 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                         r.ctx.empty(raw_work)
                         r.ctx.empty(dedup)
                         if added > 0 {
-                            added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
-                            if runner.maybe_compact_work_dicts(mut r.ctx) {
-                                if has_keep { keep_rr[0].reset_caches() }
-                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
-                            }
-                            if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
-                                done_parts.push(part)
-                                if has_keep { keep_rr[0].reset_caches() }
-                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            if batch_keep {
+                                if added >= exec.BATCH {
+                                    let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                    let _ = keep_rr[0].filter_table_into_out(mut r.ctx, work_table, pending_cols, pool.halted())?
+                                } else {
+                                    runner.append_work_to_pending(mut r.ctx)
+                                    if runner.pending_over_limit(r.ctx, pool.tight()) {
+                                        let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                    }
+                                }
+                                if runner.needs_compact_work_dicts(r.ctx) {
+                                    let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                    if runner.compact_work_dicts(mut r.ctx) { keep_rr[0].reset_caches() }
+                                }
+                                if runner.would_spill(r.ctx, pool.tight()) {
+                                    let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                    if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                        done_parts.push(part)
+                                        keep_rr[0].reset_caches()
+                                    }
+                                }
+                            } else {
+                                added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                                if runner.maybe_compact_work_dicts(mut r.ctx) {
+                                    if has_keep { keep_rr[0].reset_caches() }
+                                    if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                                }
+                                if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                    done_parts.push(part)
+                                    if has_keep { keep_rr[0].reset_caches() }
+                                    if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                                }
                             }
                         }
                     } else {
@@ -586,6 +649,9 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                 }
             }
         } else {
+            if !slow && batch_keep {
+                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+            }
             r.made[c.work] = .Some(if slow { spilled_work } else { work_table })
             let next: Pipe = lower(mut r, fixed_step, [], pool)?
             let t: u64 = finish(mut r, next, .Collect { ids: step_ids.clone() }, pool)?
@@ -636,15 +702,37 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                     runner.take_table(mut r.ctx, next_work)
                     if done_parts.len() == 0 { let _ = drop_turn(mut r, c, m, []) } else { r.ctx.empty(next_work) }
                     if added > 0 {
-                        added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
-                        if runner.maybe_compact_work_dicts(mut r.ctx) {
-                            if has_keep { keep_rr[0].reset_caches() }
-                            if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
-                        }
-                        if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
-                            done_parts.push(part)
-                            if has_keep { keep_rr[0].reset_caches() }
-                            if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                        if batch_keep {
+                            if added >= exec.BATCH {
+                                let _ = keep_rr[0].filter_table_into_out(mut r.ctx, work_table, pending_cols, pool.halted())?
+                            } else {
+                                runner.append_work_to_pending(mut r.ctx)
+                                if runner.pending_over_limit(r.ctx, pool.tight()) {
+                                    let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                }
+                            }
+                            if runner.needs_compact_work_dicts(r.ctx) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                if runner.compact_work_dicts(mut r.ctx) { keep_rr[0].reset_caches() }
+                            }
+                            if runner.would_spill(r.ctx, pool.tight()) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                    done_parts.push(part)
+                                    keep_rr[0].reset_caches()
+                                }
+                            }
+                        } else {
+                            added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                            if runner.maybe_compact_work_dicts(mut r.ctx) {
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
+                            if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                done_parts.push(part)
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
                         }
                     }
                 } else {
@@ -718,11 +806,15 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
             }
         } else { kept += added_out }
     }
+    if !slow && batch_keep {
+        let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+    }
     r.trace.push("recursion: $turns turns, $total rows")
     r.before_turns = around
     restore(mut r, c, shared, known.clone())
     runner.drop_known()
     if !slow || spilled_work != work_table { r.ctx.empty(work_table) }
+    if pending_table is .Some(pt) { r.ctx.empty(pt) }
     if slow {
         let out: u64 = parts[parts.len() - 1]
         for i in 1..parts.len() { out = exec.set_op(mut r.ctx, .UnionAll, parts[parts.len() - 1 - i], out)? }
