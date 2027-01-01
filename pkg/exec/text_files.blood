@@ -1,8 +1,8 @@
 /// CSV and JSON files that `COPY .. TO` writes, byte for byte as DuckDB's (`src/common/csv_writer.cpp`,
-/// `extension/json/json_functions/copy_json.cpp`).
+/// `extension/json/json_functions/copy_json.cpp`). Files of Arrow take the same way, see `arrow_files.blood`.
 namespace exec
 
-/// How rows are written as text.
+/// How rows are written as text, or as Arrow.
 pub struct TextPlan {
     pub json: bool,
     /// Whether files have only the bytes of blobs, one after the other.
@@ -31,6 +31,8 @@ pub struct TextPlan {
     pub pack: scan.Packing,
     /// The session's zone for `TIMESTAMPTZ` values, or `.None` for UTC.
     pub clocks: Option<zone.Zone> = .None,
+    /// For files of Arrow. Nothing else counts then.
+    pub arrow: Option<ArrowPlan> = .None,
 }
 
 pub fn TextPlan.new(json: bool, low: str) -> TextPlan {
@@ -62,7 +64,10 @@ pub struct TextColumn {
     priv marks: Vec<bool>,
     /// The format of a date or timestamp, if it isn't the usual one.
     priv form: str,
+    priv typ: Type,
     priv parts: Vec<tabular.Part>,
+    /// Whether it is nested and has a HUGEINT somewhere.
+    priv huge: bool,
 }
 
 /// Columns called `names`. Those that are `forced` are always in quotes. `parts` has what nested types are made of.
@@ -97,14 +102,16 @@ pub fn TextPlan.columns(t: TextPlan, names: Vec<str>, types: Vec<Type>, parts: V
         }
         out.push(TextColumn {
             name: names[c].clone(), before: move before, forced: forced[c], single: types[c] == .Single, plain: types[c] == .Text, optional: t.geo && names[c] == "${FEATURE}bbox",
-            bare: easy && form.len() == 0 && !types[c].is_bytes() && !(types[c] is .Nested(_) | .Interval), marks: marks.clone(), form: move form, parts: parts[c].clone(),
+            bare: easy && form.len() == 0 && !types[c].is_bytes() && !(types[c] is .Nested(_) | .Interval), marks: marks.clone(), form: move form, typ: types[c], parts: parts[c].clone(),
+            huge: parts[c].any(|p: tabular.Part| -> bool { p.detail == Type.Whole(.I128).name() }),
         })
     }
     out
 }
 
-/// What a file begins with: the names of the columns, without the end of their line.
-pub fn TextPlan.head(t: TextPlan, columns: Vec<TextColumn>) -> Vec<u8> {
+/// What a file begins with: the names of the columns, or the schema of Arrow.
+pub fn TextPlan.head(t: TextPlan, columns: Vec<TextColumn>) -> Vec<u8> fails { arrow.Error } {
+    if t.arrow is .Some(a) { return a.head()? }
     if t.json || t.header == .Some(false) {
         let first: str = if t.array { if t.geo { "{\"type\":\"FeatureCollection\",\"features\":[\n\t" } else { "[\n\t" } } else { t.prefix.clone() }
         return if first.len() == 0 { [] } else { t.packed(std.bytes.of_str(first).clone()) }
@@ -177,20 +184,38 @@ pub struct TextRows {
     /// The values of up to [[TEXT_ROWS]] rows by column, and where each ends.
     priv cells: Vec<Vec<u8>>,
     priv ends: Vec<Vec<u64>>,
+    priv arrow: Option<ArrowRows> = .None,
 }
 
 /// Room for `all` rows.
-pub fn TextRows.new(columns: u64, all: u64) -> TextRows { TextRows { all: all, cells: [[] for _ in 0..columns], ends: [[] for _ in 0..columns] } }
+pub fn TextRows.new(t: TextPlan, columns: u64, all: u64) -> TextRows { TextRows { all: all, cells: [[] for _ in 0..columns], ends: [[] for _ in 0..columns], arrow: if t.arrow is .Some(a) { .Some(ArrowRows.new(a, all)) } else { .None } } }
+
+/// Where the rows end, up to `to`, that are written together with the one at `at`.
+pub fn TextRows.stretch(r: TextRows, at: u64, to: u64) -> u64 { std.num.min(at + (if r.arrow is .Some(a) { a.most } else { TEXT_ROWS }), to) }
 
 /// Takes column `c` of the next rows, `at` of `order`: `x`, whose strings are in `words`.
 pub fn TextRows.add(mut r: TextRows, t: TextPlan, c: u64, as_text: TextColumn, x: Col, words: parquet.StrTable, order: Vec<u32>, at: (u64, u64)) {
+    if std.mem.take(mut r.arrow) is .Some(given) {
+        let a: ArrowRows = move given
+        a.add(c, as_text, x, words, order, at)
+        r.arrow = .Some(move a)
+        return
+    }
     r.cells[c].clear()
     r.ends[c].clear()
     t.cells(as_text, x, words, order, at, mut r.cells[c], mut r.ends[c])
 }
 
-/// Puts the `n` rows together of which it has all columns.
-pub fn TextRows.join(mut r: TextRows, t: TextPlan, columns: Vec<TextColumn>, n: u64) {
+/// Puts the rows `from..to` together, of which it has all columns. Returns where the next ones begin, which is `from` if these have to come again in
+/// a shorter stretch.
+pub fn TextRows.join(mut r: TextRows, t: TextPlan, columns: Vec<TextColumn>, from: u64, to: u64) -> u64 {
+    if std.mem.take(mut r.arrow) is .Some(given) {
+        let a: ArrowRows = move given
+        let next: u64 = a.join(from, to)
+        r.arrow = .Some(move a)
+        return next
+    }
+    let n: u64 = to - from
     let (after, line): (str, str) = t.around()
     let led: bool = after.len() > 0
     let first: bool = r.out.len() == 0
@@ -207,12 +232,14 @@ pub fn TextRows.join(mut r: TextRows, t: TextPlan, columns: Vec<TextColumn>, n: 
     }
     // The others are about as long, so that their bytes needn't move as the buffer grows.
     if first && n > 0 && r.all > n { r.out.reserve(r.out.len() / n * (r.all - n) / 16 * 17) }
+    to
 }
 
 /// What there is of the rows, packed unless [[TextPlan.join]] does that.
-pub fn TextRows.done(move r: TextRows, t: TextPlan) -> Vec<u8> {
+pub fn TextRows.done(move r: TextRows, t: TextPlan, columns: Vec<TextColumn>) -> Vec<u8> fails { pqwrite.WriteError } {
     let (after, _): (str, str) = t.around()
-    let TextRows { out, .. } = move r
+    let TextRows { out, arrow: rows, .. } = move r
+    if move rows is .Some(a) { return a.done(columns)? }
     if after.len() > 0 { out } else { t.packed(move out) }
 }
 
@@ -262,7 +289,8 @@ priv fn TextPlan.cells(t: TextPlan, x: TextColumn, col: Col, words: parquet.StrT
 }
 
 /// Adds rows that [[TextRows]] made to a file.
-pub fn TextPlan.join(t: TextPlan, mut f: pqwrite.File, move rows: Vec<u8>) {
+pub fn TextPlan.join(t: TextPlan, mut f: pqwrite.File, move rows: Vec<u8>) fails { arrow.Error } {
+    if t.arrow is .Some(a) { return a.join(mut f, move rows)? }
     let (after, line): (str, str) = t.around()
     // The first row has nothing before it.
     if after.len() == 0 { f.append_bytes(move rows) } else { f.bytes.push_bytes(t.packed(rows[if f.splits.len() == 0 && (t.json || t.header == .Some(false)) { line.len() } else { 0u64 }..].to_vec())) }
@@ -270,7 +298,8 @@ pub fn TextPlan.join(t: TextPlan, mut f: pqwrite.File, move rows: Vec<u8>) {
 }
 
 /// Ends a file.
-pub fn TextPlan.end(t: TextPlan, mut f: pqwrite.File) {
+pub fn TextPlan.end(t: TextPlan, mut f: pqwrite.File) fails { arrow.Error } {
+    if t.arrow is .Some(a) { return a.end(mut f)? }
     let (after, _): (str, str) = t.around()
     if after.len() > 0 { f.bytes.push_bytes(t.packed(std.bytes.of_str(after).clone())) }
     if f.size() == 0 { f.bytes.push_bytes(t.packed([])) }

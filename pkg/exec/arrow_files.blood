@@ -1,0 +1,165 @@
+/// Arrow IPC files and streams that `COPY .. TO` writes. Batches are encoded by the worker that has their rows, as [[TextRows]] of a plan with an
+/// [[ArrowPlan]], and [[put_arrow]] converts the columns. Files have no dictionaries: each worker and row group has strings of its own,
+/// and the file format doesn't allow one dictionary to replace another.
+namespace exec
+
+/// How rows are written as Arrow.
+pub struct ArrowPlan {
+    /// Whether it is the stream format, which has no footer.
+    pub stream: bool,
+    pub codec: arrow.IpcCompression = .None,
+    /// Key-value metadata of the schema.
+    pub notes: Vec<(str, str)> = [],
+    /// Empty until the query is bound.
+    pub schema: arrow.Schema = arrow.Schema { fields: [] },
+}
+
+priv fn ArrowPlan.options(a: ArrowPlan) -> arrow.IpcWriteOptions { arrow.IpcWriteOptions { compression: a.codec } }
+
+/// Gives the plan the columns of its files.
+pub fn ArrowPlan.describe(mut a: ArrowPlan, names: Vec<str>, types: Vec<Type>, shapes: [Vec<tabular.Part>], said: [str]) requires names.len() == types.len() {
+    a.schema = arrow_schema_with_sql(names, types, shapes, said)
+    a.schema.metadata = [arrow.MetadataEntry { key: k.clone(), value: v.clone() } for (k, v) in a.notes]
+}
+
+/// What a file begins with.
+pub fn ArrowPlan.head(a: ArrowPlan) -> Vec<u8> fails { arrow.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    a.schema.validate()?
+    if !a.stream { arrow.write_file_start(mut out) }
+    let _ = arrow.write_schema_message(mut out, a.schema, a.options())?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Adds the batches that [[TextRows]] made to a file, which notes where they are.
+pub fn ArrowPlan.join(a: ArrowPlan, mut f: pqwrite.File, move rows: Vec<u8>) fails { arrow.Error } {
+    let from: u64 = f.size()
+    for b in arrow.messages_in(rows)? {
+        if !a.stream { f.messages.push((from + b.offset, b.meta_len, b.body_len)) }
+        f.splits.push(from + b.offset + b.meta_len + b.body_len)
+    }
+    f.append_bytes(move rows)
+}
+
+pub fn ArrowPlan.end(a: ArrowPlan, mut f: pqwrite.File) fails { arrow.Error } {
+    if a.stream { return arrow.write_end_of_stream(mut f.bytes) }
+    arrow.write_file_end(mut f.bytes, a.schema, a.options(), [], [arrow.FileBlock { offset: at, meta_len: meta, body_len: body } for (at, meta, body) in f.messages])?
+}
+
+/// Rows on their way into record batches.
+pub struct ArrowRows {
+    priv out: std.bytes.Bytes,
+    /// The batch being written, of which earlier columns are there.
+    priv body: arrow.BatchBody,
+    /// Rows that are left to come, and how many a batch has at most.
+    priv left: u64,
+    priv most: u64,
+    /// Whether a column of the batch takes too many bytes, so that it has to have fewer rows.
+    priv large: bool = false,
+    /// Rows that come in several stretches, which make batches together.
+    priv held: Option<Pile> = .None,
+    priv bad: Option<pqwrite.WriteError> = .None,
+}
+
+/// The most rows of a batch that readers take.
+priv const MOST_BATCH_ROWS: u64 = 2_147_483_647
+
+pub fn ArrowRows.new(a: ArrowPlan, all: u64) -> ArrowRows { ArrowRows { out: std.bytes.Bytes.new(), body: arrow.BatchBody.new(a.codec), left: all, most: std.num.min(all, MOST_BATCH_ROWS) } }
+
+/// Takes column `c` of the rows `at` of `order`, as [[TextRows.add]] does.
+pub fn ArrowRows.add(mut r: ArrowRows, c: u64, x: TextColumn, col: Col, words: parquet.StrTable, order: Vec<u32>, at: (u64, u64)) {
+    if r.bad is .Some(_) { return }
+    let n: u64 = at.1 - at.0
+    if order.len() > 0 {
+        let some: Col = col.take_rows(order[at.0..at.1].to_vec())
+        return r.add(c, x, some, words, [], (0, n))
+    }
+    if r.held is .None && n == std.num.min(r.left, r.most) { return r.put(c, x, col, words, at.0, at.1) }
+    let p: Pile = std.mem.take(mut r.held) ?? Pile.new([], [])
+    if c == p.cols.len() {
+        p.cols.push(Col.new(col.typ, 0))
+        p.words.push(parquet.StrTable.new())
+    }
+    p.add(c, col, if is_stored(col) { .Some(words) } else { .None }, at.0, at.1)
+    r.held = .Some(move p)
+}
+
+/// Whether the values of `x` are numbers of strings.
+priv fn is_stored(x: Col) -> bool { x.typ.is_bytes() || x.typ is .Nested(_) }
+
+/// Writes rows `from..to` of a column into the batch.
+priv fn ArrowRows.put(mut r: ArrowRows, c: u64, x: TextColumn, col: Col, words: parquet.StrTable, from: u64, to: u64) {
+    if c == 0 {
+        r.body.clear()
+        r.large = false
+    }
+    if r.large || r.bad is .Some(_) { return }
+    // A HUGEINT is a decimal of 38 digits here.
+    let typ: Type = if x.typ == .Whole(.I128) { .Decimal { precision: 38, scale: 0 } } else { x.typ }
+    if !arrow_holds(typ, col, from, to) || x.huge && holds_wide(x.parts, col, words, from, to) {
+        r.bad = .Some(.Range { name: x.name.clone(), why: "a number is too large for the column's type" })
+        return
+    }
+    let n: u64 = to - from
+    if is_stored(col) && fewer_rows(words, n, n) < n {
+        r.large = true
+        return
+    }
+    match (try put_arrow(mut r.body, x.typ, col, words, x.parts, from, to)) {
+        .Ok(()) => {}
+        .Err(.SizeLimit) if n > 1 => { r.large = true }
+        .Err(e) => { r.bad = .Some(.Range { name: x.name.clone(), why: if e == .SizeLimit { "a value is too large for Arrow" } else { "$e" } }) }
+    }
+}
+
+/// Whether a HUGEINT inside a list, struct or map has more digits than Arrow's decimals of 128 bits.
+priv fn holds_wide(parts: Vec<tabular.Part>, col: Col, words: parquet.StrTable, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let at: u64 = 0
+        if col.has(i) && holds_past(parts, 0, words.at(col.vals[i].to_u64()), mut at, PAST_DIGITS) { return true }
+    }
+    false
+}
+
+/// Ends the stretch `from..to`, of which all columns were added. Returns where the next one begins: at `from` once more if this one was too large.
+pub fn ArrowRows.join(mut r: ArrowRows, from: u64, to: u64) -> u64 {
+    if r.bad is .Some(_) { return to }
+    let n: u64 = to - from
+    if std.mem.take(mut r.held) is .Some(given) {
+        let p: Pile = move given
+        p.n += n
+        r.held = .Some(move p)
+        r.left -= n
+        return to
+    }
+    if r.large {
+        r.most = n / 2
+        return from
+    }
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    if (try r.body.finish(n, mut head)) is .Err(e) {
+        r.bad = .Some(.Range { name: "", why: "$e" })
+        return to
+    }
+    r.out.reserve(head.len() + r.body.bytes().len())
+    r.out.push_bytes(head.view_of())
+    r.out.push_bytes(r.body.bytes())
+    r.left -= n
+    to
+}
+
+/// The batches, whole.
+pub fn ArrowRows.done(move r: ArrowRows, columns: Vec<TextColumn>) -> Vec<u8> fails { pqwrite.WriteError } {
+    if std.mem.take(mut r.held) is .Some(p) {
+        r.left = p.n
+        let at: u64 = 0
+        while at < p.n {
+            let end: u64 = std.num.min(at + r.most, p.n)
+            for c in 0..p.cols.len() { r.put(c, columns[c], p.cols[c], p.words[c], at, end) }
+            at = r.join(at, end)
+        }
+    }
+    let ArrowRows { out, bad, .. } = move r
+    if bad is .Some(e) { fail e }
+    std.bytes.Bytes.into_vec(move out)
+}
