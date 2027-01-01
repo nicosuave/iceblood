@@ -170,6 +170,52 @@ def read_only_blocks(srv):
     other.close()
 
 
+def read_only_sequences(srv):
+    c = srv.connect()
+    c.query("CREATE SEQUENCE ro_s")
+    c.sendall(make_parse("ro_next", "SELECT nextval('ro_s')") + make_sync())
+    c.read_until_rfq()
+
+    def prepared():
+        c.sendall(make_bind("", "ro_next") + make_execute("", 0) + make_sync())
+        return c.read_until_rfq()
+
+    moves = [(q, lambda q=q: c.query(q)) for q in (
+        "SELECT nextval('ro_s')", "SELECT setval('ro_s', 500)", "WITH x AS (SELECT nextval('ro_s') AS n) SELECT n FROM x",
+        "EXPLAIN ANALYZE SELECT nextval('ro_s')", "COPY (SELECT nextval('ro_s')) TO STDOUT")] + [("a statement prepared before", prepared)]
+    declare = [("DECLARE", lambda: c.query("DECLARE ro_c CURSOR FOR SELECT nextval('ro_s')"))]
+    wrong = []
+    for before in ("BEGIN READ ONLY", "BEGIN; SET transaction_read_only = on", "BEGIN"):
+        if before == "BEGIN":
+            c.query("SET default_transaction_read_only = on")
+        for what, run in moves + declare:
+            c.query(before)
+            got = error(run())
+            c.query("COMMIT")
+            if got != "25006":
+                wrong.append((before, what, got))
+    for what, run in moves:
+        got = error(run())
+        if got != "25006":
+            wrong.append(("no block", what, got))
+    check("nothing moves a sequence on in a read-only transaction", not wrong, wrong)
+    c.query("BEGIN READ ONLY")
+    got = error(c.query("SELECT currval('ro_s')"))
+    c.query("ROLLBACK")
+    check("currval only reads", got != "25006", got)
+    c.query("SET default_transaction_read_only = off")
+    check("and it is where it was", rows(c.query("SELECT nextval('ro_s')")) == [["1"]])
+    c.query("BEGIN READ ONLY")
+    c.query("SET transaction_read_only = off")
+    got = rows(c.query("SELECT nextval('ro_s')"))
+    c.query("SET transaction_read_only = on")
+    got += rows(c.query("SELECT count(*) FROM ro"))
+    last = error(c.query("SELECT nextval('ro_s')"))
+    c.query("ROLLBACK")
+    check("a block that became READ WRITE may, until it is READ ONLY again", got[0] == ["2"] and last == "25006", (got, last))
+    c.close()
+
+
 def read_only_server(binary):
     """Blocks of a server without --allow-writes, while another server changes the table."""
     with PgServer(binary, token=None, tls=False) as writer:
@@ -459,7 +505,7 @@ def logins(binary):
 def main():
     binary = os.path.abspath(sys.argv[1])
     with PgServer(binary, token="session-token", tls=False, queries=4) as srv:
-        for part in (settings, transactions, read_only_blocks, copies, limits, crowds):
+        for part in (settings, transactions, read_only_blocks, read_only_sequences, copies, limits, crowds):
             part(srv)
     lines(binary)
     cancels(binary)
