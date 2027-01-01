@@ -1,6 +1,6 @@
 // The engine behind the notebook's page: one session, which answers the window's questions in the order they came.
 import { FILES } from './host.js'
-import { Session, compile } from './session.js'
+import { Session } from './session.js'
 
 let session
 
@@ -20,6 +20,14 @@ async function attach() {
     for (const name in tables) put(`namespaces/${schema}/tables/${name}`, tables[name])
   }
   await session.query(`ATTACH '' AS google (TYPE iceberg, URI '${FILES}google', AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none', READ_ONLY)`)
+}
+
+// The module is kept compressed, as hosts limit the size of a file: Cloudflare to 25 MiB. Some servers say so themselves, and the browser has unpacked it then.
+async function compile() {
+  const r = await fetch(new URL('./iceblood.wasm.gz', import.meta.url))
+  if (!r.ok) throw new Error(`can't load ${r.url}: HTTP status ${r.status}`)
+  const body = r.headers.get('content-encoding') ? r.body : r.body.pipeThrough(new DecompressionStream('gzip'))
+  return WebAssembly.compileStreaming(new Response(body, { headers: { 'content-type': 'application/wasm' } }))
 }
 
 const work = {
