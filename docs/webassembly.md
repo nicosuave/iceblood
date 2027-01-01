@@ -138,6 +138,7 @@ apps/notebook/web/build.sh dist/demo
 - **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`.
 - **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
+- **Nesting**: A page can't enlarge its worker's stack, so SQL that nests too deeply for it fails with "this query is nested too deeply": in Safari from 25 nested parentheses, function calls, or `CASE` expressions, 17 nested subqueries in expressions, or 36 in `FROM`; in Chromium from about 170 parentheses. Long chains of operators aren't checked: in Safari, 200 `+` in a row end the connection with SQLSTATE `08006`.
 - **Results**: The npm package fetches one Arrow batch at a time after execution. Consume the result or call `cancel()` to free unread rows. The low-level `Client.query` returns a complete IPC stream.
 - **Profiles**: `EXPLAIN ANALYZE` uses the browser clock for planning and pipeline elapsed times. Individual steps that need the native runtime clock show `n/a` (`null` in JSON).
 - **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.
