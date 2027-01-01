@@ -1,7 +1,7 @@
 # Checks of the WebAssembly build
 
-They load `apps/web` in headless Chromium, or in WebKit with `BROWSER=webkit`, over a local server that stands in for an S3 endpoint with CORS and a REST catalog.
-They need Python with `tests/requirements.txt`, and the browsers: `playwright install chromium webkit`, or the path of Chromium in `CHROMIUM`.
+They load `apps/web` in headless Chromium, or in WebKit or Firefox with `BROWSER=webkit` or `BROWSER=firefox`, over a local server that stands in for an S3 endpoint with CORS and a REST catalog.
+They need Python with `tests/requirements.txt`, and the browsers: `playwright install chromium webkit firefox`, or the path of Chromium in `CHROMIUM`.
 
 ```sh
 ./all.sh                                        # builds the module and runs every check: do this after larger engine changes

@@ -12,7 +12,8 @@ const COUNTER = 'AGFzbQEAAAABBAFgAAADAgEABgYBfwFBAAsHCQIBZgAAAW4DAAoTAREBEH4jAEE
 
 // How many calls the engine may take for nested SQL. A page can't ask for the size of the stack or change it. WebKit's workers have
 // room for 230 to 1,090 calls of the counter, depending on how far it has compiled that, and for 420 of the engine's, compiled or not.
-// Chromium's have room for 2,900, and the engine's take a little more.
+// Chromium's have room for 2,900, and the engine's take a little more. Firefox's have room for 4,300, with which the parser's own
+// limits come first.
 function callsLeft() {
   const counter = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob(COUNTER), (c) => c.charCodeAt(0)))).exports
   try {

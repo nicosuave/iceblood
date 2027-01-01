@@ -10,7 +10,7 @@ In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
 npm install iceblood-wasm
 ```
 
-The package has the module (22 MB, 8 MB with gzip), its worker, and TypeScript types. It depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow).
+The package has the module (37 MB, 14 MB with gzip), its worker, and TypeScript types. It depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow).
 
 | Setup | Configuration |
 |---|---|
@@ -115,7 +115,7 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 The engine waits for the network synchronously. With [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) (JSPI) the browser suspends the module meanwhile and requests run concurrently. Without JSPI, requests are synchronous `XMLHttpRequest`s in the worker, one at a time: same answers, about three times slower on cold queries. WebAssembly SIMD is required.
 
-The package is tested in Chromium 161, Firefox 162, and WebKit 27.2, Safari's engine, but not in the Safari app. The WebKit tests run TPC-H at SF1 over Iceberg, the demo page, and the package with and without a bundler, with the 512 KB of stack that a worker has on macOS.
+The package is tested in Chromium 161, Firefox 162, and WebKit 27.2, Safari's engine, but not in the Safari app. All three run TPC-H at SF1 over Iceberg, the demo page, and the package with and without a bundler. WebKit does so with the 512 KB of stack that a worker has on macOS.
 
 ## Notebook
 
@@ -138,7 +138,7 @@ apps/notebook/web/build.sh dist/demo
 - **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`.
 - **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
-- **Nesting**: A page can't enlarge its worker's stack, so SQL that nests too deeply for it fails with "this query is nested too deeply": in Safari from 25 nested parentheses, function calls, or `CASE` expressions, 17 nested subqueries in expressions, or 36 in `FROM`; in Chromium from about 170 parentheses. Long chains of operators aren't checked: in Safari, 200 `+` in a row end the connection with SQLSTATE `08006`.
+- **Nesting**: A page can't enlarge its worker's stack, so SQL that nests too deeply for it fails with "this query is nested too deeply": in Safari from 25 nested parentheses, function calls, or `CASE` expressions, 17 nested subqueries in expressions, or 36 in `FROM`; in Chromium from about 170 parentheses. Firefox has room for all that the engine's own limits allow, such as 197 parentheses. Long chains of operators aren't checked: in Safari, 200 `+` in a row end the connection with SQLSTATE `08006`.
 - **Results**: The npm package fetches one Arrow batch at a time after execution. Consume the result or call `cancel()` to free unread rows. The low-level `Client.query` returns a complete IPC stream.
 - **Profiles**: `EXPLAIN ANALYZE` uses the browser clock for planning and pipeline elapsed times. Individual steps that need the native runtime clock show `n/a` (`null` in JSON).
 - **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.

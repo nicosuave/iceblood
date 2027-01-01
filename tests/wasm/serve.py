@@ -59,6 +59,6 @@ def small_stack():
 def start():
     small_stack(); s=Server(('127.0.0.1',0),Files); threading.Thread(target=s.serve_forever,daemon=True).start(); return f'http://localhost:{s.server_port}'
 def browser(pw):
-    if os.environ.get('BROWSER')=='webkit': return pw.webkit.launch()
+    if os.environ.get('BROWSER') in ('webkit','firefox'): return getattr(pw,os.environ['BROWSER']).launch()
     return pw.chromium.launch(executable_path=os.environ.get('CHROMIUM') or ('/opt/pw-browsers/chromium' if os.path.exists('/opt/pw-browsers/chromium') else None))
 def page(pw,here): p=browser(pw).new_page(); p.goto(here+'/'); return p
