@@ -297,6 +297,7 @@ What a DuckDB user may notice. See [Functions](functions.md#intentional-differen
 
 - **`CREATE TYPE`**: Lasts for the session. A column of an `ENUM` type keeps the names itself.
 - **`HUGEINT` in files**: `COPY` writes `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
+- **Lists of old Parquet writers**: If the repeated group of a `LIST` has no annotation and a single field, which repeats too, the elements are structs with a list in them, as the format's rules and PyArrow have it. DuckDB leaves the struct out.
 - **Errors in pruned rows**: Files, row groups, and rows that a filter, a top-N query, `MIN`, or `MAX` rules out are not evaluated, so an expression that would fail for them raises no error.
 - **`MERGE`**: Raises an error if several source rows match one target row. DuckDB takes one of them.
 
