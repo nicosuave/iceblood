@@ -342,6 +342,7 @@ writes/turns_random.py 5 400
 writes/view_names.py 1
 writes/sequences_race.py --rounds 12
 writes/renames.py 1 6
+writes/stopped_drops.py 2
 writes/partition_paths.py --rounds 60
 writes/writes_within.py 1 60
 writes/triggers_random.py 1 20
