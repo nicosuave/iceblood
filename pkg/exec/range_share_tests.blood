@@ -1,0 +1,88 @@
+/// How range joins with few distinct equality keys are cut into shares for several workers.
+namespace exec
+
+priv const ROWS: u64 = 65_536
+
+/// A join of `ROWS` rows numbered `a`, all with one key, to those of the same table with `a` up to `width - 1` higher. The index
+/// orders the build rows by `a`, so a probe row's stretch holds all rows from its own on, and the second bound picks the matches
+/// at the start of it. With `never` a condition over both sides is left that no pair meets.
+priv fn sliding_join(mut cx: Context, kind: JoinKind, width: u64, never: bool) -> Prog fails { Error } {
+    let same = Col { typ: .Int, vals: [1 for _ in 0..ROWS] }
+    let a = Col { typ: .Int, vals: [i.to_i64() for i in 0..ROWS] }
+    let back = Col { typ: .Int, vals: [i.to_i64() - width.to_i64() for i in 0..ROWS] }
+    let p: u64 = cx.add(Rows.of(ROWS, [same.clone(), a.clone()]), [1, 2])
+    let b: u64 = cx.add(Rows.of(ROWS, [move same, move a, move back]), [11, 12, 13])
+    let rest: Vec<Ex> = [Ex.call2(.LessEq, .Bool, Ex.col(2, .Int), Ex.col(12, .Int)), Ex.call2(.Less, .Bool, Ex.col(13, .Int), Ex.col(2, .Int))]
+    if never { rest.push(Ex.call2(.Less, .Bool, Ex.call2(.Add, .Int, Ex.col(2, .Int), Ex.col(12, .Int)), Ex.int(0))) }
+    let bounds: Vec<Bound> = [
+        Bound { built: 12, probe: Ex.col(2, .Int), below: false, strict: false, cond: .Some(0) },
+        Bound { built: 13, probe: Ex.col(2, .Int), below: true, strict: true, cond: .Some(1) },
+    ]
+    let join = Join { kind: kind, build: b, keys: JoinKeys.new([Ex.col(1, .Int)], [11])?, residual: move rest, bounds: move bounds }
+    let finish: Finish = if kind is .BuildSemi { .Collect { ids: [12] } } else { .Aggregate { keys: [], aggs: [Agg { id: 31, kind: .Count, arg: [] }], sets: [], grouping: [] } }
+    compile(mut cx, Pipeline { source: .Table { table: p }, steps: [.Join { join: move join }], finish: move finish }, 0, 1)?
+}
+
+/// A worker that has gone through all probe rows. With `share` it puts large batches off for [[Context.run_heavy]], without it only
+/// parcels go to others.
+priv fn first_pass(cx: Context, share: Option<(u64, u64)>) -> Worker needs { std.sys.Fs } fails { Error } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let sets: DistinctSets = DistinctSets.new(cx, [0])
+    let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    let w: Worker = Worker.new(cx, 0)
+    w.share = share
+    w.aside_cap = YARD_BYTES
+    w.run_rows(cx, never, never, sets, none, [], [], 0, ROWS)
+    DistinctSets.close(move sets)
+    if w.error is .Some(e) { fail e.clone() }
+    w
+}
+
+test "parcels of a range join are cut by matches, not by candidates" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(4)
+        let p: Prog = sliding_join(mut cx, .Inner, 60, false)?
+        cx.progs = [move p]
+        let ws: Vec<Worker> = [first_pass(cx, .None)?]
+        let left: Vec<Parcel> = take_aside(mut ws)
+        // 245,760 matches a batch are worth sharing.
+        assert left.len() >= ROWS / BATCH - 1
+        let (places, pairs): (u64, u64) = (0, 0)
+        for x in left {
+            places += x.count.places
+            pairs += x.count.pairs
+        }
+        assert places > ROWS * ROWS / 3
+        assert pairs > ROWS * 60 / 2 && pairs < ROWS * 60 * 2
+        // By candidates there would be thousands, each of which searches the stretches of its whole batch again.
+        assert yard_jobs(cx, left, 0).len() <= left.len() * 4
+        cx.close()
+    }
+}
+
+test "batches of a range join that are put off are cut by matches, not by candidates" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        for kind in [JoinKind.Inner, .BuildSemi] {
+            let cx: Context = Context.new(4)
+            let p: Prog = sliding_join(mut cx, kind, 600, kind is .BuildSemi)?
+            cx.progs = [move p]
+            let ws: Vec<Worker> = [first_pass(cx, .Some((0, std.u64.MAX)))?]
+            let off: u64 = ws[0].put_off.len()
+            assert off >= ROWS / BATCH - 1
+            let jobs: Vec<HeavyShare> = heavy_shares(ws)
+            // 2,457,600 matches a batch make ten shares.
+            assert jobs.len() > off * 4 && jobs.len() <= off * 20
+            // The shares of a batch cover all of its places.
+            for (from, _, places, _) in ws[0].put_off {
+                let to: u64 = 0
+                for x in jobs {
+                    if x.from != from { continue }
+                    assert x.least == to
+                    to = x.most
+                }
+                assert to >= places
+            }
+            cx.close()
+        }
+    }
+}
