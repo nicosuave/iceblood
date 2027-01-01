@@ -62,4 +62,7 @@ theorem rated_flat {β : Type} (titles : List S7) (ratings : List S8) (kind : In
 theorem kind_eq (k : Int32) (z : Int) (h : (Int32.ofInt z).toInt = z) : (k == Int32.ofInt z) = (k.toInt == z) := by
   rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, ← Int32.toInt_inj, h]
 
+theorem set_of_bag {α β : Type} [DecidableEq β] {xs ys : List α} (h : xs.Perm ys) (f : α → β) : (xs.map f).toFinset = (ys.map f).toFinset :=
+  List.toFinset_eq_of_perm _ _ (h.map f)
+
 end JobLight

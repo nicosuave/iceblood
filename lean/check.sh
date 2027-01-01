@@ -32,17 +32,18 @@ vectors() { # a package of its own for functions that are private to theirs
 
 pids=()
 translated q1.join Q1 "$here/queries/q1" & pids+=($!)
-translated joblight.q30 Q30 "$here/queries/joblight" & pids+=($!)
+translated joblight.all JobLight "$here/queries/joblight" & pids+=($!)
 translated scan.any_live AnyLive "$root" & pids+=($!)
 translated scan.page_may_reach PageMayReach "$root" & pids+=($!)
 vectors & pids+=($!)
 blood run "$here/queries/q1/q1.blood" > "$work/q1.vec" & pids+=($!)
+(cd "$here/queries/joblight" && blood run joblight.main -- vectors) > "$work/joblight.vec" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 cd "$verify"
-theorems="Q1.correct AnyLive.correct AnyLive.correctEmpty PageMayReach.overlapCorrect PageMayReach.skipCorrect PageMayReach.int64Correct Q30.correct"
+theorems="JobLight.q30Correct JobLight.q46Correct JobLight.q61Correct JobLight.q30Sql JobLight.q46Sql JobLight.q61Sql Q1.correct AnyLive.correct AnyLive.correctEmpty PageMayReach.overlapCorrect PageMayReach.skipCorrect PageMayReach.int64Correct"
 {
-  printf 'import Proofs.%s\n' Q1Sql AnyLive PageMayReach Q30
+  printf 'import Proofs.%s\n' Q1Sql AnyLive PageMayReach Q30Sql Q46Sql Q61Sql
   # Each theorem proves the statement in Spec that its name says.
   for t in $theorems; do n=${t#*.}; echo "example : ${t%%.*}.$(tr '[:lower:]' '[:upper:]' <<< "${n:0:1}")${n:1} := $t"; done
   printf '#print axioms %s\n' $theorems
@@ -50,4 +51,4 @@ theorems="Q1.correct AnyLive.correct AnyLive.correctEmpty PageMayReach.overlapCo
 lake build Proofs vectors > "$work/build.log" 2>&1 || { cat "$work/build.log"; exit 1; }
 lake env lean "$work/Audit.lean" | tee "$work/axioms"
 [ "$(grep -c 'depends on axioms: \[propext, Classical.choice, Quot.sound\]$' "$work/axioms")" = "$(wc -w <<< "$theorems" | tr -d ' ')" ] || { echo "other axioms"; exit 1; }
-lake env .lake/build/bin/vectors "$work/q1.vec" "$work/pruning.vec"
+lake env .lake/build/bin/vectors "$work/q1.vec" "$work/pruning.vec" "$work/joblight.vec"
