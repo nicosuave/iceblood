@@ -24,17 +24,20 @@ async function attach() {
 }
 
 // The module is kept compressed, as hosts limit the size of a file: Cloudflare to 25 MiB. Some servers say so themselves, and the browser has unpacked it then.
-async function compile() {
+async function compile(module) {
+  if (module) return module
   const r = await fetch(new URL('./iceblood.wasm.gz', import.meta.url))
   if (!r.ok) throw new Error(`can't load ${r.url}: HTTP status ${r.status}`)
   const body = r.headers.get('content-encoding') ? r.body : r.body.pipeThrough(new DecompressionStream('gzip'))
-  return WebAssembly.compileStreaming(new Response(body, { headers: { 'content-type': 'application/wasm' } }))
+  const made = await WebAssembly.compileStreaming(new Response(body, { headers: { 'content-type': 'application/wasm' } }))
+  postMessage({ module: made })
+  return made
 }
 
 const work = {
-  // `files` are pairs of a name and a File. `setup` are statements that make the tables of the notebook. Those that fail don't keep the others from working.
-  async open({ setup, files }) {
-    session = await Session.open(await compile(), { memory: 1500, cache: 200 })
+  // `module` is the engine of a worker before this one, if there was one. `files` are pairs of a name and a File. `setup` are statements that make the tables of the notebook. Those that fail don't keep the others from working.
+  async open({ module, setup, files }) {
+    session = await Session.open(await compile(module), { memory: 1500, cache: 200 })
     await attach().catch((e) => console.error(e))
     for (const file of files) session.addFile(...file)
     for (const sql of setup) await session.query(sql).catch((e) => console.error(e))

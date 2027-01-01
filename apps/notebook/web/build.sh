@@ -54,7 +54,7 @@ html() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/"/\&quot;/g' <<< "$1"; }
 replacement() { sed 's/[\\&|]/\\&/g' <<< "$1"; }
 json() { sed 's/[\\"]/\\&/g' <<< "$1"; }
 page() {
-  local file=$1 name slug title about t d
+  local file=$1 name slug title whole about t d
   name=$(basename "$file" .sql)
   slug=$(tr -d "'" <<< "$name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-//; s/-$//')
   title=$(sed -n 's/^# //p;/^# /q' "$file")
@@ -63,12 +63,14 @@ page() {
     t=$(replacement "$(html "$title")"); d=$(replacement "$(html "$about")")
     mkdir -p "$out/$slug"
     cp "$file" "$out/$slug/notebook.sql"   # Cloudflare redirects an address with a comma or an apostrophe to itself, forever
-    sed -e "s|<html lang=\"en\">|<html lang=\"en\" data-notebook=\"$slug\">|" -e "s|<title>.*</title>|<title>$t · iceblood</title>|" \
+    sed -e "s|<title>.*</title>|<title>$t · iceblood</title>|" \
       -e "s|\(<meta name=\"description\" content=\"\)[^\"]*|\1$d|" -e "s|\(<meta property=\"og:title\" content=\"\)[^\"]*|\1$t|" \
       -e "s|\(<meta property=\"og:description\" content=\"\)[^\"]*|\1$d|" -e "s|https://iceblood.org/demo/|&$slug/|g" \
       -e 's|src="./window.js"|src="../window.js"|' "$web/js/index.html" > "$out/$slug/index.html"
   fi
-  printf '{"slug":"%s","title":"%s","file":"%s","description":"%s"}' "$slug" "$(json "$title")" "$(json "$name.sql")" "$(json "$about")"
+  whole="$title · iceblood"   # the title of the page
+  [ -n "$slug" ] || whole=$(sed -n 's/.*<title>\(.*\)<\/title>.*/\1/p' "$web/js/index.html")
+  printf '{"slug":"%s","title":"%s","page":"%s","file":"%s","description":"%s"}' "$slug" "$(json "$title")" "$(json "$whole")" "$(json "$name.sql")" "$(json "$about")"
 }
 {
   cp "$web/notebooks/$first" "$out/"
