@@ -273,6 +273,25 @@ try:
             used_nested += 1
             spilled_checks += 1
             ok += 1
+    # Large row groups whose keys come in no order and rarely twice: a table that stops looking for equal keys would count a group twice.
+    fd = f'{D}/rare'
+    os.mkdir(fd)
+    c.execute(f"""copy (
+        select i // 122880 * 10000 + (hash(i) % 9000)::int as k, (hash(i, 1) % 9)::int as g, (hash(i, 2) % 3)::int as b, (hash(i, 3) % 99)::int as v
+        from range(368640) r(i)
+    ) to '{fd}/000.parquet' (row_group_size 122880)""")
+    for keys in ['k, b', 'k']:
+        fq_tpl = (
+            f"select {keys}, sum(g) s, count(*) c, max(sv) m from (select {keys}, g, sum(v) sv, min(v) mv from {{t}} group by {keys}, g) "
+            f"where sv > 1 group by {keys} order by all nulls last"
+        )
+        want_rare = [[norm(v) for v in r] for r in c.execute(fq_tpl.replace('{t}', f"read_parquet('{fd}/*.parquet')")).fetchall()]
+        got_r, err_r = run_ib(fq_tpl.replace('{t}', f"read_parquet('{fd}/*.parquet')"), ['--workers', '2'])
+        if not same_rows(got_r, want_rare):
+            bad += 1
+            print('BAD rare', keys, err_r[-300:], len(got_r) if got_r is not None else None, len(want_rare), flush=True)
+        else:
+            ok += 1
 finally:
     shutil.rmtree(D, ignore_errors=True)
 
