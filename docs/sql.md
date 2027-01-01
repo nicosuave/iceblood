@@ -16,7 +16,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `SHOW CREATE [TABLE \| VIEW \| MATERIALIZED VIEW]`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version`, `PRAGMA enable_profiling`, `PRAGMA disable_profiling` |
 | Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `pg_matviews`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_triggers()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_secrets()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
-| Import / export | `COPY ... TO`, `COPY ... FROM`, [`COPY FROM DATABASE`](storage.md#copying-a-database-copy-from-database), [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database), [`iceblood_upload('NAME')`](protocol.md#uploads) (table function over Arrow IPC uploads staged in the current server transaction; usable in `SELECT`, `JOIN`, `INSERT`, `CREATE TABLE AS`, and `MERGE`, refused in views, materialized views, and stored macros) |
+| Import / export | `COPY ... TO`, `COPY ... FROM`, [`COPY FROM DATABASE`](storage.md#copying-a-database-copy-from-database), [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database), [`iceblood_upload('NAME')`](protocol.md#uploads) (table function over Arrow IPC uploads staged in the current server transaction; usable in `SELECT`, `JOIN`, `INSERT`, `CREATE TABLE AS`, and `MERGE`, refused in views, materialized views, and stored macros), [`adbc_query(catalog, sql)`](#adbc-pass-through-queries-adbc_query) (read-only raw SQL against an attached `TYPE adbc` database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)`. `CHECKPOINT`, `VACUUM`, and `ANALYZE` are accepted for scripts written for DuckDB and do nothing: every commit is durable, and the procedures compact files and collect statistics |
 | Indexes for lookups and search | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
@@ -56,6 +56,21 @@ EXECUTE recent(region := 'eu');
 - **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
 - **Views** can't use macros, types, sequences, variables, or temporary tables, since other sessions and engines read them.
 - **Secure views** (`CREATE [OR REPLACE] [TEMP] SECURE VIEW`) act as a security barrier: outer predicates, expressions, and join keys are not pushed below the view's query, underlying column statistics do not cross the barrier, and `EXPLAIN` / `EXPLAIN ANALYZE` show a single `Secure View` node hiding the view's internal plan. Persistent secure views store `iceblood.secure = 'true'` in Iceberg view metadata properties.
+- **ADBC secrets**: `CREATE SECRET name (TYPE adbc, DRIVER '...', [ENTRYPOINT '...'], OPTIONS MAP { 'key': getenv('ENV_VAR'), ... })` stores driver paths and key/value options for [`ATTACH ... (TYPE adbc)`](table-sources.md#attached-adbc-databases). `MAP { ... }` option values accept `getenv('VAR')`, empty maps, and trailing commas. Secret values never appear in `duckdb_secrets()`, errors, `EXPLAIN`, or logs, and `CREATE SECRET (TYPE adbc)` is refused when `enable_external_access` is `false` (`--safe-mode`) or from `iceblood serve` clients.
+
+### ADBC pass-through queries (`adbc_query`)
+
+`adbc_query(catalog, sql)` runs a single read-only SQL statement in the target database's own dialect against an attached `TYPE adbc` catalog and returns its result as a table:
+
+```sql
+SELECT id, payload
+FROM adbc_query('pg', 'SELECT id, raw_col::TEXT AS payload FROM events WHERE id < 100');
+```
+
+- **Read-only single statement**: After leading whitespace, comments, and opening parentheses, `sql` must begin with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`, or `PRAGMA`. A `WITH` statement must not contain `INSERT`, `UPDATE`, `DELETE`, or `MERGE` outside quotes and comments. Multiple statements separated by `;` are refused.
+- **Schema discovery and side effects**: For drivers that do not implement `StatementExecuteSchema` (such as SQLite), the child discovers the output schema by executing `sql` during `/v1/schema` and then runs it again to stream rows, sending `Iceblood-Column-Types` from the schema phase so both runs agree on column types. Functions with side effects in `sql` may therefore run twice.
+- **Access control**: On `iceblood serve`, `adbc_query` requires admin permissions under `--auth-config` access rules and is refused for read-only server sessions without access rules.
+- **No wrapping**: `sql` is forwarded verbatim with no added `WHERE`, `LIMIT`, or join-key predicates; outer projections and filters run locally in iceblood.
 
 | Option | Default | Description |
 |---|---|---|
