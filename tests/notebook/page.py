@@ -1,16 +1,27 @@
 """page.py DIR: opens what apps/notebook/web/build.sh wrote to DIR in Chromium, with JSPI and without it, and checks that a
 notebook runs, that cells further down wait until they are seen, that a long result scrolls, that a query can be stopped, that
 the sidebar lies over the page of a narrow window, and that a file and a link open. Needs playwright. CHROMIUM names another browser than playwright's own."""
-import functools,http.server,json,os,sys,threading
+import functools,http.server,json,os,sys,threading,time
 from pathlib import Path
 from urllib.parse import quote
 from playwright.sync_api import sync_playwright
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self,*a): pass
+    def do_HEAD(self): self.slow() if self.path.startswith('/slow/') else super().do_HEAD()
+    def do_GET(self): self.slow() if self.path.startswith('/slow/') else super().do_GET()
+    def slow(self):
+        # A small table that takes as long as one far away.
+        time.sleep(0.4); body=b'n\n'+b''.join(b'%d\n'%i for i in range(1000)); at=self.headers.get('Range'); part=body
+        if at:
+            a,z=at.removeprefix('bytes=').split('-'); a,z=(int(a),min(int(z or len(body)),len(body)-1)) if a else (max(0,len(body)-int(z)),len(body)-1); part=body[a:z+1]
+        self.send_response(206 if at else 200); self.send_header('Content-Length',str(len(part))); self.send_header('Accept-Ranges','bytes')
+        if at: self.send_header('Content-Range',f'bytes {a}-{z}/{len(body)}')
+        self.end_headers()
+        if self.command=='GET': self.wfile.write(part)
 s=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Quiet,directory=sys.argv[1])); threading.Thread(target=s.serve_forever,daemon=True).start()
 # What the engine says to the window, by the names of the messages.
 LISTEN="""window.said=[]; const W=Worker; window.Worker=class extends W { constructor(...a){ super(...a); this.addEventListener('message',({data})=>{
-  if(data.module) return; if(!data.said) return said.push(['Broken',data]); const t=new TextDecoder().decode(data.said); const n=t.indexOf('\\n'); const m=JSON.parse(new TextDecoder().decode(data.said.subarray(n+1,n+1+Number(t.slice(0,n).split(' ')[0]))));
+  if(data.module||data.over) return; if(!data.said) return said.push(['Broken',data]); const t=new TextDecoder().decode(data.said); const n=t.indexOf('\\n'); const m=JSON.parse(new TextDecoder().decode(data.said.subarray(n+1,n+1+Number(t.slice(0,n).split(' ')[0]))));
   said.push(Object.entries(m)[0]) }) } }"""
 SETUP=['create temp view numbers as select range as n from range(500000)']
 NOTEBOOK="""-- @parts
@@ -98,6 +109,7 @@ with sync_playwright() as pw:
         page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'city'")
         check('the composed cell runs',not errors)
         check('retained files survive later queries and reading another result',page.evaluate(Path(__file__).with_name('spill.js').read_text(),suspends))
+        check('queries go beside each other in one engine' if suspends else 'queries go one after another',page.evaluate(Path(__file__).with_name('beside.js').read_text(),suspends))
         page.close()
     b.close()
 print(bad,'bad'); sys.exit(bad>0)

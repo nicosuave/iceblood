@@ -42,13 +42,14 @@ The Linux window requires [Blood's desktop dependencies](https://github.com/anom
 - **Markdown**: Headings, lists, quotes, code, links, and emphasis. Double-click to edit.
 - **Titles**: Double-click a title, or *Rename* in the cell menu. The first title also names the cell (`Sales by day` becomes `sales_by_day`); double-click the name to change it. References in other cells are not renamed.
 - **References**: A named cell can be read like a table: `SELECT * FROM by_region` runs with the statement of `by_region` as a CTE, and with those of the cells that it reads. The name takes precedence over a table; qualify the table (`main.by_region`) to reach it. The cell must be a single query. Nothing is materialized, so the cell read runs again each time.
-- **Session state**: All cells share one session, so temporary tables, variables, `USE`, `ATTACH`, and open transactions carry over in the order the cells run.
+- **Parallel runs**: Up to four cells run at once. A cell that reads another includes its query, so cells with only queries never wait for each other. Statements that change the session or a table, such as `SET`, `ATTACH`, `CREATE`, and `INSERT`, run one at a time in notebook order, and a query waits for those that it may depend on. `EXPLAIN ANALYZE` runs alone.
+- **Session state**: All cells share one session, so temporary tables, variables, `USE`, `ATTACH`, and open transactions carry over in the order the cells are started. In an open transaction and after `SETSEED`, cells run one at a time.
 - **Completion**: Keywords, functions, tables, namespaces, and columns appear while typing. Up and Down choose, Tab or Enter inserts, Escape closes, and Ctrl-Space opens the list. Not available while a statement runs.
-- **Errors**: Shown under the cell with line and column. *Run all* stops at the first failing cell.
+- **Errors**: Shown under the cell with line and column. Cells that depend on a failed one don't run; the others do.
 - **Run cell and downstream**: Runs the cell and the cells that read it, directly or through others. *Run stale cells* in the command palette does so for all cells edited since their last run.
 - **Format SQL**: Puts each clause on its own line and breaks lists and conditions that exceed 80 columns. Only whitespace changes; a statement with an open quote or parenthesis is left as it is.
 - **Hide code**: Collapses the statement to its first line. Not saved in the file.
-- **Cancellation**: *Stop* cancels the running statement and keeps the session.
+- **Cancellation**: *Stop* cancels the running statements and keeps the session.
 
 ## File format
 
