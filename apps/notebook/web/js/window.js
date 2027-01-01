@@ -9,6 +9,8 @@ const editor = document.querySelector('#editor')
 const access = document.querySelector('#access')
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
+// Inside a post: the results alone, and the page around the frame keeps the keyboard and what the notebook doesn't scroll.
+const player = new URLSearchParams(location.search).has('player')
 const mac = /Mac|iPhone|iPad/.test(navigator.platform)
 let api = null
 let page = 0n
@@ -209,6 +211,7 @@ function listen() {
   canvas.addEventListener(
     'wheel',
     (e) => {
+      if (player && Math.abs(e.deltaY) >= Math.abs(e.deltaX) && api.notebook_at_end(page, e.deltaY > 0)) return
       e.preventDefault()
       const each = (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1) * (16 / zoom)
       send(6, mods(e) | (1 << 22), -e.deltaX * each, -e.deltaY * each)
@@ -260,7 +263,17 @@ chooser.onchange = () => {
 // The notebook in the page's address: `#sql=`, which servers don't see, or `?sql=`.
 const linked = () => new URLSearchParams(location.hash.slice(1)).get('sql') ?? new URLSearchParams(location.search).get('sql')
 const linkTo = (text) => `${location.origin}${location.pathname}#sql=${encodeURIComponent(text)}`
-const copy = (text) => navigator.clipboard?.writeText(text).catch(console.error)
+// A frame of another site may not use the clipboard by itself, but may copy a selection.
+function copySelected(text) {
+  const from = document.activeElement
+  const field = Object.assign(document.createElement('textarea'), { value: text, style: 'position: fixed; opacity: 0' })
+  document.body.append(field)
+  field.select()
+  document.execCommand('copy')
+  field.remove()
+  from?.focus()
+}
+const copy = (text) => (navigator.clipboard?.writeText(text) ?? Promise.reject()).catch(() => copySelected(text))
 
 async function open() {
   // The text has to be measured with the fonts that it is drawn in.
@@ -284,15 +297,17 @@ async function open() {
   const dark = matchMedia('(prefers-color-scheme: dark)').matches
   const [name, body] = [encoder.encode(given === null ? notebook : 'query.sql'), encoder.encode(await text)]
   page = lend(name, (a, n) => lend(body, (b, m) => api.notebook_open(surface.width, surface.height, dark, a, n, b, m)))
+  if (player) api.notebook_player(page)
   listen()
   send(13, 0, 0, 0)
   draw.now()
   document.body.classList.add('open')
-  canvas.focus()
+  if (!player) canvas.focus()
   engine.setup = setup
   engine.start()
 }
 
+document.documentElement.classList.toggle('player', player)
 open().catch((e) => {
   console.error(e)
   document.querySelector('#loading').textContent = `The notebook can't open here: ${e.message}`

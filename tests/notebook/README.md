@@ -17,4 +17,9 @@ further down wait until they are in view, the end of a long result is fetched, *
 window, with and without JavaScript Promise Integration. It also checks IME input, accessible actions and reads from two
 retained results after spilling to the session's memory volume. CI doesn't run it, as it doesn't build the modules.
 
+`player.py DIR` opens the same build as X plays it in a post: in nested frames of another site with X's sandbox and sizes (516 and 564
+points wide, measured on x.com), and at a phone's size. The first chart has to be whole in the frame, and the page around it keeps the
+keyboard and gets the wheel at the notebook's end. `cards.py DIR` takes the pictures that X shows before, `card.png` beside each page; run
+it before a deploy.
+
 `app.sh APP` starts a copy of the Mac app from another folder, without a file and with files, and checks the window titles.
