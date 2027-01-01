@@ -229,10 +229,72 @@ priv fn decode_nested_column(
     (Col { typ: logical, vals: move vals, nulls: out_nulls, valid: move out_valid }, move tbl)
 }
 
-priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField, depth: u64) -> RawNode fails { Error } {
+/// Whether a type is in a dictionary or has a part that is.
+priv fn holds_dictionary(t: WireType) -> bool {
+    match t {
+        .Dictionary { .. } => true
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => holds_dictionary(item.view().typ)
+        .Map { entries } => holds_dictionary(entries.view().typ)
+        .Struct { fields } => {
+            for f in fields { if holds_dictionary(f.typ) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Which of `n` rows are neither null nor left out by `shown`, as `read_validity` returns it. Rows past the end of `shown` are left out.
+priv fn seen_rows(mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, shown: Option<Vec<u64>>) -> (bool, Vec<u64>) fails { Error } {
+    let .Some(all) = shown else { return (nulls, move valid) }
+    if !nulls {
+        charge_out(mut cur, mul_checked((n + 63) / 64, 8)?)?
+        valid = ones(n)
+    }
+    for w in 0..valid.len() { valid[w] = valid[w] & (if w < all.len() { all[w] } else { 0 }) }
+    (true, move valid)
+}
+
+/// What a struct or list passes on as `shown`: its rows that are there, if a part of it needs to know and not all of them are.
+priv fn rows_there(mut cur: BatchCursor, f: WireField, n: u64, nulls: bool, valid: Vec<u64>, shown: Option<Vec<u64>>) -> Option<Vec<u64>> fails { Error } {
+    if (!nulls && shown is .None) || !holds_dictionary(f.typ) { return .None }
+    let (_, there) = seen_rows(mut cur, n, nulls, valid.clone(), shown)?
+    .Some(move there)
+}
+
+/// Which of the `count` items are in a list that is there. `ends` has `n + 1` offsets, which don't go back or past `count`.
+priv fn items_there(mut cur: BatchCursor, lists: Vec<u64>, ends: Vec<u64>, count: u64) -> Vec<u64> fails { Error } {
+    charge_out(mut cur, mul_checked((count + 63) / 64, 8)?)?
+    let out: Vec<u64> = Vec.filled<u64>((count + 63) / 64, 0)
+    for r in 0..ends.len() - 1 {
+        if !bit(lists, r) { continue }
+        for j in ends[r]..ends[r + 1] { out[j >> 6] = out[j >> 6] | (1u64 << (j & 63)) }
+    }
+    out
+}
+
+/// The items of a list column with the offsets `ob` that are there, if a part of them needs to know.
+priv fn list_items_there(mut cur: BatchCursor, f: WireField, n: u64, nulls: bool, valid: Vec<u64>, shown: Option<Vec<u64>>, offsets: [u8], large: bool) -> Option<Vec<u64>> fails { Error } {
+    let .Some(lists) = rows_there(mut cur, f, n, nulls, valid, shown)? else { return .None }
+    let count: u64 = next_length(cur)?
+    validate_offsets(offsets, n, count, large)?
+    .Some(items_there(mut cur, lists, unpack_list_offsets(offsets, n, large), count)?)
+}
+
+/// The length of the next node, which stays the next one.
+priv fn next_length(cur: BatchCursor) -> u64 fails { Error } {
+    let at: u64 = mul_checked(cur.node, 16)?
+    if add_checked(at, 16)? > cur.nodes.len() { fail bad_arrow("missing FieldNode for nested column") }
+    let n: i64 = std.bytes.load_i64_le(cur.nodes, at)
+    if n < 0 || n.to_u64() > MAX_BATCH_ROWS { fail bad_arrow("nested column length out of range") }
+    n.to_u64()
+}
+
+/// Rows that `shown` leaves out are inside of a null. Nothing reads them, but a key there may be outside its dictionary: pyarrow leaves 0,
+/// also for an empty one.
+priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField, depth: u64, shown: Option<Vec<u64>> = .None) -> RawNode fails { Error } {
     if depth > MAX_DEPTH { fail bad_arrow("nested depth exceeds $MAX_DEPTH") }
     if is_variant_field(f) {
-        return read_raw_variant(mut r, message, mut cur, f)?
+        return read_raw_variant(mut r, message, mut cur, f, shown)?
     }
     if f.typ is .Dictionary { key, id, value } {
         let base: WireType = value.view().to_owned()
@@ -243,8 +305,9 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
             let .Some(didx) = find_decoded_dict(r.dicts, cur.stream, id) else { fail bad_arrow("dictionary id $id missing") }
             let .Some(target) = r.dicts[didx].raw_nested.clone() else { fail bad_arrow("dictionary id $id is not nested") }
             charge_out(mut cur, mul_checked(n, 8)?)?
-            let keys: Vec<u64> = read_dict_keys(buf_view(kb, message), key, n, nulls, valid, target.len)?
-            return RawNode { len: n, nulls: nulls, valid: move valid, kind: .Dict { keys: move keys, target: std.Box.new(move target) } }
+            let (hidden, seen) = seen_rows(mut cur, n, nulls, move valid, shown)?
+            let keys: Vec<u64> = read_dict_keys(buf_view(kb, message), key, n, hidden, seen, target.len)?
+            return RawNode { len: n, nulls: hidden, valid: move seen, kind: .Dict { keys: move keys, target: std.Box.new(move target) } }
         }
     }
     match f.typ {
@@ -260,8 +323,9 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
             let (n, declared_nulls) = next_node(mut cur)?
             let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
             let ob: Buf = read_offsets_buf(mut r, message, mut cur, n, large)?
-            let child: RawNode = read_raw_node(mut r, message, mut cur, item.view(), depth + 1)?
             let offsets_slice: [u8] = buf_view(ob, message)
+            let items: Option<Vec<u64>> = list_items_there(mut cur, f, n, nulls, valid, shown, offsets_slice, large)?
+            let child: RawNode = read_raw_node(mut r, message, mut cur, item.view(), depth + 1, items)?
             validate_offsets(offsets_slice, n, child.len, large)?
             charge_out(mut cur, mul_checked(add_checked(n, 1)?, 8)?)?
             let offsets: Vec<u64> = unpack_list_offsets(offsets_slice, n, large)
@@ -271,7 +335,14 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
             let (n, declared_nulls) = next_node(mut cur)?
             let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
             if size == 0 { charge_out(mut cur, mul_checked(n, 4)?)? }
-            let child: RawNode = read_raw_node(mut r, message, mut cur, item.view(), depth + 1)?
+            let items: Option<Vec<u64>> = .None
+            if rows_there(mut cur, f, n, nulls, valid, shown)? is .Some(lists) {
+                let count: u64 = next_length(cur)?
+                if count < mul_checked(n, size)? { fail bad_arrow("FixedSizeList child too short") }
+                charge_out(mut cur, mul_checked(add_checked(n, 1)?, 8)?)?
+                items = .Some(items_there(mut cur, lists, [row * size for row in 0..n + 1], count)?)
+            }
+            let child: RawNode = read_raw_node(mut r, message, mut cur, item.view(), depth + 1, items)?
             if child.len < mul_checked(n, size)? { fail bad_arrow("FixedSizeList child too short") }
             RawNode { len: n, nulls: nulls, valid: move valid, kind: .List { offsets: [], fixed_size: .Some(size), child: std.Box.new(move child) } }
         }
@@ -279,8 +350,9 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
             let (n, declared_nulls) = next_node(mut cur)?
             let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
             let ob: Buf = read_offsets_buf(mut r, message, mut cur, n, false)?
-            let child: RawNode = read_raw_node(mut r, message, mut cur, entries.view(), depth + 1)?
             let offsets_slice: [u8] = buf_view(ob, message)
+            let items: Option<Vec<u64>> = list_items_there(mut cur, f, n, nulls, valid, shown, offsets_slice, false)?
+            let child: RawNode = read_raw_node(mut r, message, mut cur, entries.view(), depth + 1, items)?
             validate_offsets(offsets_slice, n, child.len, false)?
             charge_out(mut cur, mul_checked(add_checked(n, 1)?, 8)?)?
             let offsets: Vec<u64> = unpack_list_offsets(offsets_slice, n, false)
@@ -290,40 +362,37 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
             let (n, declared_nulls) = next_node(mut cur)?
             let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
             if fields.len() == 0 { charge_out(mut cur, mul_checked(n, 4)?)? }
+            let there: Option<Vec<u64>> = rows_there(mut cur, f, n, nulls, valid, shown)?
             let kids: Vec<RawNode> = Vec.with_capacity<RawNode>(fields.len())
             for cf in fields {
-                let k: RawNode = read_raw_node(mut r, message, mut cur, cf, depth + 1)?
+                let k: RawNode = read_raw_node(mut r, message, mut cur, cf, depth + 1, there)?
                 if k.len < n { fail bad_arrow("Struct child shorter than parent") }
                 kids.push(move k)
             }
             RawNode { len: n, nulls: nulls, valid: move valid, kind: .Struct { children: move kids } }
         }
-        _ => read_raw_scalar_leaf(mut r, message, mut cur, f)?
+        _ => read_raw_scalar_leaf(mut r, message, mut cur, f, shown)?
     }
 }
 
-priv fn read_raw_variant(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField) -> RawNode fails { Error } {
+priv fn read_raw_variant(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField, shown: Option<Vec<u64>>) -> RawNode fails { Error } {
     let .Struct { fields } = unwrap_dict(f.typ) else { fail bad_arrow("Variant must be Struct") }
     let (n, declared_nulls) = next_node(mut cur)?
     let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
-    let (mc, mw) = decode_scalar_wire(mut r, message, mut cur, fields[0].clone(), .Blob, .Blob, n)?
-    let (vc, vw) = decode_scalar_wire(mut r, message, mut cur, fields[1].clone(), .Blob, .Blob, n)?
+    let there: Option<Vec<u64>> = rows_there(mut cur, f, n, nulls, valid, shown)?
+    let (mc, mw) = decode_scalar_wire(mut r, message, mut cur, fields[0].clone(), .Blob, .Blob, n, there)?
+    let (vc, vw) = decode_scalar_wire(mut r, message, mut cur, fields[1].clone(), .Blob, .Blob, n, there)?
     RawNode { len: n, nulls: nulls, valid: move valid, kind: .Variant { meta_col: move mc, meta_words: move mw, val_col: move vc, val_words: move vw } }
 }
 
-priv fn read_raw_scalar_leaf(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField) -> RawNode fails { Error } {
-    // Peek next FieldNode length by peeking cur.nodes, then decode with decode_scalar_wire.
-    let at: u64 = mul_checked(cur.node, 16)?
-    if add_checked(at, 16)? > cur.nodes.len() { fail bad_arrow("missing FieldNode for nested leaf") }
-    let len_i: i64 = std.bytes.load_i64_le(cur.nodes, at)
-    if len_i < 0 || len_i.to_u64() > MAX_BATCH_ROWS { fail bad_arrow("nested leaf length out of range") }
-    let n: u64 = len_i.to_u64()
+priv fn read_raw_scalar_leaf(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField, shown: Option<Vec<u64>>) -> RawNode fails { Error } {
+    let n: u64 = next_length(cur)?
     let def_typ: Type = default_scalar_type(f.typ) ?? .Null
     let local_enums: Vec<Vec<str>> = []
     let (logical, enum_idx, convert): (Type, Option<u32>, bool) = if f.sql_type.len() > 0 {
         resolve_sql_override(f.typ, f.sql_type, mut local_enums) ?? (def_typ, .None, false)
     } else { (def_typ, .None, false) }
-    let (col, words) = decode_scalar_wire(mut r, message, mut cur, f, logical, logical.kept(), n)?
+    let (col, words) = decode_scalar_wire(mut r, message, mut cur, f, logical, logical.kept(), n, shown)?
     let (final_col, final_words) = if convert {
         let spec = ColSpec { field: f.clone(), logical: logical, kept: logical.kept(), nested_tree: false, enum_idx: enum_idx, convert: true }
         convert_scalar_column(mut cur, move col, move words, spec, local_enums)?
