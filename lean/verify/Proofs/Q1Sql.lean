@@ -3,7 +3,7 @@ import Proofs.Q1
 
 namespace Q1
 
-theorem rows_length (casts : List S1) (titles : List S2) :
+theorem rows_length (casts : List S3) (titles : List S4) :
     (rows casts titles).length ≤ casts.length * titles.length := by
   induction casts with
   | nil => simp [rows]
@@ -13,16 +13,16 @@ theorem rows_length (casts : List S1) (titles : List S2) :
     simp only [rows, List.flatMap_cons, List.length_append, List.length_cons] at ih ⊢
     rw [Nat.add_mul]; omega
 
-theorem mem_rows {casts : List S1} {titles : List S2} {r : S3} :
-    r ∈ rows casts titles ↔ ∃ c ∈ casts, ∃ t ∈ titles, t.id = c.movie_id ∧ (⟨t.imdb_id, c.person_id⟩ : S3) = r := by
+theorem mem_rows {casts : List S3} {titles : List S4} {r : S1} :
+    r ∈ rows casts titles ↔ ∃ c ∈ casts, ∃ t ∈ titles, t.id = c.movie_id ∧ (⟨t.imdb_id, c.person_id⟩ : S1) = r := by
   simp [rows, rowsOf, List.mem_flatMap, and_assoc]
 
 /-- The assignment that a pair of rows gives. -/
-def pair (c : S1) (t : S2) : Assignment :=
+def pair (c : S3) (t : S4) : Assignment :=
   Assignment.fromIm (vars := [⟨.integer, "c.person_id"⟩, ⟨.integer, "c.movie_id"⟩, ⟨.integer, "t.id"⟩, ⟨.integer, "t.imdb_id"⟩])
     (c.person_id.toInt, c.movie_id.toInt, t.id.toInt, t.imdb_id.toInt)
 
-theorem mem_output (casts : List S1) (titles : List S2) (tup : DBTuple (sorts query)) :
+theorem mem_output (casts : List S3) (titles : List S4) (tup : DBTuple (sorts query)) :
     tup ∈ query.output (database casts titles) ↔
       ∃ c ∈ casts, ∃ t ∈ titles, t.id = c.movie_id ∧ (t.imdb_id.toInt, c.person_id.toInt) = tup := by
   rw [Query.mem_output_assignment_iff query (database casts titles) (by decide) ?rel]

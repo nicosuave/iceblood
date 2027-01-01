@@ -7,15 +7,15 @@ namespace Q1
 open Blood
 
 /-- The rows that one `cast_info` gives. -/
-def rowsOf (c : S1) (titles : List S2) : List S3 :=
+def rowsOf (c : S3) (titles : List S4) : List S1 :=
   (titles.filter (·.id == c.movie_id)).map fun t => ⟨t.imdb_id, c.person_id⟩
 
-def rows (casts : List S1) (titles : List S2) : List S3 := casts.flatMap (rowsOf · titles)
+def rows (casts : List S3) (titles : List S4) : List S1 := casts.flatMap (rowsOf · titles)
 
 theorem toNat_ofNat {n : Nat} (h : n < 2^64) : (UInt64.ofNat n).toNat = n := by
   simp [UInt64.toNat_ofNat']; omega
 
-theorem inner (n : Nat) : ∀ (i : UInt64) (titles all : List S2) (c : S1) (out : S4) (next end_ : UInt64) (casts : List S1),
+theorem inner (n : Nat) : ∀ (i : UInt64) (titles all : List S4) (c : S3) (out : S2) (next end_ : UInt64) (casts : List S3),
     i.toNat + n = titles.length → titles.length < 2^64 →
     out.items.length + (rowsOf c (titles.drop i.toNat)).length < 2^64 →
     b6 i (UInt64.ofNat titles.length) titles c out next end_ casts all =
@@ -51,7 +51,7 @@ theorem inner (n : Nat) : ∀ (i : UInt64) (titles all : List S2) (c : S1) (out 
       rw [ih _ titles all c _ next end_ casts (by omega) ht (by simpa only [step, rowsOf] using hout)]
       simp only [step, rowsOf]
 
-theorem outer (n : Nat) : ∀ (i : UInt64) (casts : List S1) (titles : List S2) (out : S4),
+theorem outer (n : Nat) : ∀ (i : UInt64) (casts : List S3) (titles : List S4) (out : S2),
     i.toNat + n = casts.length → casts.length < 2^64 → titles.length < 2^64 →
     out.items.length + (rows (casts.drop i.toNat) titles).length < 2^64 →
     b1 i (UInt64.ofNat casts.length) casts titles out = pure ⟨out.items ++ rows (casts.drop i.toNat) titles⟩ := by
@@ -79,7 +79,7 @@ theorem outer (n : Nat) : ∀ (i : UInt64) (casts : List S1) (titles : List S2) 
     simp only [step, rows, List.append_assoc]
 
 /-- No trap, no endless loop, and these rows. -/
-theorem run_eq (casts : List S1) (titles : List S2) (hc : casts.length < 2^64) (ht : titles.length < 2^64)
+theorem run_eq (casts : List S3) (titles : List S4) (hc : casts.length < 2^64) (ht : titles.length < 2^64)
     (hr : (rows casts titles).length < 2^64) : run casts titles = pure ⟨rows casts titles⟩ := by
   have zero : (UInt64.ofInt 0).toNat = 0 := by decide
   rw [run]

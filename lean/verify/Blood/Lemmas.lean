@@ -74,3 +74,30 @@ theorem bit_ones_shr {s : UInt64} {k : Nat} (hs : s.toNat < 64) :
   simp only [bit, UInt64.toNat_shiftRight, ones, Nat.mod_eq_of_lt hs, Nat.testBit_shiftRight, Nat.testBit_two_pow_sub_one]
 
 end Blood
+
+namespace Blood
+
+/-- A run that gives a value got one from its first step. -/
+theorem of_bind {α β : Type} {x : Result α} {f : α → Result β} {b : β} (h : x >>= f = pure b) : ∃ a, x = pure a ∧ f a = pure b := by
+  rcases x with _ | (_ | a)
+  · cases h
+  · cases h
+  · exact ⟨a, rfl, h⟩
+
+theorem pure_inj {α : Type} {a b : α} (h : (pure a : Result α) = pure b) : a = b := by cases h; rfl
+
+theorem trap_ne {α : Type} {t : Trap} {a : α} : (trap t : Result α) ≠ pure a := fun h => by cases h
+
+theorem of_index {α : Type} {t : Trap} {xs : List α} {i : UInt64} {a : α} (h : index t xs i = pure a) : xs[i.toNat]? = some a := by
+  unfold index at h
+  split at h
+  · rename_i e; rw [e, pure_inj h]
+  · exact absurd h trap_ne
+
+theorem slice_all {α : Type} {t : Trap} {xs : List α} (h : xs.length < 2^64) :
+    slice t xs (UInt64.ofInt 0) (UInt64.ofNat xs.length) = pure xs := by
+  have a : (UInt64.ofInt 0).toNat = 0 := by decide
+  have b : (UInt64.ofNat xs.length).toNat = xs.length := by simp [UInt64.toNat_ofNat']; omega
+  simp [slice, a, b]
+
+end Blood

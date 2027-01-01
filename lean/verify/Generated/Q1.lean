@@ -5,28 +5,28 @@ open Blood
 
 namespace Q1
 
-structure S3 where
+structure S1 where
   «imdb_id» : Int32
   «person_id» : Int32
   deriving DecidableEq, Repr
 
-structure S4 where
-  «items» : (List S3)
+structure S2 where
+  «items» : (List S1)
   deriving DecidableEq, Repr
 
-structure S1 where
+structure S3 where
   «person_id» : Int32
   «movie_id» : Int32
   deriving DecidableEq, Repr
 
-structure S2 where
+structure S4 where
   «id» : Int32
   «imdb_id» : Int32
   deriving DecidableEq, Repr
 
 mutual
 
-def b1 (s4 : UInt64) (s5 : UInt64) (s3 : (List S1)) (s1 : (List S2)) (s2 : S4) : Result S4 := do
+def b1 (s4 : UInt64) (s5 : UInt64) (s3 : (List S3)) (s1 : (List S4)) (s2 : S2) : Result S2 := do
   let r5 ← pure s4
   let r6 ← pure s5
   let r7 ← pure (decide (r5 < r6))
@@ -55,7 +55,7 @@ def b1 (s4 : UInt64) (s5 : UInt64) (s3 : (List S1)) (s1 : (List S2)) (s2 : S4) :
     pure r44
 partial_fixpoint
 
-def b6 (s10 : UInt64) (s11 : UInt64) (s9 : (List S2)) (s7 : S1) (s2 : S4) (s6 : UInt64) (s5 : UInt64) (s3 : (List S1)) (s1 : (List S2)) : Result S4 := do
+def b6 (s10 : UInt64) (s11 : UInt64) (s9 : (List S4)) (s7 : S3) (s2 : S2) (s6 : UInt64) (s5 : UInt64) (s3 : (List S3)) (s1 : (List S4)) : Result S2 := do
   let r18 ← pure s10
   let r19 ← pure s11
   let r20 ← pure (decide (r18 < r19))
@@ -75,7 +75,7 @@ def b6 (s10 : UInt64) (s11 : UInt64) (s9 : (List S2)) (s7 : S1) (s2 : S4) (s6 : 
     if r29 then
       let r30 ← pure s13.«imdb_id»
       let r31 ← pure s7.«person_id»
-      let r32 ← pure ({ «imdb_id» := r30, «person_id» := r31 } : S3)
+      let r32 ← pure ({ «imdb_id» := r30, «person_id» := r31 } : S1)
       let s2 := { s2 with «items» := (← push s2.«items» r32) }
       let r33 ← pure ()
       let s15 := r33
@@ -94,7 +94,7 @@ def b6 (s10 : UInt64) (s11 : UInt64) (s9 : (List S2)) (s7 : S1) (s2 : S4) (s6 : 
     b1 s4 s5 s3 s1 s2
 partial_fixpoint
 
-def b14 (s15 : Unit) (s12 : UInt64) (s11 : UInt64) (s9 : (List S2)) (s7 : S1) (s2 : S4) (s6 : UInt64) (s5 : UInt64) (s3 : (List S1)) (s1 : (List S2)) : Result S4 := do
+def b14 (s15 : Unit) (s12 : UInt64) (s11 : UInt64) (s9 : (List S4)) (s7 : S3) (s2 : S2) (s6 : UInt64) (s5 : UInt64) (s3 : (List S3)) (s1 : (List S4)) : Result S2 := do
   let r35 ← pure s15
   let r36 ← pure ()
   let r24 ← pure s12
@@ -104,11 +104,11 @@ partial_fixpoint
 
 end
 
-def run (s0 : (List S1)) (s1 : (List S2)) : Result S4 := do
+def run (s0 : (List S3)) (s1 : (List S4)) : Result S2 := do
   let r48 ← pure []
   let s18 := r48
   let r49 ← pure s18
-  let r0 ← pure ({ «items» := r49 } : S4)
+  let r0 ← pure ({ «items» := r49 } : S2)
   let s2 := r0
   let r1 ← pure s0
   let s3 := r1

@@ -1,3 +1,5 @@
+import Blood.Float
+
 /- What the Lean translation of BIR runs on. `none` is a run that doesn't end.
 
    Blood leaves out checks that its own prover discharged. Here such an operation is `undefined` where the check
@@ -53,5 +55,27 @@ def length {α : Type} (xs : List α) : Result UInt64 :=
 
 def push {α : Type} (xs : List α) (x : α) : Result (List α) :=
   if xs.length + 1 < 2^64 then pure (xs ++ [x]) else trap .undefined
+
+/-- An integer of another type with the same low bits. -/
+def cast {α β : Type} [Machine α] [Machine β] (a : α) : β := Machine.wrap (Machine.value a)
+
+def slice {α : Type} (t : Trap) (xs : List α) (start stop : UInt64) : Result (List α) :=
+  if start.toNat ≤ stop.toNat ∧ stop.toNat ≤ xs.length then pure ((xs.drop start.toNat).take (stop.toNat - start.toNat)) else trap t
+
+/-- `n` bytes as a number, the least significant first. -/
+def littleEndian : List UInt8 → Nat
+  | [] => 0
+  | b :: bs => b.toNat + 256 * littleEndian bs
+
+def load (t : Trap) (n : Nat) (xs : List UInt8) (at_ : UInt64) : Result Nat :=
+  if at_.toNat + n ≤ xs.length then pure (littleEndian ((xs.drop at_.toNat).take n)) else trap t
+
+def floatBits {f : Format} (x : Fp f) : Result Nat :=
+  match x.toBits with
+  | some n => pure n
+  | none => trap .undefined
+
+def floatToInt {f : Format} {α : Type} [Machine α] (x : Fp f) : α :=
+  Machine.wrap (x.toInt (Machine.low α) (Machine.high α))
 
 end Blood

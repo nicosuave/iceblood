@@ -28,11 +28,11 @@ def showFunction (m : Module) (name : String) (f : Function) : IO Unit := do
   for t in used do IO.println s!"  t{t} = {oneLine (repr (nth m.types t))}"
 
 def main (args : List String) : IO Unit := do
-  let path :: want := args | throw (.userError "usage: Dump FILE.bir [NAME]")
+  let path :: want := args | throw (.userError "usage: Dump FILE.bir [NAME...]")
   let bytes := (← IO.FS.readBinFile path).toList.map UInt8.toNat
   let some m := decodeModule bytes | throw (.userError "not a linked BIR v33 module")
   for f in m.frames do
     let name := (m.names.lookup f.fn.id).elim "?" text
     match want with
-    | [w] => if (name.splitOn w).length > 1 then showFunction m name f.fn
-    | _ => IO.println s!"{f.fn.id} {name}"
+    | [] => IO.println s!"{f.fn.id} {name}"
+    | _ => if want.any fun w => (name.splitOn w).length > 1 then showFunction m name f.fn

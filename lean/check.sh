@@ -4,43 +4,49 @@
 # BLOATH: bloath with lean/export/bloath-emit.patch. TRANSLATE: lean/translate/Translate.lean, built in Bloath's lean/.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
 verify=${VERIFY:-$here/verify}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# function | namespace | where the source comes from, when it is a copy
-functions="q1.join|Q1|
-any_live.any_live|AnyLive|$here/../pkg/scan/unit.blood"
+translated() { # function, namespace, package or workspace
+  "$BLOATH" emit "$3" "$1" "$work/$2.bir" > "$work/$2.log" 2>&1 || { cat "$work/$2.log"; echo "$1: not exported"; return 1; }
+  "$TRANSLATE" "$work/$2.bir" "$1" "$2" > "$work/$2.lean"
+  diff "$here/verify/Generated/$2.lean" "$work/$2.lean" || { echo "$1: Generated/$2.lean is out of date"; return 1; }
+}
 
-body() { sed -n "/fn $2(/,/^}/p" "$1"; }
+vectors() { # a package of its own for functions that are private to theirs
+  local q=$work/pruning; mkdir "$q"
+  body() { sed -n "/fn $2(/,/^}/p" "$root/$1"; }
+  {
+    echo "namespace pruning"
+    grep "^pub const NAN_KEY" "$root/pkg/tabular/types.blood"
+    body pkg/scan/unit.blood any_live
+    for f in pkg/scan/unit.blood:overlap_ppm pkg/tabular/types.blood:real_key; do echo "@overflow(wrap)"; body "${f%%:*}" "${f##*:}"; done
+    body pkg/tabular/types.blood real_bits
+    cat "$here/queries/pruning/vectors.blood"
+  } > "$q/pruning.blood"
+  printf 'Package {\n    name: "pruning"\n    toolchain: "0.0.30"\n}\n' > "$q/package.blood"
+  blood run "$q/pruning.blood" > "$work/pruning.vec"
+}
+
 pids=()
-while IFS='|' read -r name space origin; do
-  (
-    package=${name%%.*}; source=$here/queries/$package/$package.blood
-    if [ -n "$origin" ] && ! diff <(body "$origin" "${name##*.}") <(body "$source" "${name##*.}"); then
-      echo "$name: the copy differs from $origin"; exit 1
-    fi
-    "$BLOATH" emit "$here/queries/$package" "$name" "$work/$space.bir"
-    "$TRANSLATE" "$work/$space.bir" "$name" "$space" > "$work/$space.lean"
-    diff "$here/verify/Generated/$space.lean" "$work/$space.lean" || { echo "$name: Generated/$space.lean is out of date"; exit 1; }
-  ) &
-  pids+=($!)
-done <<< "$functions"
+translated q1.join Q1 "$here/queries/q1" & pids+=($!)
+translated scan.any_live AnyLive "$root" & pids+=($!)
+translated scan.page_may_reach PageMayReach "$root" & pids+=($!)
+vectors & pids+=($!)
+blood run "$here/queries/q1/q1.blood" > "$work/q1.vec" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 cd "$verify"
-cat > "$work/Audit.lean" <<'L'
-import Proofs.Q1Sql
-import Proofs.AnyLive
-example : Q1.Correct := Q1.correct
-example : AnyLive.Correct := AnyLive.correct
-example : AnyLive.CorrectEmpty := AnyLive.correctEmpty
-#print axioms Q1.correct
-#print axioms AnyLive.correct
-#print axioms AnyLive.correctEmpty
-L
+theorems="Q1.correct AnyLive.correct AnyLive.correctEmpty PageMayReach.overlapCorrect PageMayReach.skipCorrect PageMayReach.int64Correct"
+{
+  printf 'import Proofs.%s\n' Q1Sql AnyLive PageMayReach
+  # Each theorem proves the statement in Spec that its name says.
+  for t in $theorems; do n=${t#*.}; echo "example : ${t%%.*}.$(tr '[:lower:]' '[:upper:]' <<< "${n:0:1}")${n:1} := $t"; done
+  printf '#print axioms %s\n' $theorems
+} > "$work/Audit.lean"
 lake build Proofs vectors > "$work/build.log" 2>&1 || { cat "$work/build.log"; exit 1; }
 lake env lean "$work/Audit.lean" | tee "$work/axioms"
-[ "$(grep -c 'depends on axioms: \[propext, Classical.choice, Quot.sound\]$' "$work/axioms")" = 3 ] || { echo "other axioms"; exit 1; }
-for q in q1 any_live; do blood run "$here/queries/$q/$q.blood" > "$work/$q.vec"; done
-lake env .lake/build/bin/vectors "$work/q1.vec" "$work/any_live.vec"
+[ "$(grep -c 'depends on axioms: \[propext, Classical.choice, Quot.sound\]$' "$work/axioms")" = "$(wc -w <<< "$theorems" | tr -d ' ')" ] || { echo "other axioms"; exit 1; }
+lake env .lake/build/bin/vectors "$work/q1.vec" "$work/pruning.vec"
