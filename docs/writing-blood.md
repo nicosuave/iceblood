@@ -2,8 +2,8 @@
 
 How we write Blood in this repository, and the ways around what the compiler doesn't do yet. For everyone who changes the
 engine, people and agents alike. Blood's own guides come first: `blood guide list` names them, `blood guide traps` has the
-refusals, and its [style guide](https://github.com/anomalyco/blood/blob/v0.0.25/docs/guide/style.md) has the reasons.
-Use the version in `workspace.blood`. See the [Blood skill](https://github.com/anomalyco/blood/blob/v0.0.25/skills/blood/SKILL.md)
+refusals, and its [style guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/style.md) has the reasons.
+Use the version in `workspace.blood`. See the [Blood skill](https://github.com/anomalyco/blood/blob/v0.0.30/skills/blood/SKILL.md)
 for its command reference and common signatures.
 
 ## Finding callers and tests
