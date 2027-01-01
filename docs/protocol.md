@@ -105,7 +105,7 @@ curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
   rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome, also if the first one was answered with 503 `55006`.
   So has one that gets 401, 403, 429 or `55006`: that answer was given without looking at what the first request did.
   Commit of an aborted transaction returns why it was aborted, and rollback of one succeeds. Rollback of a committed transaction gets 409 `25P01`. A failed commit, such as a write conflict (`40001`), aborts the transaction.
-- **Unknown outcome**: 502 `08007` means that the engine or the catalog's answer was lost during the commit. Check the tables before
+- **Unknown outcome**: 502 `08007` means that the engine or the catalog's answer was lost during the commit, or that only a part of it was done, which the message names. Check the tables before
   running the transaction again.
 - **Lost statement response**: A statement that may write and whose response is lost may or may not be part of the transaction, so roll it
   back. The ADBC driver does: after such a failure `Commit` sends a rollback and fails with `25P02`. A lost `SELECT` can be repeated.
@@ -225,7 +225,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 500 | `53100` | No space left on the server's disk for a file that `COPY` or a local table writes |
 | 501 | `0A000` | Not supported (including unsupported Arrow types in uploads, naming the type) |
 | 502 | `58030` | Storage or the catalog failed |
-| 502 | `08007` | Outcome unknown: the catalog's answer was lost, or the engine process during a commit or a statement that changes tables. Check the tables before running it again |
+| 502 | `08007` | Outcome unknown or partly done: the catalog's answer was lost, a part was committed and the rest failed, or the engine process during a commit or a statement that changes tables. Check the tables before running it again |
 | 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
 | 503 | `53100` | The result was read too slowly, `--temp` has no room for more of it, and other queries waited (seen as the reason of a stream that ended early); or an upload exceeded `--max-uploads-total` or ran out of disk space (`ENOSPC`) |
 | 503 | `53300` | More queries wait than `--max-waiting`, the query waited longer than `--wait-timeout`, or too many transactions are open. `Retry-After` says when to try again |

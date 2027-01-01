@@ -1,7 +1,9 @@
 // A separate web_ask for each operation, including those that need an earlier cell's spill files.
 async (suspend) => {
-  const { Session, compile } = await import('/session.js')
-  const session = await Session.open(await compile(), { memory: 32, cache: 1, suspend })
+  const { Session } = await import('/session.js')
+  const body = (await fetch('/iceblood.wasm.gz')).body.pipeThrough(new DecompressionStream('gzip'))
+  const module = await WebAssembly.compile(await new Response(body).arrayBuffer())
+  const session = await Session.open(module, { memory: 32, cache: 1, suspend })
   try {
     let reply
     session.attend((bytes) => {

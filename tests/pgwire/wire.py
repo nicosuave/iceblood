@@ -529,9 +529,9 @@ class PgServer:
         else:
             env.pop("ICEBLOOD_TOKEN", None)
 
-        self.proc = subprocess.Popen(
-            cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
+        # A file rather than a pipe, which nobody would read: an engine that crashes writes its backtrace there, and would wait for room.
+        self.errors = tempfile.TemporaryFile("w+")
+        self.proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=self.errors, text=True)
         deadline = time.time() + 15.0
         while time.time() < deadline:
             try:
@@ -539,10 +539,14 @@ class PgServer:
                     return self
             except OSError:
                 if self.proc.poll() is not None:
-                    err = self.proc.stderr.read() if self.proc.stderr else ""
-                    raise RuntimeError(f"iceblood exited early (rc={self.proc.returncode}):\n{err}")
+                    raise RuntimeError(f"iceblood exited early (rc={self.proc.returncode}):\n{self.said()}")
                 time.sleep(0.05)
         raise RuntimeError("timed out waiting for --pg-listen port")
+
+    def said(self) -> str:
+        """What the server and its engines have written to standard error."""
+        self.errors.seek(0)
+        return self.errors.read()
 
     def connect(self, use_tls: bool | None = None, direct_tls: bool = False, alpn: list[str] | None = None, **auth_kw) -> PgConn:
         if use_tls is None:

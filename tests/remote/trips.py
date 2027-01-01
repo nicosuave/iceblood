@@ -180,8 +180,13 @@ try:
         except OSError: time.sleep(.05)
     t=table('kept',2); m=R+'wh/kept/metadata/'; q=Q.format('kept'); more=pa.table({'a':pa.array([1],pa.int64()),'b':['y']})
     ask(port,q); a,w=ask(port,q); check('opened again: answer',a,total(2000)); check('opened again: waits',len(w),1)
+    # At a version, as often: the store is asked beside the query too. One committed since the metadata was read is found.
+    at=lambda s: f"select sum(a),count(b) from kept at (version => {s}) where b<>'q'"; first=t.metadata.snapshots[-1].snapshot_id
+    ask(port,at(first)); a,w=ask(port,at(first)); check('at a version, again: answer',a,total(2000)); check('at a version, again: waits',len(w),1)
     # The hint names another version.
     t.append(more); shutil.copy(R+t.metadata_location[5:],m+'v2.metadata.json'); open(m+'version-hint.text','w').write('2')
+    a,_=ask(port,at(t.metadata.snapshots[-1].snapshot_id)); check('at a version committed since: answer',a,['1999001,2001'])
+    a,_=ask(port,at(first)); check('at an older version, after a commit: answer',a,total(2000))
     a,_=ask(port,q); check('a new version: answer',a,['1999001,2001']); a,w=ask(port,q); check('a new version, again: waits',len(w),1)
     # The same name for another version, which writers shouldn't do.
     t.append(more); shutil.copy(R+t.metadata_location[5:],m+'v2.metadata.json'); a,_=ask(port,q); check('a version written over: answer',a,['1999002,2002'])

@@ -30,6 +30,7 @@ python3 write_nans.py path/to/iceblood [seed [files]] # filters on reals with Na
 python3 write_lists.py path/to/iceblood ..           # the same for lists, maps and structs of strings
 python3 copies.py path/to/iceblood SEED N [MORE ..]  # COPY of N random joins and unions, against DuckDB and the rows on the console
 python3 copy_stopped.py path/to/iceblood             # COPY that a signal, Ctrl-C in the shell or a full disk ends halfway
+python3 closed_pipe.py path/to/iceblood              # queries whose reader closes the pipe early
 ```
 
 `write.py` reads what iceblood wrote with DuckDB and pyarrow, and compares the names of files, and which statements are

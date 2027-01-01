@@ -56,7 +56,7 @@ with sync_playwright() as pw:
         check('tables of a REST catalog',ask(q.format('nation','customer')),lambda r: [x[:2] for x in r]==[x[:2] for x in native_rows(q.format(f"'{plain}/nation.parquet'",f"'{plain}/customer.parquet'"))])
         check('a table that is not there',ask('select * from nothing'),lambda r: r.get('state')=='42P01')
         ask(f"ATTACH '' AS wrong (TYPE iceberg, URI '{here}/catalog', TOKEN 'no')")
-        # The parser's limit has to be reached before the end of the stack.
+        # A limit has to be reached before the end of the stack. Only WebKit's small stack is a reason to refuse 45.
         for what,nested in {
             'parentheses':lambda n: 'select '+'('*n+'1'+')'*n,
             'subqueries':lambda n: 'select x + 1 as x from ('*n+'select 1 as x'+')'*n,
@@ -69,7 +69,7 @@ with sync_playwright() as pw:
             'joins':lambda n: 'select count(*) from '+'('*n+'(select 1 as x) t'+''.join(f' join (select 1 as x) t{i} on true)' for i in range(n)),
         }.items():
             for n in (17,45,100,150,190,196,250):
-                r=ask(nested(n)); check(f'{n} nested {what}',r,lambda r: isinstance(r,list) and len(r)>0 or re.search('nested too deeply|query is too (deep|large)',r.get('error','')))
+                r=ask(nested(n)); check(f'{n} nested {what}',r,lambda r: isinstance(r,list) and len(r)>0 or (n>45 or os.environ.get('BROWSER')=='webkit') and re.search('nested too deeply|query is too (deep|large)',r.get('error','')))
                 if isinstance(r,dict) and r.get('state')=='08006': raise SystemExit(f'the engine stopped at {n} nested {what}: {r}')
         check('a wrong token',ask(f'select * from wrong.{name}.nation'),lambda r: '401' in r.get('error',''))
         urls=page.evaluate("""async (u) => { const b = await (await fetch(u)).blob(); return [await db.addFile('a b.parquet', b), await db.addFile('n.parquet', new Uint8Array(await b.arrayBuffer())), await db.addFile('t.csv', new Blob(['a,b\\n1,x\\n2,y\\n']))] }""",f'{here}/plain/{name}/nation.parquet')
