@@ -3,7 +3,8 @@
 /// whoever opens it after a crash puts it back as it was.
 ///
 /// A writer holds the lock on `RESERVED_BYTE` from before it reads until it has committed. To write, it also takes those that
-/// readers need. Blood's range locks belong to the open file, so they also hold against other sessions of this process.
+/// readers need. Whoever undoes a journal takes only these.
+/// Blood's range locks belong to the open file, so they also hold against other sessions of this process.
 namespace ducklake
 
 priv const PENDING_BYTE: u64 = 0x4000_0000
@@ -42,24 +43,58 @@ priv fn lock_range(fd: std.os.Fd, path: str, start: u64, len: u64, pool: objstor
     }
 }
 
+/// Takes a lock if nobody has one in its way.
+priv fn try_lock(fd: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { Bad } {
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, how)
+    let .Err(e) = got else { return true }
+    if !(e.kind is .WouldBlock | .Denied) { fail .Refused { what: "the file system can't lock this SQLite file, which writes need" } }
+    false
+}
+
+/// Takes the lock on `RESERVED_BYTE`, unless somebody else has it or a journal is there. Whoever finds both takes the journal for that of a
+/// writer that lives, and reads the file as it is. So as in SQLite, this first locks the file as a reader: nobody can begin to change it
+/// then, and without a journal it is whole.
+priv fn reserve(l: Locked) -> bool needs { std.sys.Fs } fails { Bad } {
+    // The reader's lock would be in the way of a writer that is about to commit, so this doesn't take it for nothing.
+    if !try_lock(l.fd, .RangeTestExclusive { start: RESERVED_BYTE, len: 1 })? { return false }
+    if !try_lock(l.fd, .RangeShared { start: PENDING_BYTE, len: 1 })? { return false }
+    let is_reader: bool = try_lock(l.fd, .RangeShared { start: SHARED_FIRST, len: SHARED_SIZE })?
+    std.sys.Fs.lock(l.fd, .RangeUnlock { start: PENDING_BYTE, len: 1 }) catch { _ => fail local_error(l.path) }
+    // As in SQLite, a journal that can't be opened is one. [[undo_hot]] says what is wrong with it.
+    if !is_reader || (has_journal(l.path) ?? true) || !try_lock(l.fd, .RangeExclusive { start: RESERVED_BYTE, len: 1 })? { return false }
+    std.sys.Fs.lock(l.fd, .RangeUnlock { start: SHARED_FIRST, len: SHARED_SIZE }) catch { _ => fail local_error(l.path) }
+    true
+}
+
 /// Opens the SQLite file at `path` to change it. If a writer crashed, this undoes what it had written.
 priv fn lock_sqlite(path: str, pool: objstore.Pool) -> Locked needs { std.sys.Fs, objstore.Host } fails { Bad } {
-    let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone() }
-    let done: Result<(), Bad> = try {
-        lock_range(l.fd, path, RESERVED_BYTE, 1, pool)?
-        // The writers of a write-ahead log don't take that lock, but have the file locked as readers for as long as they are connected.
-        let head: Vec<u8> = piece(path, 0, HEAD_BYTES) catch { _ => fail local_error(path) }
-        if has_journal(path)? || head.len() > 18 && head[18] == 2 {
-            be_alone(l, pool)?
-            l.alone = true
+    let until: u64 = std.sys.Clock.now() + LOCK_NS
+    loop {
+        let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone() }
+        let is_mine: bool = false
+        let done: Result<(), Bad> = try {
+            if reserve(l)? {
+                // The writers of a write-ahead log don't take that lock, but have the file locked as readers for as long as they are connected.
+                let head: Vec<u8> = piece(path, 0, HEAD_BYTES) catch { _ => fail local_error(path) }
+                if head.len() > 18 && head[18] == 2 {
+                    be_alone(l, pool)?
+                    l.alone = true
+                }
+                is_mine = true
+            }
         }
-        if has_journal(path)? { undo(l)? }
-    }
-    if move done is .Err(e) {
+        if move done is .Err(e) {
+            unlock(move l)
+            fail e
+        }
+        if is_mine { return l }
+        // A journal is undone with no lock left from above.
         unlock(move l)
-        fail e
+        if has_journal(path) ?? true { undo_hot(path)? }
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        if std.sys.Clock.now() >= until { fail .Refused { what: "another connection keeps this SQLite file locked" } }
+        std.sys.Clock.sleep(std.time.millis(LOCK_AGAIN_MS))
     }
-    l
 }
 
 /// Gives up the locks.
@@ -75,19 +110,18 @@ priv fn be_alone(l: Locked, pool: objstore.Pool) needs { std.sys.Fs, objstore.Ho
     lock_range(l.fd, l.path, SHARED_FIRST, SHARED_SIZE, pool)?
 }
 
-/// Undoes what a writer that crashed had written to the file at `path`, unless somebody else has it open or may not write to it.
-priv fn undo_left(path: str) needs { std.sys.Fs } {
-    let Ok(fd) = try std.sys.Fs.open(path, .ReadWrite) else { return }
-    let l = Locked { fd: move fd, path: path.clone() }
+/// Undoes what a writer that crashed had written to the file at `path`, unless somebody else has it open. This never takes the lock on
+/// `RESERVED_BYTE`, by which others tell the journal of a writer that lives.
+priv fn undo_hot(path: str) needs { std.sys.Fs } fails { Bad } {
+    let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone() }
     let done: Result<(), Bad> = try {
-        for (start, len) in [(RESERVED_BYTE, 1u64), (PENDING_BYTE, 1u64), (SHARED_FIRST, SHARED_SIZE)] {
-            std.sys.Fs.lock(l.fd, .RangeExclusive { start: start, len: len }) catch { _ => fail local_error(path) }
-        }
-        if has_journal(path)? { undo(l)? }
+        if try_lock(l.fd, .RangeTestExclusive { start: RESERVED_BYTE, len: 1 })?
+            && try_lock(l.fd, .RangeExclusive { start: PENDING_BYTE, len: 1 })?
+            && try_lock(l.fd, .RangeExclusive { start: SHARED_FIRST, len: SHARED_SIZE })?
+            && has_journal(path)? { undo(l)? }
     }
-    // The caller finds the journal again if this failed.
-    let _ = done is .Ok(_)
     unlock(move l)
+    if move done is .Err(e) { fail e }
 }
 
 // ---- The journal ----
