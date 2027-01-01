@@ -250,6 +250,8 @@ pub struct ColumnCursor {
     priv dict_body: u64,
     priv dict_head_only: bool = false,
     priv dict_loaded: bool,
+    /// Whether its values are left in the pinned page they came in, as so far few were wanted. It isn't loaded then.
+    priv dict_waits: bool = false,
     /// Whether to keep the dictionary, once `sc.dict_buf` has it unpacked but it isn't decoded.
     priv dict_open: Option<bool>,
     /// Pre-checked dictionary state handed over from [[cursor_open_dictionary]] when a row group
@@ -759,9 +761,20 @@ priv fn lend_dictionary(mut c: ColumnCursor, mut names: StrTable, drop_empty: bo
     c.dict_lent_split = split_idx
 }
 
-priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
+priv fn cursor_load_dict(mut c: ColumnCursor, file: Source, few: bool = false) fails { Error } {
     if c.dict_loaded { return }
     let .Some(dh) = c.dict_hdr else { fail .InvalidDictionary }
+    let waited: bool = c.dict_waits
+    if few && (waited || dict_can_wait(c, file, dh)) {
+        if waited { return }
+        c.dict_waits = true
+        c.dict_len = if dh.dictionary is .Some(d) { d.num_values.to_u64() } else { 0 }
+        c.dict_unpacked = dh.uncompressed_page_size.to_u64()
+        c.stats.bytes_kept += c.dict_unpacked
+        c.stats.bytes_read += dh.compressed_page_size.to_u64()
+        return
+    }
+    c.dict_waits = false
     if c.pre_dict is .Some(_) && c.crypto is .None {
         if std.mem.take(mut c.pre_dict) is .Some(taken) {
             if taken.loaded && taken.home == c.dict_home {
@@ -802,7 +815,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
     }
     let body: [u8] = if c.crypto is .Some(_) { dec } else if need_body { file.bytes[c.dict_body..c.dict_body + blen] } else { [] }
     if check { verify_page(file.kept, file.verify, c.file, c.dict_home, dh, body)? }
-    if pin != NO_PIN { c.stats.bytes_kept += dh.uncompressed_page_size.to_u64() }
+    if pin != NO_PIN && !waited { c.stats.bytes_kept += dh.uncompressed_page_size.to_u64() }
     if c.pt is .FixedLenByteArray | .Double | .Float | .Int96 {
         let .Some(d) = dh.dictionary else { fail .InvalidDictionary }
         let raw: u64 = dh.uncompressed_page_size.to_u64()
@@ -903,11 +916,21 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
             if c.change == .UnsignLong && any_below_zero(c.sc.dict_i64[0..c.dict_len]) { c.dict_high = Vec<i64> { items: std.buf.filled<i64>(c.dict_len, 0) } }
         }
     }
-    c.stats.bytes_read += blen
+    if !waited { c.stats.bytes_read += blen }
     c.dict_wide = c.dict_high.len() > 0
     c.dict_loaded = true
     if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf, head_slice(file, c.crypto, c.dict_head_at, c.dict_body)) }
     if timed { note_dict_open(mut c, std.u64.saturating_sub(std.perf.now_ns(), t0), from_cache, wanted) }
+}
+
+/// Whether the values of dictionary `dh` can be read from its page, which is pinned and holds them as 64-bit integers.
+/// A page that is damaged is left to [[load_dictionary_page]].
+priv fn dict_can_wait(c: ColumnCursor, file: Source, dh: PageHeader) -> bool {
+    if c.pt != .Int64 || c.change != .None || c.digits > 0 || c.raw || c.loose || c.real_from is .Some(_) { return false }
+    if c.crypto is .Some(_) || c.pre_dict is .Some(_) || c.dict_open is .Some(_) || c.dict_shared != NO_SHARED_DICT { return false }
+    let .Some(d) = dh.dictionary else { return false }
+    let size: u64 = dh.uncompressed_page_size.to_u64()
+    d.encoding is .Plain | .PlainDictionary && d.num_values.to_u64() <= std.num.min(MAX_PAGE_VALUES, size / 8) && pin_of(file, c.codec, c.dict_home, size) != NO_PIN
 }
 
 /// Raw header (and optional V2 levels) slice in `file.bytes`, or empty if encrypted or out of range.
@@ -990,10 +1013,13 @@ priv fn delta_streams_change(how: UnitChange) -> bool {
 
 /// Decompresses the current page and positions the value stream at `c.page_row`.
 @overflow(wrap)
-priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
+priv fn cursor_materialize(mut c: ColumnCursor, file: Source, few: bool = false) fails { Error } {
     // Any other reader finds the page whole.
     if !c.streams { cursor_zstd_finish(mut c, file)? }
-    if !c.pending { return }
+    if !c.pending {
+        if c.dict_waits && !few && c.mode == .Dict { cursor_load_dict(mut c, file)? }
+        return
+    }
     if c.hdr is .None {
         let p: PageRef = c.pages[c.page_at - 1]
         if !p.fetched {
@@ -1171,7 +1197,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         c.val_end = c.sc.page_buf.len()
     } else if pp.encoding == .RleDictionary || pp.encoding == .PlainDictionary {
         c.mode = .Dict
-        cursor_load_dict(mut c, file)?
+        cursor_load_dict(mut c, file, few)?
         if pp.val_len == 0 {
             if pp.non_null > 0 { fail .Truncated }
         } else {
@@ -1420,9 +1446,9 @@ pub fn cursor_skip(mut c: ColumnCursor, file: Source, n: u64) fails { Error } {
 
 /// Readies the page holding the next row and returns how many of `want` rows it covers.
 @inline
-priv fn cursor_segment(mut c: ColumnCursor, file: Source, want: u64) -> u64 fails { Error } {
+priv fn cursor_segment(mut c: ColumnCursor, file: Source, want: u64, few: bool = false) -> u64 fails { Error } {
     if c.page_left == 0 { cursor_next_page(mut c, file)? }
-    cursor_materialize(mut c, file)?
+    cursor_materialize(mut c, file, few)?
     if want < c.page_left { want } else { c.page_left }
 }
 
@@ -1447,6 +1473,7 @@ priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64], 
     c.over = false
     match c.mode {
         .Dict => {
+            if c.dict_waits { cursor_load_dict(mut c, file)? }
             cursor_codes(mut c, file, nn)?
             if dict_in_words(c) {
                 gather_i64(c.codes[0..nn], pick_dict_i64(c.dict_shared, c.sc.dict_i64, file), mut out)
@@ -1541,7 +1568,7 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
     let nulls: bool = false
     let at: u64 = 0
     while at < n {
-        let rows: u64 = cursor_segment(mut c, file, n - at)?
+        let rows: u64 = cursor_segment(mut c, file, n - at, sel.len() >= BATCH_WORDS)?
         if !c.all_valid && !nulls {
             for i in 0..BATCH_WORDS { valid[i] = std.u64.MAX }
             nulls = true
@@ -1555,7 +1582,13 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
             c.over = false
             // Null rows read as 0, and those not asked for as anything.
             if !c.all_valid { fill_zero(mut out[at..at + rows]) }
-            scatter_ints(c, file, m, mut out)
+            let pin: u64 = if c.dict_waits { pin_of(file, c.codec, c.dict_home, c.dict_unpacked) } else { NO_PIN }
+            if pin != NO_PIN {
+                scatter_plain_i64(c.codes[0..m], page_bytes(false, [], file, pin), c.picked, mut out)
+            } else {
+                if c.dict_waits { cursor_load_dict(mut c, file)? }
+                scatter_ints(c, file, m, mut out)
+            }
         } else if pick_plain(mut c, file, rows, sel, at, mut out)? {
             c.over = false
         } else if pick_delta(mut c, file, rows, sel, at, mut out)? {
