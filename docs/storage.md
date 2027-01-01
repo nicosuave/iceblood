@@ -113,6 +113,8 @@ CREATE SECRET snowflake (TYPE iceberg, CLIENT_SECRET getenv('SNOWFLAKE_PAT'), OA
 ATTACH 'SALES' AS snow (TYPE iceberg, URI 'https://myorg-account.snowflakecomputing.com/polaris/api/catalog', SECRET 'snowflake');
 ```
 
+Names created without quotes are uppercase there and match in any case: `FROM snow.sales.orders` reads `SALES.ORDERS`. Horizon answers 403 to every request for views, so its namespaces list tables only.
+
 #### Lakekeeper
 
 Lakekeeper doesn't issue tokens itself, so `OAUTH2_SERVER_URI` is the token endpoint of its identity provider:
