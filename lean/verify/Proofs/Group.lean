@@ -1,18 +1,18 @@
-import Generated.Q30
+import Generated.JobLight
 import Blood.Lemmas
 
 /- `group`: each bucket of the result holds the rows of that bucket, as often as they occur. -/
-namespace Q30
+namespace JobLight
 open Blood
 
 /-- The bucket of a row. -/
-def bin (mask : UInt64) (r : S3) : Nat := ((Blood.cast (Blood.cast r.movie : Int64) : UInt64) &&& mask).toNat
+def bin (mask : UInt64) (r : S7) : Nat := ((Blood.cast (Blood.cast r.movie : Int64) : UInt64) &&& mask).toNat
 
-theorem bucket_eq (r : S3) (mask : UInt64) :
+theorem bucket_eq (r : S7) (mask : UInt64) :
     bucket.run r.movie mask = pure ((Blood.cast (Blood.cast r.movie : Int64) : UInt64) &&& mask) := by
   simp [bucket.run]
 
-theorem bin_le (mask : UInt64) (r : S3) : bin mask r ≤ mask.toNat := by
+theorem bin_le (mask : UInt64) (r : S7) : bin mask r ≤ mask.toNat := by
   rw [bin, UInt64.toNat_and]; exact Nat.and_le_right
 
 namespace group
@@ -30,22 +30,22 @@ theorem Chain.append {next : List UInt32} {v : Nat} {l : List Nat} (x : UInt32) 
     rw [List.getElem?_append_left (List.getElem?_eq_some_iff.mp a).1]; exact a
 
 /-- The first `k` rows that are in bucket `b`, latest first. -/
-def latest (rows : List S3) (mask : UInt64) (k b : Nat) : List Nat :=
+def latest (rows : List S7) (mask : UInt64) (k b : Nat) : List Nat :=
   ((List.range k).filter fun i => (rows[i]?.map (bin mask)) == some b).reverse
 
-theorem latest_succ {rows : List S3} {mask : UInt64} {k : Nat} (h : k < rows.length) (b : Nat) :
+theorem latest_succ {rows : List S7} {mask : UInt64} {k : Nat} (h : k < rows.length) (b : Nat) :
     latest rows mask (k + 1) b = if bin mask rows[k] = b then k :: latest rows mask k b else latest rows mask k b := by
   simp only [latest, List.range_succ, List.filter_append, List.reverse_append]
   by_cases e : bin mask rows[k] = b <;> simp [List.getElem?_eq_getElem h, e]
 
 /-- The chains after `k` rows. -/
-structure Linked (rows : List S3) (mask : UInt64) (k : Nat) (heads next : List UInt32) : Prop where
+structure Linked (rows : List S7) (mask : UInt64) (k : Nat) (heads next : List UInt32) : Prop where
   width : heads.length = mask.toNat + 1
   size : next.length = k
   chain : ∀ b (v : UInt32), heads[b]? = some v → Chain next v.toNat (latest rows mask k b) ∧ v.toNat ≤ k
 
 /-- The first loop fills `heads` with zeros. -/
-theorem zeros (n : Nat) : ∀ (i stop : UInt64) (heads : List UInt32) (rows : List S3) (mask : UInt64),
+theorem zeros (n : Nat) : ∀ (i stop : UInt64) (heads : List UInt32) (rows : List S7) (mask : UInt64),
     i.toNat + n = stop.toNat → heads = List.replicate i.toNat 0 → rows.length < 2^32 →
     b1 i stop ⟨heads⟩ rows mask = b7 (UInt64.ofInt 0) (UInt64.ofNat rows.length) rows mask ⟨List.replicate stop.toNat 0⟩ ⟨[]⟩ := by
   induction n with
@@ -66,7 +66,7 @@ theorem zeros (n : Nat) : ∀ (i stop : UInt64) (heads : List UInt32) (rows : Li
     rw [one, e, List.replicate_succ']; rfl
 
 /-- The second loop links the rows. -/
-theorem link (n : Nat) : ∀ (i : UInt64) (rows : List S3) (mask : UInt64) (heads next : List UInt32),
+theorem link (n : Nat) : ∀ (i : UInt64) (rows : List S7) (mask : UInt64) (heads next : List UInt32),
     i.toNat + n = rows.length → rows.length < 2^32 → mask.toNat < 2^26 → Linked rows mask i.toNat heads next →
     ∃ heads' next', Linked rows mask rows.length heads' next' ∧
       b7 i (UInt64.ofNat rows.length) rows mask ⟨heads⟩ ⟨next⟩ =
@@ -110,11 +110,11 @@ theorem link (n : Nat) : ∀ (i : UInt64) (rows : List S3) (mask : UInt64) (head
     exact ih _ rows mask _ _ (by omega) small bits step
 
 /-- The rows at the places of a chain. -/
-def at_ (rows : List S3) (l : List Nat) : List S3 := l.filterMap (rows[·]?)
+def at_ (rows : List S7) (l : List Nat) : List S7 := l.filterMap (rows[·]?)
 
 /-- The inner loop appends the rows of a chain. -/
-theorem walk {rows : List S3} {next : List UInt32} {v : Nat} {l : List Nat} (c : Chain next v l) :
-    ∀ (s : UInt32) (packed : List S3) (b stop : UInt64) (starts heads : S5) (mask : UInt64), s.toNat = v → v ≤ rows.length →
+theorem walk {rows : List S7} {next : List UInt32} {v : Nat} {l : List Nat} (c : Chain next v l) :
+    ∀ (s : UInt32) (packed : List S7) (b stop : UInt64) (starts heads : S10) (mask : UInt64), s.toNat = v → v ≤ rows.length →
       rows.length < 2^32 → packed.length + l.length < 2^64 →
       b18 s rows ⟨packed⟩ ⟨next⟩ b stop starts heads mask = b13 b stop ⟨packed ++ at_ rows l⟩ starts heads rows ⟨next⟩ mask := by
   have zero : (UInt32.ofInt 0).toNat = 0 := by decide
@@ -142,9 +142,9 @@ theorem walk {rows : List S3} {next : List UInt32} {v : Nat} {l : List Nat} (c :
     simp [at_, List.getElem?_eq_getElem here]
 
 /-- Bucket `b`: its rows, latest first. -/
-def segment (rows : List S3) (mask : UInt64) (b : Nat) : List S3 := (rows.filter fun r => bin mask r == b).reverse
+def segment (rows : List S7) (mask : UInt64) (b : Nat) : List S7 := (rows.filter fun r => bin mask r == b).reverse
 
-theorem at_latest (rows : List S3) (mask : UInt64) (b : Nat) : at_ rows (latest rows mask rows.length b) = segment rows mask b := by
+theorem at_latest (rows : List S7) (mask : UInt64) (b : Nat) : at_ rows (latest rows mask rows.length b) = segment rows mask b := by
   have upTo : ∀ k ≤ rows.length, at_ rows (latest rows mask k b) = segment (rows.take k) mask b := by
     intro k
     induction k with
@@ -162,13 +162,13 @@ theorem at_latest (rows : List S3) (mask : UInt64) (b : Nat) : at_ rows (latest 
   have := upTo rows.length (le_refl _); rwa [List.take_length] at this
 
 /-- The buckets before `b`, one after the other. -/
-def packed (rows : List S3) (mask : UInt64) (b : Nat) : List S3 := (List.range b).flatMap (segment rows mask)
+def packed (rows : List S7) (mask : UInt64) (b : Nat) : List S7 := (List.range b).flatMap (segment rows mask)
 
-theorem packed_succ (rows : List S3) (mask : UInt64) (b : Nat) :
+theorem packed_succ (rows : List S7) (mask : UInt64) (b : Nat) :
     packed rows mask (b + 1) = packed rows mask b ++ segment rows mask b := by
   simp [packed, List.range_succ]
 
-theorem packed_length (rows : List S3) (mask : UInt64) (b : Nat) :
+theorem packed_length (rows : List S7) (mask : UInt64) (b : Nat) :
     (packed rows mask b).length = rows.countP fun r => decide (bin mask r < b) := by
   induction b with
   | zero => simp [packed]
@@ -181,18 +181,18 @@ theorem packed_length (rows : List S3) (mask : UInt64) (b : Nat) :
       simp only [List.countP_cons, beq_iff_eq, decide_eq_true_eq] at ih ⊢
       split_ifs <;> omega
 
-theorem packed_le (rows : List S3) (mask : UInt64) (b : Nat) : (packed rows mask b).length ≤ rows.length := by
+theorem packed_le (rows : List S7) (mask : UInt64) (b : Nat) : (packed rows mask b).length ≤ rows.length := by
   rw [packed_length]; exact List.countP_le_length
 
 /-- Where each bucket starts. -/
-def starts (rows : List S3) (mask : UInt64) (n : Nat) : List UInt32 :=
+def starts (rows : List S7) (mask : UInt64) (n : Nat) : List UInt32 :=
   (List.range n).map fun b => Blood.cast (UInt64.ofNat (packed rows mask b).length)
 
-def grouped (rows : List S3) (mask : UInt64) : S6 :=
+def grouped (rows : List S7) (mask : UInt64) : S11 :=
   ⟨mask, ⟨starts rows mask (mask.toNat + 2)⟩, ⟨packed rows mask (mask.toNat + 1)⟩⟩
 
 /-- The third loop packs the buckets. -/
-theorem pack {rows : List S3} {mask : UInt64} {heads next : List UInt32} (small : rows.length < 2^32) (bits : mask.toNat < 2^26)
+theorem pack {rows : List S7} {mask : UInt64} {heads next : List UInt32} (small : rows.length < 2^32) (bits : mask.toNat < 2^26)
     (l : Linked rows mask rows.length heads next) (n : Nat) : ∀ b : UInt64, b.toNat + n = mask.toNat + 1 →
       b13 b (UInt64.ofNat (mask.toNat + 1)) ⟨packed rows mask b.toNat⟩ ⟨starts rows mask b.toNat⟩ ⟨heads⟩ rows ⟨next⟩ mask =
         pure (grouped rows mask) := by
@@ -239,7 +239,7 @@ theorem spread_lt (x : UInt64) : ∃ m, spread.run x = pure m ∧ m.toNat < 2^26
   rw [UInt64.toNat_and, top]
   exact lt_of_le_of_lt Nat.and_le_right (by decide)
 
-theorem mask_loop (n : Nat) : ∀ (i m : UInt64) (rows : List S3), i.toNat + n = rows.length → rows.length < 2^32 →
+theorem mask_loop (n : Nat) : ∀ (i m : UInt64) (rows : List S7), i.toNat + n = rows.length → rows.length < 2^32 →
     ∃ mask, mask_of.b1 i (UInt64.ofNat rows.length) rows m rows = pure mask ∧ mask.toNat < 2^26 := by
   induction n with
   | zero =>
@@ -262,7 +262,7 @@ theorem mask_loop (n : Nat) : ∀ (i m : UInt64) (rows : List S3), i.toNat + n =
     exact ih _ _ rows (by omega) small
 
 /-- `group` ends without a trap. Its rows are the buckets one after the other, and bucket `b` is every row of bucket `b`. -/
-theorem group_eq (rows : List S3) (small : rows.length < 2^32) :
+theorem group_eq (rows : List S7) (small : rows.length < 2^32) :
     ∃ mask : UInt64, mask.toNat < 2^26 ∧ group.run rows = pure (group.grouped rows mask) := by
   obtain ⟨mask, run, bits⟩ := mask_loop rows.length (UInt64.ofInt 0) (UInt64.ofInt 0) rows (by simp [UInt64.ofInt]) small
   have zero : (UInt64.ofInt 0).toNat = 0 := by decide
@@ -285,4 +285,4 @@ theorem group_eq (rows : List S3) (small : rows.length < 2^32) :
   rw [first, second]
   simpa [zero, group.packed, group.starts] using third
 
-end Q30
+end JobLight
