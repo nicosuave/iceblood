@@ -21,7 +21,7 @@ The iceblood driver can be installed with [dbc](https://docs.columnar.tech/dbc):
 dbc install iceblood
 ```
 
-On Linux, the driver needs glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 and RHEL 9.
+On Linux, the driver needs glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 and RHEL 9. On macOS, it needs macOS 15 or newer and Apple silicon.
 
 ## Connecting
 
