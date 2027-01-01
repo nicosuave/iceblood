@@ -39,11 +39,13 @@ vectors & pids+=($!)
 blood run "$here/queries/q1/q1.blood" > "$work/q1.vec" & pids+=($!)
 (cd "$here/queries/joblight" && blood run joblight.main -- vectors) > "$work/joblight.vec" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
+# What the JOB-light programs have to compute comes from their SQL, so that no proof can change it.
+python3 "$here/queries/joblight/spec.py" "$work/JobLight.lean" | diff "$here/verify/Spec/JobLight.lean" - || { echo "Spec/JobLight.lean isn't what spec.py writes"; exit 1; }
 
 cd "$verify"
-theorems="JobLight.q30Correct JobLight.q46Correct JobLight.q61Correct JobLight.q30Sql JobLight.q46Sql JobLight.q61Sql Q1.correct AnyLive.correct AnyLive.correctEmpty PageMayReach.overlapCorrect PageMayReach.skipCorrect PageMayReach.int64Correct"
+theorems="JobLight.q30Correct JobLight.q46Correct JobLight.q61Correct Q1.correct AnyLive.correct AnyLive.correctEmpty PageMayReach.overlapCorrect PageMayReach.skipCorrect PageMayReach.int64Correct"
 {
-  printf 'import Proofs.%s\n' Q1Sql AnyLive PageMayReach Q30Sql Q46Sql Q61Sql
+  printf 'import Proofs.%s\n' Q1Sql AnyLive PageMayReach JobLight
   # Each theorem proves the statement in Spec that its name says.
   for t in $theorems; do n=${t#*.}; echo "example : ${t%%.*}.$(tr '[:lower:]' '[:upper:]' <<< "${n:0:1}")${n:1} := $t"; done
   printf '#print axioms %s\n' $theorems

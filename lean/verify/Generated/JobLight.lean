@@ -54,7 +54,7 @@ structure S9 where
   deriving DecidableEq, Repr
 
 structure S10 where
-  «items» : (List UInt32)
+  «items» : (List UInt64)
   deriving DecidableEq, Repr
 
 structure S11 where
@@ -64,12 +64,8 @@ structure S11 where
   deriving DecidableEq, Repr
 
 structure S12 where
-  «items» : (List UInt64)
-  deriving DecidableEq, Repr
-
-structure S13 where
   «mask» : UInt64
-  «words» : S12
+  «words» : S10
   deriving DecidableEq, Repr
 
 namespace between
@@ -279,7 +275,7 @@ def b1 (s5 : UInt64) (s3 : UInt64) (s2 : S10) (s0 : (List S7)) (s1 : UInt64) : R
     let s6 := r13
     let r15 ← pure s5
     let s7 := r15
-    let r16 ← pure (UInt32.ofInt (0))
+    let r16 ← pure (UInt64.ofInt (0))
     let s2 := { s2 with «items» := (← push s2.«items» r16) }
     let r17 ← pure ()
     let r18 ← pure ()
@@ -290,10 +286,10 @@ def b1 (s5 : UInt64) (s3 : UInt64) (s2 : S10) (s0 : (List S7)) (s1 : UInt64) : R
     let r19 ← pure ()
     let s26 := r19
     let r20 ← pure s26
-    let r109 ← pure []
-    let s31 := r109
-    let r110 ← pure s31
-    let r21 ← pure ({ «items» := r110 } : S10)
+    let r105 ← pure []
+    let s31 := r105
+    let r106 ← pure s31
+    let r21 ← pure ({ «items» := r106 } : S10)
     let s8 := r21
     let r23 ← length s0
     let s9 := r23
@@ -315,8 +311,8 @@ def b7 (s11 : UInt64) (s9 : UInt64) (s0 : (List S7)) (s1 : UInt64) (s2 : S10) (s
     let s12 := r31
     let r33 ← pure s11
     let s14 := r33
-    let r50 ← pure s14
-    let s13 := r50
+    let r49 ← pure s14
+    let s13 := r49
     let r34 ← pure s13
     let r35 ← pure (← index .undefined s0 r34).«movie»
     let r36 ← pure s1
@@ -331,105 +327,101 @@ def b7 (s11 : UInt64) (s9 : UInt64) (s0 : (List S7)) (s1 : UInt64) (s2 : S10) (s
     let r43 ← pure (UInt64.ofInt (1))
     let r44 ← pure s13
     let r45 ← add .undefined r44 r43
-    let r46 ← pure (cast r45 : UInt32)
-    let r47 ← pure s2.«items»
-    let s2 := { s2 with «items» := (← store .undefined s2.«items» r42 r46) }
+    let r46 ← pure s2.«items»
+    let s2 := { s2 with «items» := (← store .undefined s2.«items» r42 r45) }
+    let r47 ← pure ()
     let r48 ← pure ()
-    let r49 ← pure ()
     let r32 ← pure s12
     let s11 := r32
     b7 s11 s9 s0 s1 s2 s8
   else
-    let r51 ← pure ()
-    let s27 := r51
-    let r52 ← pure s27
-    let r111 ← pure []
-    let s32 := r111
-    let r112 ← pure s32
-    let r53 ← pure ({ «items» := r112 } : S10)
-    let s16 := r53
-    let r113 ← pure []
-    let s33 := r113
-    let r114 ← pure s33
-    let r54 ← pure ({ «items» := r114 } : S9)
-    let s17 := r54
-    let r55 ← pure (UInt64.ofInt (1))
-    let r56 ← pure s1
-    let r57 ← add .undefined r56 r55
-    let s18 := r57
-    let r58 ← pure (UInt64.ofInt (0))
-    let s19 := r58
-    let r59 ← pure s19
-    let s20 := r59
+    let r50 ← pure ()
+    let s27 := r50
+    let r51 ← pure s27
+    let r107 ← pure []
+    let s32 := r107
+    let r108 ← pure s32
+    let r52 ← pure ({ «items» := r108 } : S10)
+    let s16 := r52
+    let r109 ← pure []
+    let s33 := r109
+    let r110 ← pure s33
+    let r53 ← pure ({ «items» := r110 } : S9)
+    let s17 := r53
+    let r54 ← pure (UInt64.ofInt (1))
+    let r55 ← pure s1
+    let r56 ← add .undefined r55 r54
+    let s18 := r56
+    let r57 ← pure (UInt64.ofInt (0))
+    let s19 := r57
+    let r58 ← pure s19
+    let s20 := r58
     b13 s20 s18 s17 s16 s2 s0 s8 s1
 partial_fixpoint
 
 def b13 (s20 : UInt64) (s18 : UInt64) (s17 : S9) (s16 : S10) (s2 : S10) (s0 : (List S7)) (s8 : S10) (s1 : UInt64) : Result S11 := do
-  let r60 ← pure s20
-  let r61 ← pure s18
-  let r62 ← pure (decide (r60 < r61))
-  if r62 then
-    let r63 ← pure (UInt64.ofInt (1))
-    let r64 ← pure s20
-    let r65 ← add .undefined r64 r63
-    let s21 := r65
-    let r67 ← pure s20
-    let s23 := r67
-    let r92 ← pure s23
-    let s22 := r92
-    let r68 ← pure s17.«items»
-    let r69 ← length s17.«items»
-    let r70 ← pure (cast r69 : UInt32)
-    let s16 := { s16 with «items» := (← push s16.«items» r70) }
-    let r71 ← pure ()
-    let r72 ← pure s2.«items»
-    let r73 ← pure s22
-    let r74 ← do index .boundsCheck s2.«items» r73
-    let s24 := r74
+  let r59 ← pure s20
+  let r60 ← pure s18
+  let r61 ← pure (decide (r59 < r60))
+  if r61 then
+    let r62 ← pure (UInt64.ofInt (1))
+    let r63 ← pure s20
+    let r64 ← add .undefined r63 r62
+    let s21 := r64
+    let r66 ← pure s20
+    let s23 := r66
+    let r89 ← pure s23
+    let s22 := r89
+    let r67 ← pure s17.«items»
+    let r68 ← length s17.«items»
+    let s16 := { s16 with «items» := (← push s16.«items» r68) }
+    let r69 ← pure ()
+    let r70 ← pure s2.«items»
+    let r71 ← pure s22
+    let r72 ← do index .boundsCheck s2.«items» r71
+    let s24 := r72
     b18 s24 s0 s17 s8 s21 s18 s16 s2 s1
   else
-    let r93 ← pure ()
-    let s29 := r93
-    let r94 ← pure s29
-    let r95 ← pure s17.«items»
-    let r96 ← length s17.«items»
-    let r97 ← pure (cast r96 : UInt32)
-    let s16 := { s16 with «items» := (← push s16.«items» r97) }
-    let r98 ← pure ()
-    let r99 ← pure s1
-    let r100 ← pure s16
-    let r101 ← pure s17
-    let r102 ← pure ({ «mask» := r99, «starts» := r100, «rows» := r101 } : S11)
-    pure r102
+    let r90 ← pure ()
+    let s29 := r90
+    let r91 ← pure s29
+    let r92 ← pure s17.«items»
+    let r93 ← length s17.«items»
+    let s16 := { s16 with «items» := (← push s16.«items» r93) }
+    let r94 ← pure ()
+    let r95 ← pure s1
+    let r96 ← pure s16
+    let r97 ← pure s17
+    let r98 ← pure ({ «mask» := r95, «starts» := r96, «rows» := r97 } : S11)
+    pure r98
 partial_fixpoint
 
-def b18 (s24 : UInt32) (s0 : (List S7)) (s17 : S9) (s8 : S10) (s21 : UInt64) (s18 : UInt64) (s16 : S10) (s2 : S10) (s1 : UInt64) : Result S11 := do
-  let r75 ← pure (UInt32.ofInt (0))
-  let r76 ← pure s24
-  let r77 ← pure (r76 != r75)
-  if r77 then
-    let r78 ← pure s24
-    let r79 ← pure (cast r78 : UInt64)
-    let r80 ← pure (UInt64.ofInt (1))
-    let r81 ← sub .undefined r79 r80
-    let s25 := r81
-    let r82 ← pure s25
-    let r83 ← pure (← index .boundsCheck s0 r82)
-    let s17 := { s17 with «items» := (← push s17.«items» r83) }
-    let r84 ← pure ()
-    let r85 ← pure s8.«items»
-    let r86 ← pure s25
-    let r87 ← do index .boundsCheck s8.«items» r86
-    let s24 := r87
-    let r88 ← pure ()
+def b18 (s24 : UInt64) (s0 : (List S7)) (s17 : S9) (s8 : S10) (s21 : UInt64) (s18 : UInt64) (s16 : S10) (s2 : S10) (s1 : UInt64) : Result S11 := do
+  let r73 ← pure (UInt64.ofInt (0))
+  let r74 ← pure s24
+  let r75 ← pure (r74 != r73)
+  if r75 then
+    let r76 ← pure (UInt64.ofInt (1))
+    let r77 ← pure s24
+    let r78 ← sub .undefined r77 r76
+    let s25 := r78
+    let r79 ← pure s25
+    let r80 ← pure (← index .boundsCheck s0 r79)
+    let s17 := { s17 with «items» := (← push s17.«items» r80) }
+    let r81 ← pure ()
+    let r82 ← pure s8.«items»
+    let r83 ← pure s25
+    let r84 ← do index .boundsCheck s8.«items» r83
+    let s24 := r84
+    let r85 ← pure ()
     b18 s24 s0 s17 s8 s21 s18 s16 s2 s1
   else
-    let r89 ← pure ()
-    let s28 := r89
-    let r90 ← pure s28
-    let r91 ← pure ()
-    let r66 ← pure s21
-    let s20 := r66
+    let r86 ← pure ()
+    let s28 := r86
+    let r87 ← pure s28
+    let r88 ← pure ()
+    let r65 ← pure s21
+    let s20 := r65
     b13 s20 s18 s17 s16 s2 s0 s8 s1
 partial_fixpoint
 
@@ -438,10 +430,10 @@ end
 def run (s0 : (List S7)) : Result S11 := do
   let r1 ← do mask_of.run s0
   let s1 := r1
-  let r107 ← pure []
-  let s30 := r107
-  let r108 ← pure s30
-  let r2 ← pure ({ «items» := r108 } : S10)
+  let r103 ← pure []
+  let s30 := r103
+  let r104 ← pure s30
+  let r2 ← pure ({ «items» := r104 } : S10)
   let s2 := r2
   let r3 ← pure (UInt64.ofInt (1))
   let r4 ← pure s1
@@ -455,7 +447,70 @@ def run (s0 : (List S7)) : Result S11 := do
 
 end group
 
-namespace joined
+namespace has
+
+mutual
+
+def b1 (s5 : UInt64) (s4 : UInt64) (s0 : S11) (s1 : Int32) : Result Bool := do
+  let r12 ← pure s5
+  let r13 ← pure s4
+  let r14 ← pure (decide (r12 < r13))
+  if r14 then
+    let r15 ← pure (UInt64.ofInt (1))
+    let r16 ← pure s5
+    let r17 ← add .undefined r16 r15
+    let s6 := r17
+    let r19 ← pure s5
+    let s8 := r19
+    let r28 ← pure s8
+    let s7 := r28
+    let r20 ← pure s7
+    let r21 ← pure (← index .boundsCheck s0.«rows».«items» r20).«movie»
+    let r22 ← pure s1
+    let r23 ← pure (r21 == r22)
+    if r23 then
+      let r24 ← pure true
+      pure r24
+    else
+      let r25 ← pure ()
+      let s9 := r25
+      let r26 ← pure s9
+      let r27 ← pure ()
+      let r18 ← pure s6
+      let s5 := r18
+      b1 s5 s4 s0 s1
+  else
+    let r29 ← pure ()
+    let s10 := r29
+    let r30 ← pure s10
+    let r31 ← pure false
+    pure r31
+partial_fixpoint
+
+end
+
+def run (s0 : S11) (s1 : Int32) : Result Bool := do
+  let r0 ← pure s1
+  let r1 ← pure s0.«mask»
+  let r2 ← do bucket.run r0 r1
+  let s2 := r2
+  let r3 ← pure s0.«starts».«items»
+  let r4 ← pure s2
+  let r5 ← do index .boundsCheck s0.«starts».«items» r4
+  let s3 := r5
+  let r6 ← pure (UInt64.ofInt (1))
+  let r7 ← pure s2
+  let r8 ← add .undefined r7 r6
+  let r9 ← pure s0.«starts».«items»
+  let r10 ← do index .boundsCheck s0.«starts».«items» r8
+  let s4 := r10
+  let r11 ← pure s3
+  let s5 := r11
+  b1 s5 s4 s0 s1
+
+end has
+
+namespace reduced
 
 mutual
 
@@ -471,89 +526,43 @@ def b1 (s4 : UInt64) (s5 : UInt64) (s3 : (List S7)) (s1 : S11) (s2 : S9) : Resul
     let r12 ← pure s4
     let r13 ← pure (← index .undefined s3 r12)
     let s8 := r13
-    let r51 ← pure s8
-    let s7 := r51
-    let r14 ← pure s7.«movie»
-    let r15 ← pure s1.«mask»
-    let r16 ← do bucket.run r14 r15
-    let s9 := r16
-    let r17 ← pure s1.«starts».«items»
-    let r18 ← pure s9
-    let r19 ← do index .boundsCheck s1.«starts».«items» r18
-    let r20 ← pure (cast r19 : UInt64)
-    let s10 := r20
-    let r21 ← pure (UInt64.ofInt (1))
-    let r22 ← pure s9
-    let r23 ← add .undefined r22 r21
-    let r24 ← pure s1.«starts».«items»
-    let r25 ← do index .boundsCheck s1.«starts».«items» r23
-    let r26 ← pure (cast r25 : UInt64)
-    let s11 := r26
-    let r27 ← pure s10
-    let s12 := r27
-    b6 s12 s11 s1 s7 s2 s6 s5 s3
-  else
-    let r52 ← pure ()
-    let s18 := r52
-    let r53 ← pure s18
-    let r54 ← pure s2
-    pure r54
-partial_fixpoint
-
-def b6 (s12 : UInt64) (s11 : UInt64) (s1 : S11) (s7 : S7) (s2 : S9) (s6 : UInt64) (s5 : UInt64) (s3 : (List S7)) : Result S9 := do
-  let r28 ← pure s12
-  let r29 ← pure s11
-  let r30 ← pure (decide (r28 < r29))
-  if r30 then
-    let r31 ← pure (UInt64.ofInt (1))
-    let r32 ← pure s12
-    let r33 ← add .undefined r32 r31
-    let s13 := r33
-    let r35 ← pure s12
-    let s15 := r35
-    let r47 ← pure s15
-    let s14 := r47
-    let r36 ← pure s14
-    let r37 ← pure (← index .boundsCheck s1.«rows».«items» r36).«movie»
-    let r38 ← pure s7.«movie»
-    let r39 ← pure (r37 == r38)
-    if r39 then
-      let r40 ← pure s1.«rows».«items»
-      let r41 ← pure s14
-      let r42 ← do index .undefined s1.«rows».«items» r41
-      let s2 := { s2 with «items» := (← push s2.«items» r42) }
-      let r43 ← pure ()
-      let s16 := r43
-      b14 s16 s13 s11 s1 s7 s2 s6 s5 s3
+    let r22 ← pure s8
+    let s7 := r22
+    let r15 ← pure s7.«movie»
+    let r16 ← do has.run s1 r15
+    if r16 then
+      let r17 ← pure s7
+      let s2 := { s2 with «items» := (← push s2.«items» r17) }
+      let r18 ← pure ()
+      let s9 := r18
+      b9 s9 s6 s5 s3 s1 s2
     else
-      let r44 ← pure ()
-      let s16 := r44
-      b14 s16 s13 s11 s1 s7 s2 s6 s5 s3
+      let r19 ← pure ()
+      let s9 := r19
+      b9 s9 s6 s5 s3 s1 s2
   else
-    let r48 ← pure ()
-    let s17 := r48
-    let r49 ← pure s17
-    let r50 ← pure ()
-    let r11 ← pure s6
-    let s4 := r11
-    b1 s4 s5 s3 s1 s2
+    let r23 ← pure ()
+    let s10 := r23
+    let r24 ← pure s10
+    let r25 ← pure s2
+    pure r25
 partial_fixpoint
 
-def b14 (s16 : Unit) (s13 : UInt64) (s11 : UInt64) (s1 : S11) (s7 : S7) (s2 : S9) (s6 : UInt64) (s5 : UInt64) (s3 : (List S7)) : Result S9 := do
-  let r45 ← pure s16
-  let r46 ← pure ()
-  let r34 ← pure s13
-  let s12 := r34
-  b6 s12 s11 s1 s7 s2 s6 s5 s3
+def b9 (s9 : Unit) (s6 : UInt64) (s5 : UInt64) (s3 : (List S7)) (s1 : S11) (s2 : S9) : Result S9 := do
+  let r20 ← pure s9
+  let r21 ← pure ()
+  let r11 ← pure s6
+  let s4 := r11
+  b1 s4 s5 s3 s1 s2
 partial_fixpoint
 
 end
 
 def run (s0 : (List S7)) (s1 : S11) : Result S9 := do
-  let r58 ← pure []
-  let s19 := r58
-  let r59 ← pure s19
-  let r0 ← pure ({ «items» := r59 } : S9)
+  let r28 ← pure []
+  let s11 := r28
+  let r29 ← pure s11
+  let r0 ← pure ({ «items» := r29 } : S9)
   let s2 := r0
   let r1 ← pure s0
   let s3 := r1
@@ -563,100 +572,153 @@ def run (s0 : (List S7)) (s1 : S11) : Result S9 := do
   let s4 := r4
   b1 s4 s5 s3 s1 s2
 
-end joined
+end reduced
 
 namespace q30
 
 mutual
 
-def b1 (s8 : UInt64) (s9 : UInt64) (s7 : (List S7)) (s5 : S11) (s6 : S2) : Result S2 := do
-  let r23 ← pure s8
-  let r24 ← pure s9
-  let r25 ← pure (decide (r23 < r24))
-  if r25 then
-    let r26 ← pure (UInt64.ofInt (1))
-    let r27 ← pure s8
-    let r28 ← add .undefined r27 r26
-    let s10 := r28
-    let r30 ← pure s8
-    let r31 ← pure (← index .undefined s7 r30)
-    let s12 := r31
-    let r71 ← pure s12
-    let s11 := r71
-    let r32 ← pure s11.«movie»
-    let r33 ← pure s5.«mask»
-    let r34 ← do bucket.run r32 r33
-    let s13 := r34
-    let r35 ← pure s5.«starts».«items»
-    let r36 ← pure s13
-    let r37 ← do index .boundsCheck s5.«starts».«items» r36
-    let r38 ← pure (cast r37 : UInt64)
-    let s14 := r38
+def b1 (s10 : UInt64) (s11 : UInt64) (s9 : (List S7)) (s7 : S11) (s5 : S11) (s8 : S2) : Result S2 := do
+  let r36 ← pure s10
+  let r37 ← pure s11
+  let r38 ← pure (decide (r36 < r37))
+  if r38 then
     let r39 ← pure (UInt64.ofInt (1))
-    let r40 ← pure s13
+    let r40 ← pure s10
     let r41 ← add .undefined r40 r39
-    let r42 ← pure s5.«starts».«items»
-    let r43 ← do index .boundsCheck s5.«starts».«items» r41
-    let r44 ← pure (cast r43 : UInt64)
-    let s15 := r44
-    let r45 ← pure s14
-    let s16 := r45
-    b6 s16 s15 s5 s11 s6 s10 s9 s7
+    let s12 := r41
+    let r43 ← pure s10
+    let r44 ← pure (← index .undefined s9 r43)
+    let s14 := r44
+    let r112 ← pure s14
+    let s13 := r112
+    let r45 ← pure s13.«movie»
+    let r46 ← pure s7.«mask»
+    let r47 ← do bucket.run r45 r46
+    let s15 := r47
+    let r48 ← pure s7.«starts».«items»
+    let r49 ← pure s15
+    let r50 ← do index .boundsCheck s7.«starts».«items» r49
+    let s16 := r50
+    let r51 ← pure (UInt64.ofInt (1))
+    let r52 ← pure s15
+    let r53 ← add .undefined r52 r51
+    let r54 ← pure s7.«starts».«items»
+    let r55 ← do index .boundsCheck s7.«starts».«items» r53
+    let s17 := r55
+    let r56 ← pure s16
+    let s18 := r56
+    b6 s18 s17 s7 s13 s5 s8 s12 s11 s9
   else
-    let r72 ← pure ()
-    let s22 := r72
-    let r73 ← pure s22
-    let r74 ← pure s6
-    pure r74
+    let r113 ← pure ()
+    let s33 := r113
+    let r114 ← pure s33
+    let r115 ← pure s8
+    pure r115
 partial_fixpoint
 
-def b6 (s16 : UInt64) (s15 : UInt64) (s5 : S11) (s11 : S7) (s6 : S2) (s10 : UInt64) (s9 : UInt64) (s7 : (List S7)) : Result S2 := do
-  let r46 ← pure s16
-  let r47 ← pure s15
-  let r48 ← pure (decide (r46 < r47))
-  if r48 then
-    let r49 ← pure (UInt64.ofInt (1))
-    let r50 ← pure s16
-    let r51 ← add .undefined r50 r49
-    let s17 := r51
-    let r53 ← pure s16
-    let s19 := r53
-    let r67 ← pure s19
-    let s18 := r67
-    let r54 ← pure s18
-    let r55 ← pure (← index .boundsCheck s5.«rows».«items» r54).«movie»
-    let r56 ← pure s11.«movie»
-    let r57 ← pure (r55 == r56)
-    if r57 then
-      let r58 ← pure s11.«movie»
-      let r59 ← pure s11.«id»
-      let r60 ← pure s18
-      let r61 ← pure (← index .undefined s5.«rows».«items» r60).«id»
-      let r62 ← pure ({ «a» := r58, «b» := r59, «c» := r61 } : S1)
-      let s6 := { s6 with «items» := (← push s6.«items» r62) }
-      let r63 ← pure ()
-      let s20 := r63
-      b14 s20 s17 s15 s5 s11 s6 s10 s9 s7
+def b6 (s18 : UInt64) (s17 : UInt64) (s7 : S11) (s13 : S7) (s5 : S11) (s8 : S2) (s12 : UInt64) (s11 : UInt64) (s9 : (List S7)) : Result S2 := do
+  let r57 ← pure s18
+  let r58 ← pure s17
+  let r59 ← pure (decide (r57 < r58))
+  if r59 then
+    let r60 ← pure (UInt64.ofInt (1))
+    let r61 ← pure s18
+    let r62 ← add .undefined r61 r60
+    let s19 := r62
+    let r64 ← pure s18
+    let s21 := r64
+    let r108 ← pure s21
+    let s20 := r108
+    let r65 ← pure s20
+    let r66 ← pure (← index .boundsCheck s7.«rows».«items» r65).«movie»
+    let r67 ← pure s13.«movie»
+    let r68 ← pure (r66 == r67)
+    if r68 then
+      let r69 ← pure s13.«movie»
+      let r70 ← pure s5.«mask»
+      let r71 ← do bucket.run r69 r70
+      let s22 := r71
+      let r72 ← pure s5.«starts».«items»
+      let r73 ← pure s22
+      let r74 ← do index .boundsCheck s5.«starts».«items» r73
+      let s23 := r74
+      let r75 ← pure (UInt64.ofInt (1))
+      let r76 ← pure s22
+      let r77 ← add .undefined r76 r75
+      let r78 ← pure s5.«starts».«items»
+      let r79 ← do index .boundsCheck s5.«starts».«items» r77
+      let s24 := r79
+      let r80 ← pure s23
+      let s25 := r80
+      b14 s25 s24 s5 s13 s8 s19 s17 s7 s12 s11 s9
     else
-      let r64 ← pure ()
-      let s20 := r64
-      b14 s20 s17 s15 s5 s11 s6 s10 s9 s7
+      let r105 ← pure ()
+      let s31 := r105
+      b24 s31 s19 s17 s7 s13 s5 s8 s12 s11 s9
   else
-    let r68 ← pure ()
-    let s21 := r68
-    let r69 ← pure s21
-    let r70 ← pure ()
-    let r29 ← pure s10
-    let s8 := r29
-    b1 s8 s9 s7 s5 s6
+    let r109 ← pure ()
+    let s32 := r109
+    let r110 ← pure s32
+    let r111 ← pure ()
+    let r42 ← pure s12
+    let s10 := r42
+    b1 s10 s11 s9 s7 s5 s8
 partial_fixpoint
 
-def b14 (s20 : Unit) (s17 : UInt64) (s15 : UInt64) (s5 : S11) (s11 : S7) (s6 : S2) (s10 : UInt64) (s9 : UInt64) (s7 : (List S7)) : Result S2 := do
-  let r65 ← pure s20
-  let r66 ← pure ()
-  let r52 ← pure s17
-  let s16 := r52
-  b6 s16 s15 s5 s11 s6 s10 s9 s7
+def b14 (s25 : UInt64) (s24 : UInt64) (s5 : S11) (s13 : S7) (s8 : S2) (s19 : UInt64) (s17 : UInt64) (s7 : S11) (s12 : UInt64) (s11 : UInt64) (s9 : (List S7)) : Result S2 := do
+  let r81 ← pure s25
+  let r82 ← pure s24
+  let r83 ← pure (decide (r81 < r82))
+  if r83 then
+    let r84 ← pure (UInt64.ofInt (1))
+    let r85 ← pure s25
+    let r86 ← add .undefined r85 r84
+    let s26 := r86
+    let r88 ← pure s25
+    let s28 := r88
+    let r102 ← pure s28
+    let s27 := r102
+    let r89 ← pure s27
+    let r90 ← pure (← index .boundsCheck s5.«rows».«items» r89).«movie»
+    let r91 ← pure s13.«movie»
+    let r92 ← pure (r90 == r91)
+    if r92 then
+      let r93 ← pure s13.«movie»
+      let r94 ← pure s13.«id»
+      let r95 ← pure s27
+      let r96 ← pure (← index .undefined s5.«rows».«items» r95).«id»
+      let r97 ← pure ({ «a» := r93, «b» := r94, «c» := r96 } : S1)
+      let s8 := { s8 with «items» := (← push s8.«items» r97) }
+      let r98 ← pure ()
+      let s29 := r98
+      b22 s29 s26 s24 s5 s13 s8 s19 s17 s7 s12 s11 s9
+    else
+      let r99 ← pure ()
+      let s29 := r99
+      b22 s29 s26 s24 s5 s13 s8 s19 s17 s7 s12 s11 s9
+  else
+    let r103 ← pure ()
+    let s30 := r103
+    let r104 ← pure s30
+    let s31 := r104
+    b24 s31 s19 s17 s7 s13 s5 s8 s12 s11 s9
+partial_fixpoint
+
+def b22 (s29 : Unit) (s26 : UInt64) (s24 : UInt64) (s5 : S11) (s13 : S7) (s8 : S2) (s19 : UInt64) (s17 : UInt64) (s7 : S11) (s12 : UInt64) (s11 : UInt64) (s9 : (List S7)) : Result S2 := do
+  let r100 ← pure s29
+  let r101 ← pure ()
+  let r87 ← pure s26
+  let s25 := r87
+  b14 s25 s24 s5 s13 s8 s19 s17 s7 s12 s11 s9
+partial_fixpoint
+
+def b24 (s31 : Unit) (s19 : UInt64) (s17 : UInt64) (s7 : S11) (s13 : S7) (s5 : S11) (s8 : S2) (s12 : UInt64) (s11 : UInt64) (s9 : (List S7)) : Result S2 := do
+  let r106 ← pure s31
+  let r107 ← pure ()
+  let r63 ← pure s19
+  let s18 := r63
+  b6 s18 s17 s7 s13 s5 s8 s12 s11 s9
 partial_fixpoint
 
 end
@@ -665,171 +727,55 @@ def run (s0 : (List S7)) (s1 : (List S7)) (s2 : (List S7)) : Result S2 := do
   let r0 ← pure (Int32.ofInt (1991))
   let r1 ← pure (Int32.ofInt (2147483647))
   let r3 ← do between.run s0 r0 r1
-  let r4 ← pure (UInt64.ofInt (0))
   let s3 := r3
+  let r4 ← pure (UInt64.ofInt (0))
   let r5 ← pure s3.«items»
   let r6 ← length s3.«items»
   let r7 ← pure s3.«items»
   let r8 ← do slice .undefined s3.«items» r4 r6
-  let r10 ← do group.run s2
-  let s23 := r8
-  let s24 := r10
-  let r11 ← do joined.run s23 s24
+  let s34 := r8
+  let r9 ← do group.run s34
+  let s35 := r9
+  let r11 ← do reduced.run s2 s35
   let r12 ← pure (UInt64.ofInt (0))
   let s4 := r11
   let r13 ← pure s4.«items»
   let r14 ← length s4.«items»
   let r15 ← pure s4.«items»
   let r16 ← do slice .undefined s4.«items» r12 r14
-  let s25 := r16
-  let r17 ← do group.run s25
+  let s36 := r16
+  let r17 ← do group.run s36
   let s5 := r17
-  let r78 ← pure []
-  let s26 := r78
-  let r79 ← pure s26
-  let r18 ← pure ({ «items» := r79 } : S2)
-  let s6 := r18
-  let r19 ← pure s1
-  let s7 := r19
-  let r21 ← length s7
-  let s9 := r21
-  let r22 ← pure (UInt64.ofInt (0))
-  let s8 := r22
-  b1 s8 s9 s7 s5 s6
+  let r18 ← pure (UInt64.ofInt (0))
+  let r19 ← pure s3.«items»
+  let r20 ← length s3.«items»
+  let r21 ← pure s3.«items»
+  let r22 ← do slice .undefined s3.«items» r18 r20
+  let s37 := r22
+  let r24 ← do reduced.run s37 s5
+  let r25 ← pure (UInt64.ofInt (0))
+  let s6 := r24
+  let r26 ← pure s6.«items»
+  let r27 ← length s6.«items»
+  let r28 ← pure s6.«items»
+  let r29 ← do slice .undefined s6.«items» r25 r27
+  let s38 := r29
+  let r30 ← do group.run s38
+  let s7 := r30
+  let r121 ← pure []
+  let s39 := r121
+  let r122 ← pure s39
+  let r31 ← pure ({ «items» := r122 } : S2)
+  let s8 := r31
+  let r32 ← pure s1
+  let s9 := r32
+  let r34 ← length s9
+  let s11 := r34
+  let r35 ← pure (UInt64.ofInt (0))
+  let s10 := r35
+  b1 s10 s11 s9 s7 s5 s8
 
 end q30
-
-namespace of_kind
-
-mutual
-
-def b1 (s4 : UInt64) (s5 : UInt64) (s3 : (List S8)) (s1 : Int32) (s2 : S9) : Result S9 := do
-  let r5 ← pure s4
-  let r6 ← pure s5
-  let r7 ← pure (decide (r5 < r6))
-  if r7 then
-    let r8 ← pure (UInt64.ofInt (1))
-    let r9 ← pure s4
-    let r10 ← add .undefined r9 r8
-    let s6 := r10
-    let r12 ← pure s4
-    let r13 ← pure (← index .undefined s3 r12)
-    let s8 := r13
-    let r24 ← pure s8
-    let s7 := r24
-    let r14 ← pure s7.«kind»
-    let r15 ← pure s1
-    let r16 ← pure (r14 == r15)
-    if r16 then
-      let r17 ← pure s7.«movie»
-      let r18 ← pure s7.«id»
-      let r19 ← pure ({ «movie» := r17, «id» := r18 } : S7)
-      let s2 := { s2 with «items» := (← push s2.«items» r19) }
-      let r20 ← pure ()
-      let s9 := r20
-      b9 s9 s6 s5 s3 s1 s2
-    else
-      let r21 ← pure ()
-      let s9 := r21
-      b9 s9 s6 s5 s3 s1 s2
-  else
-    let r25 ← pure ()
-    let s10 := r25
-    let r26 ← pure s10
-    let r27 ← pure s2
-    pure r27
-partial_fixpoint
-
-def b9 (s9 : Unit) (s6 : UInt64) (s5 : UInt64) (s3 : (List S8)) (s1 : Int32) (s2 : S9) : Result S9 := do
-  let r22 ← pure s9
-  let r23 ← pure ()
-  let r11 ← pure s6
-  let s4 := r11
-  b1 s4 s5 s3 s1 s2
-partial_fixpoint
-
-end
-
-def run (s0 : (List S8)) (s1 : Int32) : Result S9 := do
-  let r30 ← pure []
-  let s11 := r30
-  let r31 ← pure s11
-  let r0 ← pure ({ «items» := r31 } : S9)
-  let s2 := r0
-  let r1 ← pure s0
-  let s3 := r1
-  let r3 ← length s3
-  let s5 := r3
-  let r4 ← pure (UInt64.ofInt (0))
-  let s4 := r4
-  b1 s4 s5 s3 s1 s2
-
-end of_kind
-
-namespace has
-
-mutual
-
-def b1 (s5 : UInt64) (s4 : UInt64) (s0 : S11) (s1 : Int32) : Result Bool := do
-  let r14 ← pure s5
-  let r15 ← pure s4
-  let r16 ← pure (decide (r14 < r15))
-  if r16 then
-    let r17 ← pure (UInt64.ofInt (1))
-    let r18 ← pure s5
-    let r19 ← add .undefined r18 r17
-    let s6 := r19
-    let r21 ← pure s5
-    let s8 := r21
-    let r30 ← pure s8
-    let s7 := r30
-    let r22 ← pure s7
-    let r23 ← pure (← index .boundsCheck s0.«rows».«items» r22).«movie»
-    let r24 ← pure s1
-    let r25 ← pure (r23 == r24)
-    if r25 then
-      let r26 ← pure true
-      pure r26
-    else
-      let r27 ← pure ()
-      let s9 := r27
-      let r28 ← pure s9
-      let r29 ← pure ()
-      let r20 ← pure s6
-      let s5 := r20
-      b1 s5 s4 s0 s1
-  else
-    let r31 ← pure ()
-    let s10 := r31
-    let r32 ← pure s10
-    let r33 ← pure false
-    pure r33
-partial_fixpoint
-
-end
-
-def run (s0 : S11) (s1 : Int32) : Result Bool := do
-  let r0 ← pure s1
-  let r1 ← pure s0.«mask»
-  let r2 ← do bucket.run r0 r1
-  let s2 := r2
-  let r3 ← pure s0.«starts».«items»
-  let r4 ← pure s2
-  let r5 ← do index .boundsCheck s0.«starts».«items» r4
-  let r6 ← pure (cast r5 : UInt64)
-  let s3 := r6
-  let r7 ← pure (UInt64.ofInt (1))
-  let r8 ← pure s2
-  let r9 ← add .undefined r8 r7
-  let r10 ← pure s0.«starts».«items»
-  let r11 ← do index .boundsCheck s0.«starts».«items» r9
-  let r12 ← pure (cast r11 : UInt64)
-  let s4 := r12
-  let r13 ← pure s3
-  let s5 := r13
-  b1 s5 s4 s0 s1
-
-end has
 
 namespace reduced_kind
 
@@ -911,7 +857,7 @@ namespace marks
 
 mutual
 
-def b1 (s3 : UInt64) (s4 : UInt64) (s2 : (List S7)) (s1 : UInt64) (s0 : (List S7)) : Result S13 := do
+def b1 (s3 : UInt64) (s4 : UInt64) (s2 : (List S7)) (s1 : UInt64) (s0 : (List S7)) : Result S12 := do
   let r5 ← pure s3
   let r6 ← pure s4
   let r7 ← pure (decide (r5 < r6))
@@ -946,7 +892,7 @@ def b1 (s3 : UInt64) (s4 : UInt64) (s2 : (List S7)) (s1 : UInt64) (s0 : (List S7
     let r89 ← pure []
     let s25 := r89
     let r90 ← pure s25
-    let r26 ← pure ({ «items» := r90 } : S12)
+    let r26 ← pure ({ «items» := r90 } : S10)
     let s9 := r26
     let r27 ← pure (UInt64.ofInt (6))
     let r28 ← pure s8
@@ -961,7 +907,7 @@ def b1 (s3 : UInt64) (s4 : UInt64) (s2 : (List S7)) (s1 : UInt64) (s0 : (List S7
     b7 s12 s10 s9 s0 s8
 partial_fixpoint
 
-def b7 (s12 : UInt64) (s10 : UInt64) (s9 : S12) (s0 : (List S7)) (s8 : UInt64) : Result S13 := do
+def b7 (s12 : UInt64) (s10 : UInt64) (s9 : S10) (s0 : (List S7)) (s8 : UInt64) : Result S12 := do
   let r34 ← pure s12
   let r35 ← pure s10
   let r36 ← pure (decide (r34 < r35))
@@ -992,7 +938,7 @@ def b7 (s12 : UInt64) (s10 : UInt64) (s9 : S12) (s0 : (List S7)) (s8 : UInt64) :
     b13 s16 s17 s15 s8 s9
 partial_fixpoint
 
-def b13 (s16 : UInt64) (s17 : UInt64) (s15 : (List S7)) (s8 : UInt64) (s9 : S12) : Result S13 := do
+def b13 (s16 : UInt64) (s17 : UInt64) (s15 : (List S7)) (s8 : UInt64) (s9 : S10) : Result S12 := do
   let r51 ← pure s16
   let r52 ← pure s17
   let r53 ← pure (decide (r51 < r52))
@@ -1037,13 +983,13 @@ def b13 (s16 : UInt64) (s17 : UInt64) (s15 : (List S7)) (s8 : UInt64) (s9 : S12)
     let r82 ← pure s24
     let r83 ← pure s8
     let r84 ← pure s9
-    let r85 ← pure ({ «mask» := r83, «words» := r84 } : S13)
+    let r85 ← pure ({ «mask» := r83, «words» := r84 } : S12)
     pure r85
 partial_fixpoint
 
 end
 
-def run (s0 : (List S7)) : Result S13 := do
+def run (s0 : (List S7)) : Result S12 := do
   let r0 ← pure (UInt64.ofInt (0))
   let s1 := r0
   let r1 ← pure s0
@@ -1058,7 +1004,7 @@ end marks
 
 namespace marked
 
-def run (s0 : S13) (s1 : Int32) : Result Bool := do
+def run (s0 : S12) (s1 : Int32) : Result Bool := do
   let r0 ← pure s1
   let r1 ← pure s0.«mask»
   let r2 ← do bucket.run r0 r1
@@ -1084,166 +1030,217 @@ namespace q46
 
 mutual
 
-def b1 (s13 : UInt64) (s14 : UInt64) (s12 : (List S7)) (s9 : S13) (s11 : S4) (s10 : S11) (s7 : S11) : Result S4 := do
-  let r46 ← pure s13
-  let r47 ← pure s14
-  let r48 ← pure (decide (r46 < r47))
-  if r48 then
-    let r49 ← pure (UInt64.ofInt (1))
-    let r50 ← pure s13
-    let r51 ← add .undefined r50 r49
-    let s15 := r51
-    let r53 ← pure s13
-    let r54 ← pure (← index .undefined s12 r53)
-    let s17 := r54
-    let r134 ← pure s17
-    let s16 := r134
-    let r56 ← pure s16.«movie»
-    let r57 ← do marked.run s9 r56
-    let r58 ← pure (!r57)
-    if r58 then
-      b4 s15 s14 s12 s9 s10 s11 s7
+def b1 (s14 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s10 : S12) (s12 : S4) (s11 : S11) (s8 : S11) (s6 : S11) : Result S4 := do
+  let r53 ← pure s14
+  let r54 ← pure s15
+  let r55 ← pure (decide (r53 < r54))
+  if r55 then
+    let r56 ← pure (UInt64.ofInt (1))
+    let r57 ← pure s14
+    let r58 ← add .undefined r57 r56
+    let s16 := r58
+    let r60 ← pure s14
+    let r61 ← pure (← index .undefined s13 r60)
+    let s18 := r61
+    let r167 ← pure s18
+    let s17 := r167
+    let r63 ← pure s17.«movie»
+    let r64 ← do marked.run s10 r63
+    let r65 ← pure (!r64)
+    if r65 then
+      b4 s16 s15 s13 s10 s11 s12 s8 s6
     else
-      let r59 ← pure ()
-      let s32 := r59
-      let r60 ← pure s32
-      let r61 ← pure s16.«movie»
-      let r62 ← pure s10.«mask»
-      let r63 ← do bucket.run r61 r62
-      let s18 := r63
-      let r64 ← pure s10.«starts».«items»
-      let r65 ← pure s18
-      let r66 ← do index .boundsCheck s10.«starts».«items» r65
-      let r67 ← pure (cast r66 : UInt64)
-      let s19 := r67
-      let r68 ← pure (UInt64.ofInt (1))
-      let r69 ← pure s18
-      let r70 ← add .undefined r69 r68
-      let r71 ← pure s10.«starts».«items»
-      let r72 ← do index .boundsCheck s10.«starts».«items» r70
-      let r73 ← pure (cast r72 : UInt64)
+      let r66 ← pure ()
+      let s40 := r66
+      let r67 ← pure s40
+      let r68 ← pure s17.«movie»
+      let r69 ← pure s11.«mask»
+      let r70 ← do bucket.run r68 r69
+      let s19 := r70
+      let r71 ← pure s11.«starts».«items»
+      let r72 ← pure s19
+      let r73 ← do index .boundsCheck s11.«starts».«items» r72
       let s20 := r73
-      let r74 ← pure s19
-      let s21 := r74
-      b10 s21 s20 s10 s16 s7 s11 s15 s14 s12 s9
+      let r74 ← pure (UInt64.ofInt (1))
+      let r75 ← pure s19
+      let r76 ← add .undefined r75 r74
+      let r77 ← pure s11.«starts».«items»
+      let r78 ← do index .boundsCheck s11.«starts».«items» r76
+      let s21 := r78
+      let r79 ← pure s20
+      let s22 := r79
+      b10 s22 s21 s11 s17 s8 s6 s12 s16 s15 s13 s10
   else
-    let r135 ← pure ()
-    let s37 := r135
-    let r136 ← pure s37
-    let r137 ← pure s11
-    pure r137
+    let r168 ← pure ()
+    let s47 := r168
+    let r169 ← pure s47
+    let r170 ← pure s12
+    pure r170
 partial_fixpoint
 
-def b4 (s15 : UInt64) (s14 : UInt64) (s12 : (List S7)) (s9 : S13) (s10 : S11) (s11 : S4) (s7 : S11) : Result S4 := do
-  let r52 ← pure s15
-  let s13 := r52
-  b1 s13 s14 s12 s9 s11 s10 s7
+def b4 (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s10 : S12) (s11 : S11) (s12 : S4) (s8 : S11) (s6 : S11) : Result S4 := do
+  let r59 ← pure s16
+  let s14 := r59
+  b1 s14 s15 s13 s10 s12 s11 s8 s6
 partial_fixpoint
 
-def b10 (s21 : UInt64) (s20 : UInt64) (s10 : S11) (s16 : S7) (s7 : S11) (s11 : S4) (s15 : UInt64) (s14 : UInt64) (s12 : (List S7)) (s9 : S13) : Result S4 := do
-  let r75 ← pure s21
-  let r76 ← pure s20
-  let r77 ← pure (decide (r75 < r76))
-  if r77 then
-    let r78 ← pure (UInt64.ofInt (1))
-    let r79 ← pure s21
-    let r80 ← add .undefined r79 r78
-    let s22 := r80
-    let r82 ← pure s21
-    let s24 := r82
-    let r130 ← pure s24
-    let s23 := r130
-    let r83 ← pure s23
-    let r84 ← pure (← index .boundsCheck s10.«rows».«items» r83).«movie»
-    let r85 ← pure s16.«movie»
-    let r86 ← pure (r84 == r85)
-    if r86 then
-      let r87 ← pure s16.«movie»
-      let r88 ← pure s7.«mask»
-      let r89 ← do bucket.run r87 r88
-      let s25 := r89
-      let r90 ← pure s7.«starts».«items»
-      let r91 ← pure s25
-      let r92 ← do index .boundsCheck s7.«starts».«items» r91
-      let r93 ← pure (cast r92 : UInt64)
-      let s26 := r93
-      let r94 ← pure (UInt64.ofInt (1))
-      let r95 ← pure s25
-      let r96 ← add .undefined r95 r94
-      let r97 ← pure s7.«starts».«items»
-      let r98 ← do index .boundsCheck s7.«starts».«items» r96
-      let r99 ← pure (cast r98 : UInt64)
-      let s27 := r99
-      let r100 ← pure s26
-      let s28 := r100
-      b18 s28 s27 s7 s16 s23 s10 s11 s22 s20 s15 s14 s12 s9
+def b10 (s22 : UInt64) (s21 : UInt64) (s11 : S11) (s17 : S7) (s8 : S11) (s6 : S11) (s12 : S4) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s10 : S12) : Result S4 := do
+  let r80 ← pure s22
+  let r81 ← pure s21
+  let r82 ← pure (decide (r80 < r81))
+  if r82 then
+    let r83 ← pure (UInt64.ofInt (1))
+    let r84 ← pure s22
+    let r85 ← add .undefined r84 r83
+    let s23 := r85
+    let r87 ← pure s22
+    let s25 := r87
+    let r163 ← pure s25
+    let s24 := r163
+    let r88 ← pure s24
+    let r89 ← pure (← index .boundsCheck s11.«rows».«items» r88).«movie»
+    let r90 ← pure s17.«movie»
+    let r91 ← pure (r89 == r90)
+    if r91 then
+      let r92 ← pure s17.«movie»
+      let r93 ← pure s8.«mask»
+      let r94 ← do bucket.run r92 r93
+      let s26 := r94
+      let r95 ← pure s8.«starts».«items»
+      let r96 ← pure s26
+      let r97 ← do index .boundsCheck s8.«starts».«items» r96
+      let s27 := r97
+      let r98 ← pure (UInt64.ofInt (1))
+      let r99 ← pure s26
+      let r100 ← add .undefined r99 r98
+      let r101 ← pure s8.«starts».«items»
+      let r102 ← do index .boundsCheck s8.«starts».«items» r100
+      let s28 := r102
+      let r103 ← pure s27
+      let s29 := r103
+      b18 s29 s28 s8 s17 s6 s12 s23 s21 s11 s16 s15 s13 s10
     else
-      let r127 ← pure ()
-      let s35 := r127
-      b28 s35 s22 s20 s10 s16 s7 s11 s15 s14 s12 s9
+      let r160 ← pure ()
+      let s45 := r160
+      b38 s45 s23 s21 s11 s17 s8 s6 s12 s16 s15 s13 s10
   else
-    let r131 ← pure ()
-    let s36 := r131
+    let r164 ← pure ()
+    let s46 := r164
+    let r165 ← pure s46
+    let r166 ← pure ()
+    b4 s16 s15 s13 s10 s11 s12 s8 s6
+partial_fixpoint
+
+def b18 (s29 : UInt64) (s28 : UInt64) (s8 : S11) (s17 : S7) (s6 : S11) (s12 : S4) (s23 : UInt64) (s21 : UInt64) (s11 : S11) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s10 : S12) : Result S4 := do
+  let r104 ← pure s29
+  let r105 ← pure s28
+  let r106 ← pure (decide (r104 < r105))
+  if r106 then
+    let r107 ← pure (UInt64.ofInt (1))
+    let r108 ← pure s29
+    let r109 ← add .undefined r108 r107
+    let s30 := r109
+    let r111 ← pure s29
+    let s32 := r111
+    let r157 ← pure s32
+    let s31 := r157
+    let r112 ← pure s31
+    let r113 ← pure (← index .boundsCheck s8.«rows».«items» r112).«movie»
+    let r114 ← pure s17.«movie»
+    let r115 ← pure (r113 == r114)
+    if r115 then
+      let r116 ← pure s17.«movie»
+      let r117 ← pure s6.«mask»
+      let r118 ← do bucket.run r116 r117
+      let s33 := r118
+      let r119 ← pure s6.«starts».«items»
+      let r120 ← pure s33
+      let r121 ← do index .boundsCheck s6.«starts».«items» r120
+      let s34 := r121
+      let r122 ← pure (UInt64.ofInt (1))
+      let r123 ← pure s33
+      let r124 ← add .undefined r123 r122
+      let r125 ← pure s6.«starts».«items»
+      let r126 ← do index .boundsCheck s6.«starts».«items» r124
+      let s35 := r126
+      let r127 ← pure s34
+      let s36 := r127
+      b26 s36 s35 s6 s17 s31 s8 s12 s30 s28 s23 s21 s11 s16 s15 s13 s10
+    else
+      let r154 ← pure ()
+      let s43 := r154
+      b36 s43 s30 s28 s8 s17 s6 s12 s23 s21 s11 s16 s15 s13 s10
+  else
+    let r158 ← pure ()
+    let s44 := r158
+    let r159 ← pure s44
+    let s45 := r159
+    b38 s45 s23 s21 s11 s17 s8 s6 s12 s16 s15 s13 s10
+partial_fixpoint
+
+def b26 (s36 : UInt64) (s35 : UInt64) (s6 : S11) (s17 : S7) (s31 : UInt64) (s8 : S11) (s12 : S4) (s30 : UInt64) (s28 : UInt64) (s23 : UInt64) (s21 : UInt64) (s11 : S11) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s10 : S12) : Result S4 := do
+  let r128 ← pure s36
+  let r129 ← pure s35
+  let r130 ← pure (decide (r128 < r129))
+  if r130 then
+    let r131 ← pure (UInt64.ofInt (1))
     let r132 ← pure s36
-    let r133 ← pure ()
-    b4 s15 s14 s12 s9 s10 s11 s7
-partial_fixpoint
-
-def b18 (s28 : UInt64) (s27 : UInt64) (s7 : S11) (s16 : S7) (s23 : UInt64) (s10 : S11) (s11 : S4) (s22 : UInt64) (s20 : UInt64) (s15 : UInt64) (s14 : UInt64) (s12 : (List S7)) (s9 : S13) : Result S4 := do
-  let r101 ← pure s28
-  let r102 ← pure s27
-  let r103 ← pure (decide (r101 < r102))
-  if r103 then
-    let r104 ← pure (UInt64.ofInt (1))
-    let r105 ← pure s28
-    let r106 ← add .undefined r105 r104
-    let s29 := r106
-    let r108 ← pure s28
-    let s31 := r108
-    let r124 ← pure s31
-    let s30 := r124
-    let r109 ← pure s30
-    let r110 ← pure (← index .boundsCheck s7.«rows».«items» r109).«movie»
-    let r111 ← pure s16.«movie»
-    let r112 ← pure (r110 == r111)
-    if r112 then
-      let r113 ← pure s16.«movie»
-      let r114 ← pure s23
-      let r115 ← pure (← index .undefined s10.«rows».«items» r114).«id»
-      let r116 ← pure s30
-      let r117 ← pure (← index .undefined s7.«rows».«items» r116).«id»
-      let r118 ← pure s16.«id»
-      let r119 ← pure ({ «a» := r113, «b» := r115, «c» := r117, «d» := r118 } : S3)
-      let s11 := { s11 with «items» := (← push s11.«items» r119) }
-      let r120 ← pure ()
-      let s33 := r120
-      b26 s33 s29 s27 s7 s16 s23 s10 s11 s22 s20 s15 s14 s12 s9
+    let r133 ← add .undefined r132 r131
+    let s37 := r133
+    let r135 ← pure s36
+    let s39 := r135
+    let r151 ← pure s39
+    let s38 := r151
+    let r136 ← pure s38
+    let r137 ← pure (← index .boundsCheck s6.«rows».«items» r136).«movie»
+    let r138 ← pure s17.«movie»
+    let r139 ← pure (r137 == r138)
+    if r139 then
+      let r140 ← pure s17.«movie»
+      let r141 ← pure s31
+      let r142 ← pure (← index .undefined s8.«rows».«items» r141).«id»
+      let r143 ← pure s38
+      let r144 ← pure (← index .undefined s6.«rows».«items» r143).«id»
+      let r145 ← pure s17.«id»
+      let r146 ← pure ({ «a» := r140, «b» := r142, «c» := r144, «d» := r145 } : S3)
+      let s12 := { s12 with «items» := (← push s12.«items» r146) }
+      let r147 ← pure ()
+      let s41 := r147
+      b34 s41 s37 s35 s6 s17 s31 s8 s12 s30 s28 s23 s21 s11 s16 s15 s13 s10
     else
-      let r121 ← pure ()
-      let s33 := r121
-      b26 s33 s29 s27 s7 s16 s23 s10 s11 s22 s20 s15 s14 s12 s9
+      let r148 ← pure ()
+      let s41 := r148
+      b34 s41 s37 s35 s6 s17 s31 s8 s12 s30 s28 s23 s21 s11 s16 s15 s13 s10
   else
-    let r125 ← pure ()
-    let s34 := r125
-    let r126 ← pure s34
-    let s35 := r126
-    b28 s35 s22 s20 s10 s16 s7 s11 s15 s14 s12 s9
+    let r152 ← pure ()
+    let s42 := r152
+    let r153 ← pure s42
+    let s43 := r153
+    b36 s43 s30 s28 s8 s17 s6 s12 s23 s21 s11 s16 s15 s13 s10
 partial_fixpoint
 
-def b26 (s33 : Unit) (s29 : UInt64) (s27 : UInt64) (s7 : S11) (s16 : S7) (s23 : UInt64) (s10 : S11) (s11 : S4) (s22 : UInt64) (s20 : UInt64) (s15 : UInt64) (s14 : UInt64) (s12 : (List S7)) (s9 : S13) : Result S4 := do
-  let r122 ← pure s33
-  let r123 ← pure ()
-  let r107 ← pure s29
-  let s28 := r107
-  b18 s28 s27 s7 s16 s23 s10 s11 s22 s20 s15 s14 s12 s9
+def b34 (s41 : Unit) (s37 : UInt64) (s35 : UInt64) (s6 : S11) (s17 : S7) (s31 : UInt64) (s8 : S11) (s12 : S4) (s30 : UInt64) (s28 : UInt64) (s23 : UInt64) (s21 : UInt64) (s11 : S11) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s10 : S12) : Result S4 := do
+  let r149 ← pure s41
+  let r150 ← pure ()
+  let r134 ← pure s37
+  let s36 := r134
+  b26 s36 s35 s6 s17 s31 s8 s12 s30 s28 s23 s21 s11 s16 s15 s13 s10
 partial_fixpoint
 
-def b28 (s35 : Unit) (s22 : UInt64) (s20 : UInt64) (s10 : S11) (s16 : S7) (s7 : S11) (s11 : S4) (s15 : UInt64) (s14 : UInt64) (s12 : (List S7)) (s9 : S13) : Result S4 := do
-  let r128 ← pure s35
-  let r129 ← pure ()
-  let r81 ← pure s22
-  let s21 := r81
-  b10 s21 s20 s10 s16 s7 s11 s15 s14 s12 s9
+def b36 (s43 : Unit) (s30 : UInt64) (s28 : UInt64) (s8 : S11) (s17 : S7) (s6 : S11) (s12 : S4) (s23 : UInt64) (s21 : UInt64) (s11 : S11) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s10 : S12) : Result S4 := do
+  let r155 ← pure s43
+  let r156 ← pure ()
+  let r110 ← pure s30
+  let s29 := r110
+  b18 s29 s28 s8 s17 s6 s12 s23 s21 s11 s16 s15 s13 s10
+partial_fixpoint
+
+def b38 (s45 : Unit) (s23 : UInt64) (s21 : UInt64) (s11 : S11) (s17 : S7) (s8 : S11) (s6 : S11) (s12 : S4) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s10 : S12) : Result S4 := do
+  let r161 ← pure s45
+  let r162 ← pure ()
+  let r86 ← pure s23
+  let s22 := r86
+  b10 s22 s21 s11 s17 s8 s6 s12 s16 s15 s13 s10
 partial_fixpoint
 
 end
@@ -1252,401 +1249,396 @@ def run (s0 : (List S7)) (s1 : (List S8)) (s2 : (List S8)) (s3 : (List S7)) : Re
   let r0 ← pure (Int32.ofInt (2009))
   let r1 ← pure (Int32.ofInt (2013))
   let r3 ← do between.run s0 r0 r1
-  let r4 ← pure (UInt64.ofInt (0))
   let s4 := r3
-  let r5 ← pure s4.«items»
-  let r6 ← length s4.«items»
-  let r7 ← pure s4.«items»
-  let r8 ← do slice .undefined s4.«items» r4 r6
-  let r9 ← pure (Int32.ofInt (101))
-  let r11 ← do of_kind.run s2 r9
-  let r12 ← pure (UInt64.ofInt (0))
-  let s5 := r11
-  let r13 ← pure s5.«items»
-  let r14 ← length s5.«items»
-  let r15 ← pure s5.«items»
-  let r16 ← do slice .undefined s5.«items» r12 r14
-  let s38 := r16
-  let r17 ← do group.run s38
-  let s39 := r8
-  let s40 := r17
-  let r18 ← do joined.run s39 s40
-  let r19 ← pure (UInt64.ofInt (0))
+  let r4 ← pure (Int32.ofInt (101))
+  let r5 ← pure (UInt64.ofInt (0))
+  let r6 ← pure s4.«items»
+  let r7 ← length s4.«items»
+  let r8 ← pure s4.«items»
+  let r9 ← do slice .undefined s4.«items» r5 r7
+  let s48 := r9
+  let r10 ← do group.run s48
+  let s49 := r10
+  let r12 ← do reduced_kind.run s2 r4 s49
+  let r13 ← pure (UInt64.ofInt (0))
+  let s5 := r12
+  let r14 ← pure s5.«items»
+  let r15 ← length s5.«items»
+  let r16 ← pure s5.«items»
+  let r17 ← do slice .undefined s5.«items» r13 r15
+  let s50 := r17
+  let r18 ← do group.run s50
   let s6 := r18
-  let r20 ← pure s6.«items»
-  let r21 ← length s6.«items»
-  let r22 ← pure s6.«items»
-  let r23 ← do slice .undefined s6.«items» r19 r21
-  let s41 := r23
-  let r24 ← do group.run s41
-  let s7 := r24
-  let r25 ← pure (Int32.ofInt (3))
-  let r28 ← do reduced_kind.run s1 r25 s7
+  let r19 ← pure (Int32.ofInt (3))
+  let r22 ← do reduced_kind.run s1 r19 s6
+  let r23 ← pure (UInt64.ofInt (0))
+  let s7 := r22
+  let r24 ← pure s7.«items»
+  let r25 ← length s7.«items»
+  let r26 ← pure s7.«items»
+  let r27 ← do slice .undefined s7.«items» r23 r25
+  let s51 := r27
+  let r28 ← do group.run s51
   let s8 := r28
   let r29 ← pure (UInt64.ofInt (0))
-  let r30 ← pure s8.«items»
-  let r31 ← length s8.«items»
-  let r32 ← pure s8.«items»
-  let r33 ← do slice .undefined s8.«items» r29 r31
-  let s42 := r33
-  let r34 ← do marks.run s42
-  let s9 := r34
-  let r35 ← pure (UInt64.ofInt (0))
-  let r36 ← pure s8.«items»
-  let r37 ← length s8.«items»
-  let r38 ← pure s8.«items»
-  let r39 ← do slice .undefined s8.«items» r35 r37
-  let s43 := r39
-  let r40 ← do group.run s43
-  let s10 := r40
-  let r144 ← pure []
-  let s44 := r144
-  let r145 ← pure s44
-  let r41 ← pure ({ «items» := r145 } : S4)
-  let s11 := r41
-  let r42 ← pure s3
-  let s12 := r42
-  let r44 ← length s12
-  let s14 := r44
-  let r45 ← pure (UInt64.ofInt (0))
-  let s13 := r45
-  b1 s13 s14 s12 s9 s11 s10 s7
+  let r30 ← pure s4.«items»
+  let r31 ← length s4.«items»
+  let r32 ← pure s4.«items»
+  let r33 ← do slice .undefined s4.«items» r29 r31
+  let s52 := r33
+  let r35 ← do reduced.run s52 s8
+  let s9 := r35
+  let r36 ← pure (UInt64.ofInt (0))
+  let r37 ← pure s9.«items»
+  let r38 ← length s9.«items»
+  let r39 ← pure s9.«items»
+  let r40 ← do slice .undefined s9.«items» r36 r38
+  let s53 := r40
+  let r41 ← do marks.run s53
+  let s10 := r41
+  let r42 ← pure (UInt64.ofInt (0))
+  let r43 ← pure s9.«items»
+  let r44 ← length s9.«items»
+  let r45 ← pure s9.«items»
+  let r46 ← do slice .undefined s9.«items» r42 r44
+  let s54 := r46
+  let r47 ← do group.run s54
+  let s11 := r47
+  let r179 ← pure []
+  let s55 := r179
+  let r180 ← pure s55
+  let r48 ← pure ({ «items» := r180 } : S4)
+  let s12 := r48
+  let r49 ← pure s3
+  let s13 := r49
+  let r51 ← length s13
+  let s15 := r51
+  let r52 ← pure (UInt64.ofInt (0))
+  let s14 := r52
+  b1 s14 s15 s13 s10 s12 s11 s8 s6
 
 end q46
-
-namespace reduced
-
-mutual
-
-def b1 (s4 : UInt64) (s5 : UInt64) (s3 : (List S7)) (s1 : S11) (s2 : S9) : Result S9 := do
-  let r5 ← pure s4
-  let r6 ← pure s5
-  let r7 ← pure (decide (r5 < r6))
-  if r7 then
-    let r8 ← pure (UInt64.ofInt (1))
-    let r9 ← pure s4
-    let r10 ← add .undefined r9 r8
-    let s6 := r10
-    let r12 ← pure s4
-    let r13 ← pure (← index .undefined s3 r12)
-    let s8 := r13
-    let r22 ← pure s8
-    let s7 := r22
-    let r15 ← pure s7.«movie»
-    let r16 ← do has.run s1 r15
-    if r16 then
-      let r17 ← pure s7
-      let s2 := { s2 with «items» := (← push s2.«items» r17) }
-      let r18 ← pure ()
-      let s9 := r18
-      b9 s9 s6 s5 s3 s1 s2
-    else
-      let r19 ← pure ()
-      let s9 := r19
-      b9 s9 s6 s5 s3 s1 s2
-  else
-    let r23 ← pure ()
-    let s10 := r23
-    let r24 ← pure s10
-    let r25 ← pure s2
-    pure r25
-partial_fixpoint
-
-def b9 (s9 : Unit) (s6 : UInt64) (s5 : UInt64) (s3 : (List S7)) (s1 : S11) (s2 : S9) : Result S9 := do
-  let r20 ← pure s9
-  let r21 ← pure ()
-  let r11 ← pure s6
-  let s4 := r11
-  b1 s4 s5 s3 s1 s2
-partial_fixpoint
-
-end
-
-def run (s0 : (List S7)) (s1 : S11) : Result S9 := do
-  let r28 ← pure []
-  let s11 := r28
-  let r29 ← pure s11
-  let r0 ← pure ({ «items» := r29 } : S9)
-  let s2 := r0
-  let r1 ← pure s0
-  let s3 := r1
-  let r3 ← length s3
-  let s5 := r3
-  let r4 ← pure (UInt64.ofInt (0))
-  let s4 := r4
-  b1 s4 s5 s3 s1 s2
-
-end reduced
 
 namespace q61
 
 mutual
 
-def b1 (s14 : UInt64) (s15 : UInt64) (s13 : (List S7)) (s11 : S11) (s9 : S11) (s7 : S11) (s12 : S6) : Result S6 := do
-  let r41 ← pure s14
-  let r42 ← pure s15
-  let r43 ← pure (decide (r41 < r42))
-  if r43 then
-    let r44 ← pure (UInt64.ofInt (1))
-    let r45 ← pure s14
-    let r46 ← add .undefined r45 r44
-    let s16 := r46
-    let r48 ← pure s14
-    let r49 ← pure (← index .undefined s13 r48)
-    let s18 := r49
-    let r157 ← pure s18
-    let s17 := r157
-    let r50 ← pure s17.«movie»
-    let r51 ← pure s11.«mask»
-    let r52 ← do bucket.run r50 r51
+def b1 (s15 : UInt64) (s16 : UInt64) (s14 : (List S7)) (s12 : S11) (s10 : S11) (s8 : S11) (s6 : S11) (s13 : S6) : Result S6 := do
+  let r44 ← pure s15
+  let r45 ← pure s16
+  let r46 ← pure (decide (r44 < r45))
+  if r46 then
+    let r47 ← pure (UInt64.ofInt (1))
+    let r48 ← pure s15
+    let r49 ← add .undefined r48 r47
+    let s17 := r49
+    let r51 ← pure s15
+    let r52 ← pure (← index .undefined s14 r51)
     let s19 := r52
-    let r53 ← pure s11.«starts».«items»
-    let r54 ← pure s19
-    let r55 ← do index .boundsCheck s11.«starts».«items» r54
-    let r56 ← pure (cast r55 : UInt64)
-    let s20 := r56
-    let r57 ← pure (UInt64.ofInt (1))
-    let r58 ← pure s19
-    let r59 ← add .undefined r58 r57
-    let r60 ← pure s11.«starts».«items»
-    let r61 ← do index .boundsCheck s11.«starts».«items» r59
-    let r62 ← pure (cast r61 : UInt64)
-    let s21 := r62
-    let r63 ← pure s20
+    let r184 ← pure s19
+    let s18 := r184
+    let r53 ← pure s18.«movie»
+    let r54 ← pure s12.«mask»
+    let r55 ← do bucket.run r53 r54
+    let s20 := r55
+    let r56 ← pure s12.«starts».«items»
+    let r57 ← pure s20
+    let r58 ← do index .boundsCheck s12.«starts».«items» r57
+    let s21 := r58
+    let r59 ← pure (UInt64.ofInt (1))
+    let r60 ← pure s20
+    let r61 ← add .undefined r60 r59
+    let r62 ← pure s12.«starts».«items»
+    let r63 ← do index .boundsCheck s12.«starts».«items» r61
     let s22 := r63
-    b6 s22 s21 s11 s17 s9 s7 s12 s16 s15 s13
+    let r64 ← pure s21
+    let s23 := r64
+    b6 s23 s22 s12 s18 s10 s8 s6 s13 s17 s16 s14
   else
-    let r158 ← pure ()
-    let s46 := r158
-    let r159 ← pure s46
-    let r160 ← pure s12
-    pure r160
+    let r185 ← pure ()
+    let s56 := r185
+    let r186 ← pure s56
+    let r187 ← pure s13
+    pure r187
 partial_fixpoint
 
-def b6 (s22 : UInt64) (s21 : UInt64) (s11 : S11) (s17 : S7) (s9 : S11) (s7 : S11) (s12 : S6) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) : Result S6 := do
-  let r64 ← pure s22
-  let r65 ← pure s21
-  let r66 ← pure (decide (r64 < r65))
-  if r66 then
-    let r67 ← pure (UInt64.ofInt (1))
-    let r68 ← pure s22
-    let r69 ← add .undefined r68 r67
-    let s23 := r69
-    let r71 ← pure s22
-    let s25 := r71
-    let r153 ← pure s25
-    let s24 := r153
-    let r72 ← pure s24
-    let r73 ← pure (← index .boundsCheck s11.«rows».«items» r72).«movie»
-    let r74 ← pure s17.«movie»
-    let r75 ← pure (r73 == r74)
-    if r75 then
-      let r76 ← pure s17.«movie»
-      let r77 ← pure s9.«mask»
-      let r78 ← do bucket.run r76 r77
-      let s26 := r78
-      let r79 ← pure s9.«starts».«items»
-      let r80 ← pure s26
-      let r81 ← do index .boundsCheck s9.«starts».«items» r80
-      let r82 ← pure (cast r81 : UInt64)
-      let s27 := r82
+def b6 (s23 : UInt64) (s22 : UInt64) (s12 : S11) (s18 : S7) (s10 : S11) (s8 : S11) (s6 : S11) (s13 : S6) (s17 : UInt64) (s16 : UInt64) (s14 : (List S7)) : Result S6 := do
+  let r65 ← pure s23
+  let r66 ← pure s22
+  let r67 ← pure (decide (r65 < r66))
+  if r67 then
+    let r68 ← pure (UInt64.ofInt (1))
+    let r69 ← pure s23
+    let r70 ← add .undefined r69 r68
+    let s24 := r70
+    let r72 ← pure s23
+    let s26 := r72
+    let r180 ← pure s26
+    let s25 := r180
+    let r73 ← pure s25
+    let r74 ← pure (← index .boundsCheck s12.«rows».«items» r73).«movie»
+    let r75 ← pure s18.«movie»
+    let r76 ← pure (r74 == r75)
+    if r76 then
+      let r77 ← pure s18.«movie»
+      let r78 ← pure s10.«mask»
+      let r79 ← do bucket.run r77 r78
+      let s27 := r79
+      let r80 ← pure s10.«starts».«items»
+      let r81 ← pure s27
+      let r82 ← do index .boundsCheck s10.«starts».«items» r81
+      let s28 := r82
       let r83 ← pure (UInt64.ofInt (1))
-      let r84 ← pure s26
+      let r84 ← pure s27
       let r85 ← add .undefined r84 r83
-      let r86 ← pure s9.«starts».«items»
-      let r87 ← do index .boundsCheck s9.«starts».«items» r85
-      let r88 ← pure (cast r87 : UInt64)
-      let s28 := r88
-      let r89 ← pure s27
-      let s29 := r89
-      b14 s29 s28 s9 s17 s7 s24 s11 s12 s23 s21 s16 s15 s13
+      let r86 ← pure s10.«starts».«items»
+      let r87 ← do index .boundsCheck s10.«starts».«items» r85
+      let s29 := r87
+      let r88 ← pure s28
+      let s30 := r88
+      b14 s30 s29 s10 s18 s8 s6 s13 s24 s22 s12 s17 s16 s14
     else
-      let r150 ← pure ()
-      let s44 := r150
-      b34 s44 s23 s21 s11 s17 s9 s7 s12 s16 s15 s13
+      let r177 ← pure ()
+      let s54 := r177
+      b44 s54 s24 s22 s12 s18 s10 s8 s6 s13 s17 s16 s14
   else
-    let r154 ← pure ()
-    let s45 := r154
-    let r155 ← pure s45
-    let r156 ← pure ()
-    let r47 ← pure s16
-    let s14 := r47
-    b1 s14 s15 s13 s11 s9 s7 s12
+    let r181 ← pure ()
+    let s55 := r181
+    let r182 ← pure s55
+    let r183 ← pure ()
+    let r50 ← pure s17
+    let s15 := r50
+    b1 s15 s16 s14 s12 s10 s8 s6 s13
 partial_fixpoint
 
-def b14 (s29 : UInt64) (s28 : UInt64) (s9 : S11) (s17 : S7) (s7 : S11) (s24 : UInt64) (s11 : S11) (s12 : S6) (s23 : UInt64) (s21 : UInt64) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) : Result S6 := do
+def b14 (s30 : UInt64) (s29 : UInt64) (s10 : S11) (s18 : S7) (s8 : S11) (s6 : S11) (s13 : S6) (s24 : UInt64) (s22 : UInt64) (s12 : S11) (s17 : UInt64) (s16 : UInt64) (s14 : (List S7)) : Result S6 := do
+  let r89 ← pure s30
   let r90 ← pure s29
-  let r91 ← pure s28
-  let r92 ← pure (decide (r90 < r91))
-  if r92 then
-    let r93 ← pure (UInt64.ofInt (1))
-    let r94 ← pure s29
-    let r95 ← add .undefined r94 r93
-    let s30 := r95
-    let r97 ← pure s29
-    let s32 := r97
-    let r147 ← pure s32
-    let s31 := r147
-    let r98 ← pure s31
-    let r99 ← pure (← index .boundsCheck s9.«rows».«items» r98).«movie»
-    let r100 ← pure s17.«movie»
-    let r101 ← pure (r99 == r100)
-    if r101 then
-      let r102 ← pure s17.«movie»
-      let r103 ← pure s7.«mask»
-      let r104 ← do bucket.run r102 r103
-      let s33 := r104
-      let r105 ← pure s7.«starts».«items»
-      let r106 ← pure s33
-      let r107 ← do index .boundsCheck s7.«starts».«items» r106
-      let r108 ← pure (cast r107 : UInt64)
-      let s34 := r108
-      let r109 ← pure (UInt64.ofInt (1))
-      let r110 ← pure s33
-      let r111 ← add .undefined r110 r109
-      let r112 ← pure s7.«starts».«items»
-      let r113 ← do index .boundsCheck s7.«starts».«items» r111
-      let r114 ← pure (cast r113 : UInt64)
-      let s35 := r114
-      let r115 ← pure s34
-      let s36 := r115
-      b22 s36 s35 s7 s17 s31 s9 s24 s11 s12 s30 s28 s23 s21 s16 s15 s13
+  let r91 ← pure (decide (r89 < r90))
+  if r91 then
+    let r92 ← pure (UInt64.ofInt (1))
+    let r93 ← pure s30
+    let r94 ← add .undefined r93 r92
+    let s31 := r94
+    let r96 ← pure s30
+    let s33 := r96
+    let r174 ← pure s33
+    let s32 := r174
+    let r97 ← pure s32
+    let r98 ← pure (← index .boundsCheck s10.«rows».«items» r97).«movie»
+    let r99 ← pure s18.«movie»
+    let r100 ← pure (r98 == r99)
+    if r100 then
+      let r101 ← pure s18.«movie»
+      let r102 ← pure s8.«mask»
+      let r103 ← do bucket.run r101 r102
+      let s34 := r103
+      let r104 ← pure s8.«starts».«items»
+      let r105 ← pure s34
+      let r106 ← do index .boundsCheck s8.«starts».«items» r105
+      let s35 := r106
+      let r107 ← pure (UInt64.ofInt (1))
+      let r108 ← pure s34
+      let r109 ← add .undefined r108 r107
+      let r110 ← pure s8.«starts».«items»
+      let r111 ← do index .boundsCheck s8.«starts».«items» r109
+      let s36 := r111
+      let r112 ← pure s35
+      let s37 := r112
+      b22 s37 s36 s8 s18 s6 s32 s10 s13 s31 s29 s24 s22 s12 s17 s16 s14
     else
-      let r144 ← pure ()
-      let s42 := r144
-      b32 s42 s30 s28 s9 s17 s7 s24 s11 s12 s23 s21 s16 s15 s13
+      let r171 ← pure ()
+      let s52 := r171
+      b42 s52 s31 s29 s10 s18 s8 s6 s13 s24 s22 s12 s17 s16 s14
   else
-    let r148 ← pure ()
-    let s43 := r148
-    let r149 ← pure s43
-    let s44 := r149
-    b34 s44 s23 s21 s11 s17 s9 s7 s12 s16 s15 s13
+    let r175 ← pure ()
+    let s53 := r175
+    let r176 ← pure s53
+    let s54 := r176
+    b44 s54 s24 s22 s12 s18 s10 s8 s6 s13 s17 s16 s14
 partial_fixpoint
 
-def b22 (s36 : UInt64) (s35 : UInt64) (s7 : S11) (s17 : S7) (s31 : UInt64) (s9 : S11) (s24 : UInt64) (s11 : S11) (s12 : S6) (s30 : UInt64) (s28 : UInt64) (s23 : UInt64) (s21 : UInt64) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) : Result S6 := do
-  let r116 ← pure s36
-  let r117 ← pure s35
-  let r118 ← pure (decide (r116 < r117))
-  if r118 then
-    let r119 ← pure (UInt64.ofInt (1))
-    let r120 ← pure s36
-    let r121 ← add .undefined r120 r119
-    let s37 := r121
-    let r123 ← pure s36
-    let s39 := r123
-    let r141 ← pure s39
-    let s38 := r141
-    let r124 ← pure s38
-    let r125 ← pure (← index .boundsCheck s7.«rows».«items» r124).«movie»
-    let r126 ← pure s17.«movie»
-    let r127 ← pure (r125 == r126)
-    if r127 then
-      let r128 ← pure s17.«movie»
-      let r129 ← pure s31
-      let r130 ← pure (← index .undefined s9.«rows».«items» r129).«id»
-      let r131 ← pure s38
-      let r132 ← pure (← index .undefined s7.«rows».«items» r131).«id»
-      let r133 ← pure s17.«id»
-      let r134 ← pure s24
-      let r135 ← pure (← index .undefined s11.«rows».«items» r134).«id»
-      let r136 ← pure ({ «a» := r128, «b» := r130, «c» := r132, «d» := r133, «e» := r135 } : S5)
-      let s12 := { s12 with «items» := (← push s12.«items» r136) }
-      let r137 ← pure ()
-      let s40 := r137
-      b30 s40 s37 s35 s7 s17 s31 s9 s24 s11 s12 s30 s28 s23 s21 s16 s15 s13
+def b22 (s37 : UInt64) (s36 : UInt64) (s8 : S11) (s18 : S7) (s6 : S11) (s32 : UInt64) (s10 : S11) (s13 : S6) (s31 : UInt64) (s29 : UInt64) (s24 : UInt64) (s22 : UInt64) (s12 : S11) (s17 : UInt64) (s16 : UInt64) (s14 : (List S7)) : Result S6 := do
+  let r113 ← pure s37
+  let r114 ← pure s36
+  let r115 ← pure (decide (r113 < r114))
+  if r115 then
+    let r116 ← pure (UInt64.ofInt (1))
+    let r117 ← pure s37
+    let r118 ← add .undefined r117 r116
+    let s38 := r118
+    let r120 ← pure s37
+    let s40 := r120
+    let r168 ← pure s40
+    let s39 := r168
+    let r121 ← pure s39
+    let r122 ← pure (← index .boundsCheck s8.«rows».«items» r121).«movie»
+    let r123 ← pure s18.«movie»
+    let r124 ← pure (r122 == r123)
+    if r124 then
+      let r125 ← pure s18.«movie»
+      let r126 ← pure s6.«mask»
+      let r127 ← do bucket.run r125 r126
+      let s41 := r127
+      let r128 ← pure s6.«starts».«items»
+      let r129 ← pure s41
+      let r130 ← do index .boundsCheck s6.«starts».«items» r129
+      let s42 := r130
+      let r131 ← pure (UInt64.ofInt (1))
+      let r132 ← pure s41
+      let r133 ← add .undefined r132 r131
+      let r134 ← pure s6.«starts».«items»
+      let r135 ← do index .boundsCheck s6.«starts».«items» r133
+      let s43 := r135
+      let r136 ← pure s42
+      let s44 := r136
+      b30 s44 s43 s6 s18 s39 s8 s32 s10 s13 s38 s36 s31 s29 s24 s22 s12 s17 s16 s14
     else
-      let r138 ← pure ()
-      let s40 := r138
-      b30 s40 s37 s35 s7 s17 s31 s9 s24 s11 s12 s30 s28 s23 s21 s16 s15 s13
+      let r165 ← pure ()
+      let s50 := r165
+      b40 s50 s38 s36 s8 s18 s6 s32 s10 s13 s31 s29 s24 s22 s12 s17 s16 s14
   else
-    let r142 ← pure ()
-    let s41 := r142
-    let r143 ← pure s41
-    let s42 := r143
-    b32 s42 s30 s28 s9 s17 s7 s24 s11 s12 s23 s21 s16 s15 s13
+    let r169 ← pure ()
+    let s51 := r169
+    let r170 ← pure s51
+    let s52 := r170
+    b42 s52 s31 s29 s10 s18 s8 s6 s13 s24 s22 s12 s17 s16 s14
 partial_fixpoint
 
-def b30 (s40 : Unit) (s37 : UInt64) (s35 : UInt64) (s7 : S11) (s17 : S7) (s31 : UInt64) (s9 : S11) (s24 : UInt64) (s11 : S11) (s12 : S6) (s30 : UInt64) (s28 : UInt64) (s23 : UInt64) (s21 : UInt64) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) : Result S6 := do
-  let r139 ← pure s40
-  let r140 ← pure ()
-  let r122 ← pure s37
-  let s36 := r122
-  b22 s36 s35 s7 s17 s31 s9 s24 s11 s12 s30 s28 s23 s21 s16 s15 s13
+def b30 (s44 : UInt64) (s43 : UInt64) (s6 : S11) (s18 : S7) (s39 : UInt64) (s8 : S11) (s32 : UInt64) (s10 : S11) (s13 : S6) (s38 : UInt64) (s36 : UInt64) (s31 : UInt64) (s29 : UInt64) (s24 : UInt64) (s22 : UInt64) (s12 : S11) (s17 : UInt64) (s16 : UInt64) (s14 : (List S7)) : Result S6 := do
+  let r137 ← pure s44
+  let r138 ← pure s43
+  let r139 ← pure (decide (r137 < r138))
+  if r139 then
+    let r140 ← pure (UInt64.ofInt (1))
+    let r141 ← pure s44
+    let r142 ← add .undefined r141 r140
+    let s45 := r142
+    let r144 ← pure s44
+    let s47 := r144
+    let r162 ← pure s47
+    let s46 := r162
+    let r145 ← pure s46
+    let r146 ← pure (← index .boundsCheck s6.«rows».«items» r145).«movie»
+    let r147 ← pure s18.«movie»
+    let r148 ← pure (r146 == r147)
+    if r148 then
+      let r149 ← pure s18.«movie»
+      let r150 ← pure s39
+      let r151 ← pure (← index .undefined s8.«rows».«items» r150).«id»
+      let r152 ← pure s46
+      let r153 ← pure (← index .undefined s6.«rows».«items» r152).«id»
+      let r154 ← pure s18.«id»
+      let r155 ← pure s32
+      let r156 ← pure (← index .undefined s10.«rows».«items» r155).«id»
+      let r157 ← pure ({ «a» := r149, «b» := r151, «c» := r153, «d» := r154, «e» := r156 } : S5)
+      let s13 := { s13 with «items» := (← push s13.«items» r157) }
+      let r158 ← pure ()
+      let s48 := r158
+      b38 s48 s45 s43 s6 s18 s39 s8 s32 s10 s13 s38 s36 s31 s29 s24 s22 s12 s17 s16 s14
+    else
+      let r159 ← pure ()
+      let s48 := r159
+      b38 s48 s45 s43 s6 s18 s39 s8 s32 s10 s13 s38 s36 s31 s29 s24 s22 s12 s17 s16 s14
+  else
+    let r163 ← pure ()
+    let s49 := r163
+    let r164 ← pure s49
+    let s50 := r164
+    b40 s50 s38 s36 s8 s18 s6 s32 s10 s13 s31 s29 s24 s22 s12 s17 s16 s14
 partial_fixpoint
 
-def b32 (s42 : Unit) (s30 : UInt64) (s28 : UInt64) (s9 : S11) (s17 : S7) (s7 : S11) (s24 : UInt64) (s11 : S11) (s12 : S6) (s23 : UInt64) (s21 : UInt64) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) : Result S6 := do
-  let r145 ← pure s42
-  let r146 ← pure ()
-  let r96 ← pure s30
-  let s29 := r96
-  b14 s29 s28 s9 s17 s7 s24 s11 s12 s23 s21 s16 s15 s13
+def b38 (s48 : Unit) (s45 : UInt64) (s43 : UInt64) (s6 : S11) (s18 : S7) (s39 : UInt64) (s8 : S11) (s32 : UInt64) (s10 : S11) (s13 : S6) (s38 : UInt64) (s36 : UInt64) (s31 : UInt64) (s29 : UInt64) (s24 : UInt64) (s22 : UInt64) (s12 : S11) (s17 : UInt64) (s16 : UInt64) (s14 : (List S7)) : Result S6 := do
+  let r160 ← pure s48
+  let r161 ← pure ()
+  let r143 ← pure s45
+  let s44 := r143
+  b30 s44 s43 s6 s18 s39 s8 s32 s10 s13 s38 s36 s31 s29 s24 s22 s12 s17 s16 s14
 partial_fixpoint
 
-def b34 (s44 : Unit) (s23 : UInt64) (s21 : UInt64) (s11 : S11) (s17 : S7) (s9 : S11) (s7 : S11) (s12 : S6) (s16 : UInt64) (s15 : UInt64) (s13 : (List S7)) : Result S6 := do
-  let r151 ← pure s44
-  let r152 ← pure ()
-  let r70 ← pure s23
-  let s22 := r70
-  b6 s22 s21 s11 s17 s9 s7 s12 s16 s15 s13
+def b40 (s50 : Unit) (s38 : UInt64) (s36 : UInt64) (s8 : S11) (s18 : S7) (s6 : S11) (s32 : UInt64) (s10 : S11) (s13 : S6) (s31 : UInt64) (s29 : UInt64) (s24 : UInt64) (s22 : UInt64) (s12 : S11) (s17 : UInt64) (s16 : UInt64) (s14 : (List S7)) : Result S6 := do
+  let r166 ← pure s50
+  let r167 ← pure ()
+  let r119 ← pure s38
+  let s37 := r119
+  b22 s37 s36 s8 s18 s6 s32 s10 s13 s31 s29 s24 s22 s12 s17 s16 s14
+partial_fixpoint
+
+def b42 (s52 : Unit) (s31 : UInt64) (s29 : UInt64) (s10 : S11) (s18 : S7) (s8 : S11) (s6 : S11) (s13 : S6) (s24 : UInt64) (s22 : UInt64) (s12 : S11) (s17 : UInt64) (s16 : UInt64) (s14 : (List S7)) : Result S6 := do
+  let r172 ← pure s52
+  let r173 ← pure ()
+  let r95 ← pure s31
+  let s30 := r95
+  b14 s30 s29 s10 s18 s8 s6 s13 s24 s22 s12 s17 s16 s14
+partial_fixpoint
+
+def b44 (s54 : Unit) (s24 : UInt64) (s22 : UInt64) (s12 : S11) (s18 : S7) (s10 : S11) (s8 : S11) (s6 : S11) (s13 : S6) (s17 : UInt64) (s16 : UInt64) (s14 : (List S7)) : Result S6 := do
+  let r178 ← pure s54
+  let r179 ← pure ()
+  let r71 ← pure s24
+  let s23 := r71
+  b6 s23 s22 s12 s18 s10 s8 s6 s13 s17 s16 s14
 partial_fixpoint
 
 end
 
 def run (s0 : (List S7)) (s1 : (List S8)) (s2 : (List S8)) (s3 : (List S7)) (s4 : (List S7)) : Result S6 := do
   let r0 ← pure (Int32.ofInt (100))
-  let r2 ← do of_kind.run s2 r0
-  let r3 ← pure (UInt64.ofInt (0))
-  let s5 := r2
-  let r4 ← pure s5.«items»
-  let r5 ← length s5.«items»
+  let r2 ← do group.run s0
+  let s57 := r2
+  let r4 ← do reduced_kind.run s2 r0 s57
+  let r5 ← pure (UInt64.ofInt (0))
+  let s5 := r4
   let r6 ← pure s5.«items»
-  let r7 ← do slice .undefined s5.«items» r3 r5
-  let s47 := r7
-  let r8 ← do group.run s47
-  let s48 := r8
-  let r10 ← do joined.run s0 s48
-  let r11 ← pure (UInt64.ofInt (0))
+  let r7 ← length s5.«items»
+  let r8 ← pure s5.«items»
+  let r9 ← do slice .undefined s5.«items» r5 r7
+  let s58 := r9
+  let r10 ← do group.run s58
   let s6 := r10
-  let r12 ← pure s6.«items»
-  let r13 ← length s6.«items»
-  let r14 ← pure s6.«items»
-  let r15 ← do slice .undefined s6.«items» r11 r13
-  let s49 := r15
-  let r16 ← do group.run s49
-  let s7 := r16
-  let r17 ← pure (Int32.ofInt (3))
-  let r20 ← do reduced_kind.run s1 r17 s7
-  let r21 ← pure (UInt64.ofInt (0))
+  let r11 ← pure (Int32.ofInt (3))
+  let r14 ← do reduced_kind.run s1 r11 s6
+  let r15 ← pure (UInt64.ofInt (0))
+  let s7 := r14
+  let r16 ← pure s7.«items»
+  let r17 ← length s7.«items»
+  let r18 ← pure s7.«items»
+  let r19 ← do slice .undefined s7.«items» r15 r17
+  let s59 := r19
+  let r20 ← do group.run s59
   let s8 := r20
-  let r22 ← pure s8.«items»
-  let r23 ← length s8.«items»
-  let r24 ← pure s8.«items»
-  let r25 ← do slice .undefined s8.«items» r21 r23
-  let s50 := r25
-  let r26 ← do group.run s50
-  let s9 := r26
-  let r29 ← do reduced.run s4 s9
-  let r30 ← pure (UInt64.ofInt (0))
+  let r23 ← do reduced.run s4 s8
+  let r24 ← pure (UInt64.ofInt (0))
+  let s9 := r23
+  let r25 ← pure s9.«items»
+  let r26 ← length s9.«items»
+  let r27 ← pure s9.«items»
+  let r28 ← do slice .undefined s9.«items» r24 r26
+  let s60 := r28
+  let r29 ← do group.run s60
   let s10 := r29
-  let r31 ← pure s10.«items»
-  let r32 ← length s10.«items»
-  let r33 ← pure s10.«items»
-  let r34 ← do slice .undefined s10.«items» r30 r32
-  let s51 := r34
-  let r35 ← do group.run s51
-  let s11 := r35
-  let r168 ← pure []
-  let s52 := r168
-  let r169 ← pure s52
-  let r36 ← pure ({ «items» := r169 } : S6)
-  let s12 := r36
-  let r37 ← pure s3
-  let s13 := r37
-  let r39 ← length s13
-  let s15 := r39
-  let r40 ← pure (UInt64.ofInt (0))
+  let r32 ← do reduced.run s0 s10
+  let r33 ← pure (UInt64.ofInt (0))
+  let s11 := r32
+  let r34 ← pure s11.«items»
+  let r35 ← length s11.«items»
+  let r36 ← pure s11.«items»
+  let r37 ← do slice .undefined s11.«items» r33 r35
+  let s61 := r37
+  let r38 ← do group.run s61
+  let s12 := r38
+  let r197 ← pure []
+  let s62 := r197
+  let r198 ← pure s62
+  let r39 ← pure ({ «items» := r198 } : S6)
+  let s13 := r39
+  let r40 ← pure s3
   let s14 := r40
-  b1 s14 s15 s13 s11 s9 s7 s12
+  let r42 ← length s14
+  let s16 := r42
+  let r43 ← pure (UInt64.ofInt (0))
+  let s15 := r43
+  b1 s15 s16 s14 s12 s10 s8 s6 s13
 
 end q61
 
