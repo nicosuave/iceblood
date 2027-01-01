@@ -41,6 +41,8 @@ Each snapshot has 10 rows in succession, so an answer that mixes two of them sho
 `crashes.py ICEBLOOD` lets several processes write to a catalog at once, SQLite's own among them, and kills a write at each of its system calls
 (with `strace`). Every change that was reported as done must be there, and SQLite, DuckDB and iceblood must find the state before or after it.
 
+`during_checkpoint.py ICEBLOOD` reads a catalog in a DuckDB file while DuckDB writes a checkpoint of it, and the files that a crash would leave then.
+
 `codecs.py ICEBLOOD` compares rows that are inlined in catalogs in DuckDB files, with each of DuckDB's codecs, in blocks of 16 and 256 KiB
 and with texts longer than a block.
 
