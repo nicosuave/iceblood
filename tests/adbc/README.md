@@ -68,4 +68,4 @@ With `--pages`, it writes `iceblood.md`, the driver's page for that site, whose 
 
 - `suite/iceblood.py` says what the driver can do. A feature stays off if it isn't there, and the page then shows it as unsupported.
 - `queries/` replaces parts of the suite's cases where iceblood has other types, such as microseconds where a case expects milliseconds.
-  Each file says why, and most add a footnote to the page. A case is never replaced to hide a wrong value.
+  Each file says why, and most add a footnote to the page. [What differs from the suite](validation/README.md) lists them all, with the result without them.
