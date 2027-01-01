@@ -90,7 +90,7 @@ CALL system.expire_snapshots(table => 'sales.orders', older_than => TIMESTAMP '2
 - **Effect**: Expired snapshots can't be read, rolled back to, or used as the start of a changelog. Tag a snapshot to keep it: `ALTER TABLE sales.orders CREATE TAG audit AS OF VERSION <id> RETAIN 180 DAYS`.
 - **`clean_expired_metadata => true`** also prunes schemas and partition specs that no kept snapshot, equality delete or partition field needs.
 - **DuckDB spelling**: `CALL iceberg_expire_snapshots(table_name, older_than => ..., retain_last => ..., snapshot_ids => ...)` returns `(deleted_snapshots, retained_snapshots)`.
-- Active search index files are kept when the snapshots that created them expire.
+- Active search index files are kept when the snapshots that created them expire. In a catalog they then move to a new snapshot without file changes, which counts as retained.
 
 ## Removing orphan files
 

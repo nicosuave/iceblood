@@ -6,7 +6,7 @@ End-to-end protocol contract suites, a differential PostgreSQL 16 oracle, and a 
 python3 tests/pgwire/run.py ./iceblood
 ```
 
-`run.py` runs the six stdlib-only suites (also executed on every PR via `tests/quick.sh`):
+`run.py` runs the seven stdlib-only suites (also executed on every PR via `tests/quick.sh`):
 
 | File | What it checks |
 |---|---|
@@ -16,6 +16,7 @@ python3 tests/pgwire/run.py ./iceblood
 | `copy.py` | Streaming `COPY TO STDOUT` (`TEXT`, `CSV`, `BINARY` `PGCOPY`), atomic multi-batch `COPY FROM STDIN` (`TEXT`/`CSV`/`BINARY` 13-type round-trip, mid-UTF-8 chunking, `HEADER`, column subset, `CopyFail`, disconnect & mid-tuple `22P04` rollback, `BEGIN`/`ROLLBACK`), Extended Query `COPY`, server-file/`PROGRAM` `42501` rejection |
 | `faults.py` | CLI loopback/`mcp` guards, stalled TCP sockets, 1-byte TCP fragmentation, immediate EOF on `Terminate`, half-closed sockets mid-frame/COPY, oversized startup `FATAL 08P01`, CVE-2021-23222, PG 17 Direct TLS ALPN enforcement, SCRAM-SHA-256-PLUS channel binding, startup GUC allowlist, live in-flight v3.2 `CancelRequest` (`57014`), `statement_timeout` (`57014`), `idle_in_transaction_session_timeout` (`FATAL 25P03` + rollback), prepared statement count cap (`54000`) |
 | `sessions.py` | Users of `--auth-config` and their scopes, slowed guessing, which settings are refused, a session's time zone in the engine, read-only transactions, `COPY` options and malformed rows, bounded portals, `statement_timeout`, clients that leave, don't read or never sign in |
+| `outcomes.py` | Changes that are cancelled around their commit or lose their engine: 57014 without more only if nothing changed, and `08007` |
 
 `tests/quick.sh` also runs the PostgreSQL 16 differential oracle and multi-driver integration suite in CI (`Compare with DuckDB`, using the drivers in `tests/requirements.txt`, plus `node-postgres` and `pgx/v5` when present locally or when `PGWIRE_REQUIRE_ALL_DRIVERS=1`):
 

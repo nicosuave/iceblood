@@ -133,13 +133,57 @@ priv fn note_mv_cleanup_error(mut lake: Lake, what: str, path: Vec<str>, err: Er
     shorten_logs(mut lake.logs)
 }
 
-/// Best-effort cleanup of a storage table owned by `mv_name`.
-priv fn drop_storage_best_effort(mv_name: Vec<str>, storage_path: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+priv fn uuid_of(o: ledger.Open) -> str { o.doc.text("table-uuid") ?? "" }
+
+/// The UUID of the table that is at `storage_path` now, or none.
+priv fn storage_uuid(mv_name: Vec<str>, storage_path: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> Option<str> needs { std.sys.Fs, objstore.Host } fails { Error } {
     let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(mv_name.clone()))
     defer { lake.mv_owner_path = move prev_owner }
-    if (try drop_table(storage_path, mut lake, pool)) is .Err(err) {
-        note_mv_cleanup_error(mut lake, "drop storage table", storage_path, err)
+    if found_table(storage_path, mut lake, pool)? is .Some(o) { .Some(uuid_of(o)) } else { .None }
+}
+
+/// Best-effort cleanup of a storage table owned by `mv_name`. With `uuid` another table that has its name by now stays.
+priv fn drop_storage_best_effort(mv_name: Vec<str>, storage_path: Vec<str>, uuid: Option<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    let done: Result<(), Error> = try {
+        // On a local disk DROP looks once more under its lock. A store has no locks, and a catalog drops by name.
+        if uuid is .None || storage_uuid(mv_name, storage_path, mut lake, pool)? == uuid {
+            let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(mv_name.clone()))
+            defer { lake.mv_owner_path = move prev_owner }
+            let _ = drop_table(storage_path, mut lake, pool, uuid ?? "")?
+        }
     }
+    if done is .Err(err) { note_mv_cleanup_error(mut lake, "drop storage table", storage_path, err) }
+}
+
+/// The view `name` if it is the one that was made with the storage table `uuid` at `storage_path`. Nobody gives another view that table: a new one
+/// gets a name that is free, and after a DROP the table of that name has another UUID.
+priv fn view_made_with(name: Vec<str>, storage_path: Vec<str>, uuid: str, mut lake: Lake, pool: objstore.Pool) -> Option<ledger.View> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let .Some(v) = find_view(name, mut lake, pool)? else { return .None }
+    if !v.is_kept_in(storage_table_id(storage_path, lake)) { return .None }
+    // Without the table, `v` is the one or was dropped with it, and [[ledger.drop_seen_view]] takes no other.
+    if storage_uuid(name, storage_path, mut lake, pool)? is .Some(u) && u != uuid { return .None }
+    .Some(v)
+}
+
+/// Takes back what a failed CREATE made, and says whether its view was still the one called `name`.
+priv fn undo_create(name: Vec<str>, storage_path: Vec<str>, uuid: str, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } {
+    forget_parsed_view(mut lake, "view:${lake.key(name)}")
+    let own: bool = true
+    let done: Result<(), Error> = try {
+        let found: Option<ledger.View> = view_made_with(name, storage_path, uuid, mut lake, pool)?
+        own = found is .Some(_)
+        if found is .Some(v) {
+            check_commit_own(lake, name)?
+            if in_catalog(name, lake) { own = ledger.drop_seen_view(v, "", mut lake.rest, pool) catch { e => fail ledger_error(e) } } else {
+                let none: Vec<catalog.Catalog> = []
+                let dir: str = folder_of(name, lake)?
+                own = ledger.drop_seen_view(v, dir, mut none, pool) catch { e => fail ledger_error(e) }
+            }
+        }
+    }
+    if done is .Err(err) { note_mv_cleanup_error(mut lake, "drop view", name, err) }
+    drop_storage_best_effort(name, storage_path, .Some(uuid.clone()), mut lake, pool)
+    own
 }
 
 /// Entry point for `CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] ...`.
@@ -266,14 +310,15 @@ priv fn create_matview_of(j: Job, c: sql.CreateMaterializedView, grace_ms: Optio
     }
 
     // ---- Fresh CREATE: create storage, create view pointing at it, then refresh (unless WITH NO DATA) ----
-    let (storage_path, _) = create_storage_table(j, c.name, .None, all_storage_cols, parts, options, mut lake, pool)?
+    let (storage_path, storage) = create_storage_table(j, c.name, .None, all_storage_cols, parts, options, mut lake, pool)?
+    let uuid: str = uuid_of(storage)
     let st_id: ledger.StorageTable = storage_table_id(storage_path, lake)
     let vt = ViewText { name: c.name.clone(), replace: false, absent: c.absent, columns: c.columns.clone(), text: stored_text.clone(), secure: false }
     let put_res: Result<bool, Error> = try put_view(vt, stored_text, view_cols, .None, mut lake, pool, .Some(st_id.clone()), grace_ms)
     match put_res {
         .Ok(true) => {}
         .Ok(false) => {
-            drop_storage_best_effort(c.name, storage_path, mut lake, pool)
+            drop_storage_best_effort(c.name, storage_path, .Some(uuid.clone()), mut lake, pool)
             if c.absent { return }
             fail .Ledger { error: .Exists { name: c.name.clone() } }
         }
@@ -282,23 +327,23 @@ priv fn create_matview_of(j: Job, c: sql.CreateMaterializedView, grace_ms: Optio
             fail .Ledger { error: .Unsure { name: name.clone() } }
         }
         .Err(e) => {
-            drop_storage_best_effort(c.name, storage_path, mut lake, pool)
+            drop_storage_best_effort(c.name, storage_path, .Some(uuid.clone()), mut lake, pool)
             fail e.clone()
         }
     }
     if !c.with_data { return }
-    let ref_res: Result<Answer, Error> = try refresh_materialized_view(j, c.name, .Full, mut lake, pool, true)
+    let ref_res: Result<Answer, Error> = try refresh_materialized_view(j, c.name, .Full, mut lake, pool, .Some(uuid.clone()))
     match move ref_res {
         .Ok(a) => { a.close() }
         .Err(e) => {
             // Query or refresh failed during CREATE: remove both view and storage table (unless Unsure).
-            if !(e is .Ledger { error: .Unsure { .. } }) {
-                if (try drop_view_only(c.name, mut lake, pool)) is .Err(err) {
-                    note_mv_cleanup_error(mut lake, "drop view", c.name, err)
-                }
-                drop_storage_best_effort(c.name, storage_path, mut lake, pool)
-            }
-            fail e
+            if (e is .Ledger { error: .Unsure { .. } }) || undo_create(c.name, storage_path, uuid, mut lake, pool) { fail e }
+            // Another session replaced the view meanwhile. Then it is as if that one had come first, whatever the refresh failed with.
+            let taken: bool = (try find_view(c.name, mut lake, pool)).ok() is .Some(.Some(_)) || (try is_table_now(c.name, mut lake, pool)).ok() == .Some(true)
+            if !taken { fail e }
+            if c.replace { fail .Ledger { error: .Conflict { name: c.name.clone() } } }
+            if c.absent { return }
+            fail .Ledger { error: .Exists { name: c.name.clone() } }
         }
     }
 }
@@ -336,13 +381,19 @@ priv fn replace_matview(
         let expected_vid: i64 = old.next_version_id()
         let (new_storage_path, new_open) = create_storage_table(j, c.name, prev_storage, all_storage_cols, parts, options, mut lake, pool)?
         let new_st_id: ledger.StorageTable = storage_table_id(new_storage_path, lake)
+        let new_uuid: str = uuid_of(new_open)
+        let prev_uuid: Option<str> = .None
+        if prev_storage is .Some(osp) { prev_uuid = storage_uuid(c.name, osp, mut lake, pool) catch { e => {
+            note_mv_cleanup_error(mut lake, "read storage table", osp, e)
+            .None
+        } } }
         // Populate the new storage table BEFORE switching the view pointer so readers never see mismatched storage.
         if c.with_data {
             let view_space: Vec<str> = if in_catalog(c.name, lake) { lake.space.clone() } else { lake.inside.clone() }
             let synthetic: ledger.View = old.for_planned_refresh(stored_text, view_space, expected_vid, new_st_id, grace_ms, [col.name.clone() for col in view_cols])
             let pop_res: Result<(u64, u64), Error> = try populate_storage_once(j, c.name, synthetic, mut new_open, new_storage_path, .None, mut lake, pool)
             if pop_res is .Err(e) {
-                if !(e is .Ledger { error: .Unsure { .. } }) { drop_storage_best_effort(c.name, new_storage_path, mut lake, pool) }
+                if !(e is .Ledger { error: .Unsure { .. } }) { drop_storage_best_effort(c.name, new_storage_path, .Some(new_uuid.clone()), mut lake, pool) }
                 fail e.clone()
             }
         }
@@ -350,28 +401,30 @@ priv fn replace_matview(
         let switch_res: Result<bool, Error> = try put_view(vt, stored_text, view_cols, .Some(old.clone()), mut lake, pool, .Some(new_st_id.clone()), grace_ms)
         match switch_res {
             .Ok(_) => {
+                let now: Option<ledger.View> = view_made_with(c.name, new_storage_path, new_uuid, mut lake, pool)?
                 // Verify the catalog assigned `expected_vid`; if another writer bumped version-id, sync fallback prop & refresh-state.
-                if find_view(c.name, mut lake, pool)? is .Some(now_v) && now_v.version_id != expected_vid {
+                if now is .Some(now_v) && now_v.version_id != expected_vid {
                     sync_mv_version(c.name, now_v, new_st_id, mut lake, pool)?
                     if c.with_data {
                         let a: Answer = refresh_materialized_view(j, c.name, .Full, mut lake, pool)?
                         a.close()
                     }
                 }
-                if prev_storage is .Some(osp) && osp != new_storage_path {
-                    drop_storage_best_effort(c.name, osp, mut lake, pool)
-                }
-                return
+                if prev_storage is .Some(osp) && prev_uuid is .Some(u) { drop_storage_best_effort(c.name, osp, .Some(u.clone()), mut lake, pool) }
+                if now is .Some(_) { return }
+                // Another session has replaced or dropped the view since. It may not have known of this storage table.
+                drop_storage_best_effort(c.name, new_storage_path, .Some(new_uuid.clone()), mut lake, pool)
+                fail .Ledger { error: .Conflict { name: c.name.clone() } }
             }
             .Err(.Ledger { error: .Unsure { name } }) => {
                 // Uncertain view commit: leave both old and new storage tables intact.
                 fail .Ledger { error: .Unsure { name: name.clone() } }
             }
             .Err(.Ledger { error: .Conflict { .. } }) => {
-                drop_storage_best_effort(c.name, new_storage_path, mut lake, pool)
+                drop_storage_best_effort(c.name, new_storage_path, .Some(new_uuid.clone()), mut lake, pool)
             }
             .Err(e) => {
-                drop_storage_best_effort(c.name, new_storage_path, mut lake, pool)
+                drop_storage_best_effort(c.name, new_storage_path, .Some(new_uuid.clone()), mut lake, pool)
                 fail e.clone()
             }
         }
@@ -411,13 +464,14 @@ priv fn refresh_answer(j: Job, mode: str, reason: Option<str>, rows_added: u64, 
     list_out(j, l, pool)?
 }
 
-/// Executes `REFRESH MATERIALIZED VIEW name [FULL | INCREMENTAL]`.
-priv fn refresh_materialized_view(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: Lake, pool: objstore.Pool, from_create: bool = false) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+/// Executes `REFRESH MATERIALIZED VIEW name [FULL | INCREMENTAL]`. `made` is the UUID of the storage table that CREATE just made, whose first refresh
+/// this is: it fills no other one.
+priv fn refresh_materialized_view(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: Lake, pool: objstore.Pool, made: Option<str> = .None) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let since: u64 = std.sys.Clock.now()
     let k: u64 = 0
     while k < AMEND_TRIES || ledger.in_time(since) {
         k += 1
-        let got: Result<(str, Option<str>, u64, u64), Error> = try refresh_once(j, name, mode, from_create, mut lake, pool)
+        let got: Result<(str, Option<str>, u64, u64), Error> = try refresh_once(j, name, mode, made, mut lake, pool)
         match move got {
             .Ok((res_mode, res_reason, added, removed)) => return refresh_answer(j, res_mode, res_reason, added, removed, pool)?,
             .Err(.Ledger { error: .Conflict { .. } }) if lake.turn is .None => {
@@ -430,7 +484,8 @@ priv fn refresh_materialized_view(j: Job, name: Vec<str>, mode: sql.RefreshMode,
     fail .Ledger { error: .Conflict { name: name.clone() } }
 }
 
-priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, from_create: bool, mut lake: Lake, pool: objstore.Pool) -> (str, Option<str>, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, made: Option<str>, mut lake: Lake, pool: objstore.Pool) -> (str, Option<str>, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let from_create: bool = made is .Some(_)
     // 1. Record start timestamp before reading any sources.
     let refresh_start_ms: i64 = objstore.wall_ms().to_i64()
     // 2. Load the materialized view.
@@ -443,27 +498,34 @@ priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, from_create:
     let .Some(st_id) = v.storage_table else {
         fail said("${std.text.join(name, ".")} is a view, not a materialized view")
     }
-    // 3. Open ALL sources ONCE (masking hidden source errors on REFRESH, with `allow_grace = false` for nested MVs).
+    // 3. Open the storage table for commit (under MV ownership for access checks). Sources come after it: then a refresh by another session that
+    // saw later snapshots of them is either seen here or a conflict, and never undone.
+    let storage_path: Vec<str> = resolve_storage_path(name, st_id, lake)
+    let reader: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(name.clone()))
+    let found: Result<ledger.Open, Error> = try open_rows(storage_path, mut lake, pool)
+    lake.mv_owner_path = move reader
+    let storage: ledger.Open = match move found {
+        .Ok(o) => o,
+        .Err(.Catalog { error: .NoTable { .. } } | .Ledger { error: .NoTable { .. } }) => {
+            fail said("storage table for materialized view ${std.text.join(name, ".")} is missing; run CREATE OR REPLACE MATERIALIZED VIEW to make a new one")
+        }
+        .Err(.Scan { error: .Store { error: se } }) if missing_table(se) is .Some(_) => {
+            fail said("storage table for materialized view ${std.text.join(name, ".")} is missing; run CREATE OR REPLACE MATERIALIZED VIEW to make a new one")
+        }
+        .Err(e) => fail e,
+    }
+    if storage.table.version < 2 { fail .Unsupported { what: "refreshing a materialized view whose storage table has format version 1" } }
+    // 4. Open ALL sources ONCE (masking hidden source errors on REFRESH, with `allow_grace = false` for nested MVs).
     let vi: ViewInfo = view_at(name, v, mut lake)?
     let (raw_opened, opened, deps, extra_caller_dep) = open_for_refresh(name, vi, j, !from_create, mut lake, pool)?
     let caller_dep: Option<str> = if deps.caller_dep is .Some(r) { .Some(r.clone()) } else { extra_caller_dep.clone() }
     if caller_dep is .Some(why) {
         fail said("materialized view ${std.text.join(name, ".")} cannot be refreshed because its $why")
     }
-    // 4. Open the storage table for commit (under MV ownership for access checks).
-    let storage_path: Vec<str> = resolve_storage_path(name, st_id, lake)
+    // A view that was replaced took its storage table along, and writing to that would leave files nobody finds.
+    if made is .Some(u) && storage_uuid(name, storage_path, mut lake, pool)? != .Some(u.clone()) { fail .Ledger { error: .Exists { name: name.clone() } } }
     let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(name.clone()))
     defer { lake.mv_owner_path = move prev_owner }
-    let storage: ledger.Open = open_rows(storage_path, mut lake, pool) catch {
-        Error.Catalog { error: .NoTable { .. } } | Error.Ledger { error: .NoTable { .. } } => {
-            fail said("storage table for materialized view ${std.text.join(name, ".")} is missing; run CREATE OR REPLACE MATERIALIZED VIEW to make a new one")
-        }
-        Error.Scan { error: .Store { error: se } } if missing_table(se) is .Some(_) => {
-            fail said("storage table for materialized view ${std.text.join(name, ".")} is missing; run CREATE OR REPLACE MATERIALIZED VIEW to make a new one")
-        }
-        e => fail e.clone()
-    }
-    if storage.table.version < 2 { fail .Unsupported { what: "refreshing a materialized view whose storage table has format version 1" } }
     // 5. Verify output columns (count, names, order, types) still match the view schema and storage table BEFORE any refresh (`none`, incremental, or full).
     if !from_create {
         verify_refresh_columns(j, name, v, vi, storage, opened, mut lake, pool)?
@@ -754,7 +816,8 @@ priv fn drop_materialized_view(name: Vec<str>, absent: bool, mut lake: Lake, poo
         fail said("${std.text.join(name, ".")} is a view, not a materialized view; use DROP VIEW")
     }
     let storage_path: Vec<str> = resolve_storage_path(name, st, lake)
+    check_childless(name, lake, pool)?
     // Drop the view first, then its storage table.
     let _ = drop_view_only(name, mut lake, pool)?
-    drop_storage_best_effort(name, storage_path, mut lake, pool)
+    drop_storage_best_effort(name, storage_path, .None, mut lake, pool)
 }

@@ -30,13 +30,17 @@ priv fn create_ivf(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objstore
     for x in scan.vector_indexes(o.table, pool) catch { e => fail scan_error(e) } {
         if x.field != f.id || x.model.metric != metric { continue }
         if make.absent { return }
-        fail said("column ${f.name} has an index for ${metric.name()} already; REINDEX adds the data that it lacks")
+        fail has_vector_index(f, metric)
     }
     let files: Vec<tabular.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
     let .Some(m) = find_clusters(j, o, f, metric, lists, files, pool)? else { fail said("column ${f.name} has no vectors yet, and an index is made from those that there are") }
     let how = Making { whole: whole, lists: if lists == 0 { .None } else { .Some(lists) }, replaces: [] }
-    attach_vectors(j, mut o, f, index_name(make, f), m, how, files, [def_prop(vector_def(f.id, index_name(make, f), metric, how))], [], o.table.clone(), mut lake, pool)?
+    let def: (str, str) = def_prop(vector_def(f.id, index_name(make, f), metric, how))
+    // Another session may have made one meanwhile.
+    if !attach_vectors(j, mut o, f, index_name(make, f), index_from(def), m, how, files, [def], [], o.table.clone(), mut lake, pool)? && !make.absent { fail has_vector_index(f, metric) }
 }
+
+priv fn has_vector_index(f: tabular.Field, metric: vector.Metric) -> Error { said("column ${f.name} has an index for ${metric.name()} already; REINDEX adds the data that it lacks") }
 
 priv fn is_vectors(f: tabular.Field) -> bool { f.nested.len() == 2 && f.nested[0].form == .List && f.nested[1].typ is .Float | .Double }
 
@@ -50,28 +54,33 @@ priv struct Making {
     priv replaces: Vec<str>,
 }
 
-/// Adds the data files that vector indexes don't cover, joined with the parts that aren't much larger. So an index
-/// that grows bit by bit has few parts, and a row is written again only as often as its part doubles. They go in the
-/// clusters that there are, unless no part is left: then they get new ones if there should be many more or fewer for the rows there are now.
-/// `moved` is what a compaction of the table `before` did.
-priv fn more_vectors(j: Job, mut o: ledger.Open, move indexes: Vec<scan.VectorIndex>, files: Vec<tabular.Entry>, when: Following, moved: Vec<Rewrite>, before: tabular.Table, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+/// Adds the data files that vector indexes don't cover, joined with the parts that [[parts_to_join]] names. `REINDEX` joins parts without
+/// new files too, if fewer are left. They go in the clusters that there are, unless no part is left: then they get new ones if there should be many more or fewer for the rows there are now.
+/// `moved` is what a compaction of the table `before` did, and `defs` are the table's properties about indexes from when these were listed.
+priv fn more_vectors(j: Job, mut o: ledger.Open, move indexes: Vec<scan.VectorIndex>, defs: Vec<(str, str)>, files: Vec<tabular.Entry>, when: Following, moved: Vec<Rewrite>, before: tabular.Table, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     for x in move indexes {
         let .Some(f) = o.table.field_by_id(x.field) else { continue }
         let more: Vec<tabular.Entry> = [e.clone() for e in files if !x.covered.contains(e.url)]
-        if !is_due(when, more, f.id) && !x.parts.any(|p: scan.IndexPart| -> bool { is_outdated(when, p) }) { continue }
+        let due: bool = is_due(when, more, f.id) || x.parts.any(|p: scan.IndexPart| -> bool { is_outdated(when, p) })
+        if !due && when != .Asked { continue }
         let (whole, name, lists): (bool, str, Option<u64>) = (x.whole, x.name.clone(), x.lists)
-        // A statement that adds rows shouldn't wait for all of a large index.
-        let small: Vec<scan.IndexPart> = [p.clone() for p in x.parts if when != .Enough || p.rows() <= JOINED_ROWS]
+        let (_, most) = vector_part_rows(j, has_vectors(whole, f), x.model.centroids.dims)
+        let at: Map<str, u64> = urls_in(files)
+        // A statement that adds rows shouldn't wait for all of a large index, and a part that is as large as they get stays as it is.
+        let small: Vec<scan.IndexPart> = [p.clone() for p in x.parts if is_outdated(when, p) || ((when != .Enough || p.rows() <= JOINED_ROWS) && live_in(p, at) < most / 2)]
         let (joined, old) = parts_to_join(small, files, more, when)
+        if !due && vector_part_count(joined, most) >= old.len() { continue }
         let all: bool = when != .Enough && old.len() == x.parts.len()
+        old.append_cloned(x.gone)
         let m: vector.Model = move x.model
         m.ready()
-        let how = Making { whole: whole, lists: lists, replaces: move old }
+        let of: ledger.IndexOf = index_of(defs, "ivf.${m.metric.name()}", f.id)
+        let how = Making { whole: whole, lists: lists, replaces: with_replaced(o.table, old) }
         if all && !suits(m, lists, joined) { if find_clusters(j, o, f, m.metric, lists ?? 0, joined, pool)? is .Some(fresh) {
-            attach_vectors(j, mut o, f, name, fresh, how, joined, [], moved, before, mut lake, pool)?
+            let _ = attach_vectors(j, mut o, f, name, of, fresh, how, joined, [], moved, before, mut lake, pool)?
             continue
         } }
-        attach_vectors(j, mut o, f, name, m, how, joined, [], moved, before, mut lake, pool)?
+        let _ = attach_vectors(j, mut o, f, name, of, m, how, joined, [], moved, before, mut lake, pool)?
     }
 }
 
@@ -85,28 +94,49 @@ priv fn suits(m: vector.Model, lists: Option<u64>, files: Vec<tabular.Entry>) ->
 
 priv fn lists_for(rows: u64) -> u64 { std.num.max(std.num.min(2 * std.f64.sqrt(rows.to_f64()).to_u64(), rows / ROWS_A_LIST), 1) }
 
-/// `more` with the files of those of `parts` that are worth joining with them, and the names of these parts. A part
-/// that has mostly rows of files that are gone from the table is, whatever its size, and so is an outdated one that `when` has rewritten.
+/// Which of `files` each URL is.
+priv fn urls_in(files: Vec<tabular.Entry>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..files.len() { out.insert(files[i].url.clone(), i) }
+    out
+}
+
+/// How many rows `p` has of the data files at `at`.
+priv fn live_in(p: scan.IndexPart, at: Map<str, u64>) -> u64 {
+    let n: u64 = 0
+    for f in p.files { if at.contains(f.path) { n = std.u64.saturating_add(n, f.rows) } }
+    n
+}
+
+/// `more` with the files of those of `parts` that are worth joining with them, and the names of these parts: the largest that has at most
+/// twice the rows of `more` and all smaller parts, with all of these. So each part that stays has more than twice the rows of all smaller ones
+/// together, which bounds their number by the logarithm of the table's rows, and a row that is written again gets into a part
+/// at least half as large again as its last. A part that has mostly rows of files that are gone from the table is joined whatever its size, and so
+/// is an outdated one that `when` has rewritten.
 priv fn parts_to_join(parts: Vec<scan.IndexPart>, files: Vec<tabular.Entry>, more: Vec<tabular.Entry>, when: Following) -> (Vec<tabular.Entry>, Vec<str>) {
-    let at: Map<str, u64> = Map.new()
-    for i in 0..files.len() { at.insert(files[i].url.clone(), i) }
+    let at: Map<str, u64> = urls_in(files)
     let (rows, taken): (u64, Map<str, bool>) = (0, Map.new())
     for e in more { rows = std.u64.saturating_add(rows, e.rows) }
-    // Each with the rows it has of files that are there, and of all.
-    let sizes: Vec<(u64, u64, u64)> = []
+    let chosen: Vec<u64> = []
+    // The others, each with the rows it has of files that are there.
+    let sizes: Vec<(u64, u64)> = []
     for i in 0..parts.len() {
-        let (live, all): (u64, u64) = (0, 0)
-        for f in parts[i].files {
-            all = std.u64.saturating_add(all, f.rows)
-            if at.contains(f.path) { live = std.u64.saturating_add(live, f.rows) }
-        }
-        sizes.push((live, i, all))
+        if parts[i].id.len() == 0 { continue }
+        let live: u64 = live_in(parts[i], at)
+        if live <= parts[i].rows() / 2 || is_outdated(when, parts[i]) {
+            rows = std.u64.saturating_add(rows, live)
+            chosen.push(i)
+        } else { sizes.push((live, i)) }
     }
     sizes.sort()
+    let end: u64 = 0
+    for k in 0..sizes.len() {
+        if sizes[k].0 <= std.u64.saturating_mul(2, rows) { end = k + 1 }
+        rows = std.u64.saturating_add(rows, sizes[k].0)
+    }
+    for (_, i) in sizes[0..end] { chosen.push(i) }
     let (out, old): (Vec<tabular.Entry>, Vec<str>) = (more.clone(), [])
-    for (live, i, all) in sizes {
-        if parts[i].id.len() == 0 || (live > std.u64.saturating_mul(2, rows) && live > all / 2 && !is_outdated(when, parts[i])) { continue }
-        rows = std.u64.saturating_add(rows, live)
+    for i in chosen {
         old.push(parts[i].id.clone())
         for f in parts[i].files {
             if taken.contains(f.path) { continue }
@@ -180,27 +210,45 @@ priv fn vector_part_end(files: Vec<tabular.Entry>, from: u64, most: u64) -> (u64
     (end, rows)
 }
 
+/// How many parts [[attach_vectors]] makes of `files`, with up to `most` rows in each.
+priv fn vector_part_count(files: Vec<tabular.Entry>, most: u64) -> u64 {
+    let (n, from): (u64, u64) = (0, 0)
+    while from < files.len() {
+        from = vector_part_end(files, from, most).0
+        n += 1
+    }
+    n
+}
+
+/// Whether the parts of an index of column `f` have its vectors too: if they should be `whole`, and unless those are doubles, as distances from
+/// these rounded to floats wouldn't be exact.
+priv fn has_vectors(whole: bool, f: tabular.Field) -> bool { whole && f.nested[1].typ == .Float }
+
+/// How many rows a part of vectors with `d` numbers, which it has too if `keep`, may have in memory, and how many with temporary files.
+priv fn vector_part_rows(j: Job, keep: bool, d: u64) -> (u64, u64) {
+    // Of each row two codes with their factors and maybe the vector, and all of it again when it is put in order.
+    let row: u64 = 4 * (d / 8 + 40) + if keep { 2 * vector.stored_size(d) } else { 0 }
+    let fits: u64 = std.num.clamp(j.limits.memory / 2 / row, 1, 0xffff_ffff)
+    (fits, if j.limits.dir.len() > 0 { std.num.clamp(PART_MOST / row, fits, 0xffff_ffff) } else { fits })
+}
+
 /// Makes index parts for column `f` of data files `files`, and adds each to the table as soon as it is made.
-/// They have the vectors too if they should, unless those are doubles: distances from these
-/// rounded to floats wouldn't be exact. `props` are set with them. Files that a part with the same clusters covers already are taken from there,
+/// `props` are set with them. Files that a part with the same clusters covers already are taken from there,
 /// and those that a compaction made (`moved`, of the table `before`) from the parts that cover what they were made from.
 ///
 /// A part that is larger than the memory allows is made in temporary files. Without a place for those, parts are as small as they have to be,
-/// but of one data file at least.
-priv fn attach_vectors(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, m: vector.Model, how: Making, files: Vec<tabular.Entry>, props: Vec<(str, str)>, moved: Vec<Rewrite>, before: tabular.Table, mut lake: Lake, pool: objstore.Pool)
+/// but of one data file at least. Returns false, without the rest of them, if the index isn't the one that `of` says any more.
+priv fn attach_vectors(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, of: ledger.IndexOf, m: vector.Model, how: Making, files: Vec<tabular.Entry>, props: Vec<(str, str)>, moved: Vec<Rewrite>, before: tabular.Table, mut lake: Lake, pool: objstore.Pool) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     // Incremental additions can reuse the centroids without training. Check every file before publishing the first part.
     let _ = vector_rows(files)?
-    let keep: bool = how.whole && f.nested[1].typ == .Float
-    let d: u64 = m.centroids.dims
-    // Of each row two codes with their factors and maybe the vector, and all of it again when it is put in order.
-    let row: u64 = 4 * (d / 8 + 40) + if keep { 2 * vector.stored_size(d) } else { 0 }
-    let fits: u64 = std.num.clamp(j.limits.memory / 2 / row, 1, 0xffff_ffff)
-    let most: u64 = if j.limits.dir.len() > 0 { std.num.clamp(PART_MOST / row, fits, 0xffff_ffff) } else { fits }
+    let keep: bool = has_vectors(how.whole, f)
+    let (fits, most) = vector_part_rows(j, keep, m.centroids.dims)
     let blobs: Vec<scan.VectorBlob> = scan.vector_blobs(o.table, f.id, pool) catch { e => fail scan_error(e) }
     let fit: Vec<scan.VectorBlob> = []
     for x in move blobs { if x.part.can_merge(m, keep) { fit.push(move x) } }
+    let now: ledger.IndexOf = of.clone()
     let from: u64 = 0
     while from < files.len() {
         let (end, rows) = vector_part_end(files, from, most)
@@ -213,11 +261,13 @@ priv fn attach_vectors(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, 
             new_scratch(j.limits.dir, at.dir)?
             pool.spills_to(at.dir)
         }
-        let done: Result<(), Error> = try attach_part(j, mut o, f, name, m, how, keep, mine, from == files.len(), props, fit, moved, before, at, mut lake, pool)
+        let done: Result<bool, Error> = try attach_part(j, mut o, f, name, now, m, how, keep, mine, from == files.len(), props, fit, moved, before, at, mut lake, pool)
         // Nothing is lost if this fails, and there is nobody to tell.
         if at.dir.len() > 0 { std.sys.Fs.remove_tree(at.dir) ?? () }
-        done?
+        if !done? { return false }
+        now.fresh = false
     }
+    true
 }
 
 /// Makes the new directory `dir` in `root`, closed to others, who may write in `root`.
@@ -228,8 +278,8 @@ priv fn new_scratch(root: str, dir: str) needs { std.sys.Fs } fails { Error } {
     } catch { e => fail .Disk { what: "$e" } }
 }
 
-/// Makes the part of the data files `mine` and adds it to the table. `last` says that no more follow.
-priv fn attach_part(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, m: vector.Model, how: Making, keep: bool, mine: Vec<tabular.Entry>, last: bool, props: Vec<(str, str)>, fit: Vec<scan.VectorBlob>, moved: Vec<Rewrite>, before: tabular.Table, at: Workshop, mut lake: Lake, pool: objstore.Pool)
+/// Makes the part of the data files `mine` and adds it to the table. `last` says that no more follow. Returns false if the table hasn't got the index `of` any more.
+priv fn attach_part(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, of: ledger.IndexOf, m: vector.Model, how: Making, keep: bool, mine: Vec<tabular.Entry>, last: bool, props: Vec<(str, str)>, fit: Vec<scan.VectorBlob>, moved: Vec<Rewrite>, before: tabular.Table, at: Workshop, mut lake: Lake, pool: objstore.Pool) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let merged: Option<vector.Builder> = if fit.len() == 0 { .None } else { merged_vectors(j, o.table, f, m, keep, mine, fit, moved, before, at, pool) catch { Error.Scan { .. } => .None, e => fail e } }
@@ -249,7 +299,7 @@ priv fn attach_part(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, m: 
     let bytes: Vec<puffin.Chunk> = move made.lists
     for x in move made.vectors { bytes.push(move x) }
     bytes.push(.Held { bytes: std.mem.take(mut made.head) })
-    let _ = ledger.attach(mut o, [ledger.Piece { blob: move blob, bytes: move bytes }], props, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    (ledger.attach(mut o, [ledger.Piece { blob: move blob, bytes: move bytes, of: .Some(of.clone()) }], props, mut lake.rest, pool) catch { e => fail ledger_error(e) }) is .Some(_)
 }
 
 /// The rows of data files `files` of table `t` in the clusters of `m`, from their vectors.

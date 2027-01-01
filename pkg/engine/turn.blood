@@ -21,8 +21,8 @@ pub struct Turn {
     /// Whether triggers wrote to tables in this turn, allowing sequential local-folder commits.
     priv has_triggers: bool = false,
     /// The tables of the sequences that it made, which are there already, and of those that COMMIT drops.
-    priv made_numbers: Vec<Vec<str>> = [],
-    priv dropped_numbers: Vec<Vec<str>> = [],
+    priv made_numbers: Vec<HeldNumbers> = [],
+    priv dropped_numbers: Vec<HeldNumbers> = [],
     /// Open remote transactions on attached iceblood servers.
     priv remotes: Vec<RemoteTurn> = [],
     /// Arrow IPC uploads staged inside this transaction.
@@ -56,6 +56,7 @@ priv fn take_turn(s: sql.Statement, mut lake: Lake, pool: objstore.Pool) needs {
             let _ = std.mem.replace<Option<Turn>>(mut lake.turn, .None)
             lake.turn_changed.clear()
             lake.turn_dropped.clear()
+            lake.lake_turns.clear()
             fail e.clone()
         } }
     }
@@ -63,6 +64,11 @@ priv fn take_turn(s: sql.Statement, mut lake: Lake, pool: objstore.Pool) needs {
 
 /// Fixes the snapshots of all tables in the current schema, as `immediate_transaction_mode` asks.
 priv fn see_all(mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // A DuckLake catalog has one snapshot for all its tables, and other attached places none to fix before a table is opened.
+    if lake.current_mount() is .Some(k) {
+        let _ = lake.join_ducklake(k, pool)?
+        return
+    }
     let names: Vec<Vec<str>> = lake.tables([], pool)?
     let _ = open_in_turn(names, mut lake, pool)?
 }
@@ -76,6 +82,7 @@ pub fn Lake.begin(mut l: Lake, reads: bool) needs { std.sys.Clock } fails { Erro
     l.sources.unpin()
     l.turn_changed.clear()
     l.turn_dropped.clear()
+    l.lake_turns.clear()
     l.turn = .Some(Turn { reads: reads, began: std.sys.Clock.wall().ns / 1000, before: .Some(l.own()) })
 }
 
@@ -101,10 +108,19 @@ pub fn Lake.end_pg(mut l: Lake, commit: bool, pool: objstore.Pool) -> str needs 
 
 /// Commits or rolls back. No transaction is open afterwards, also after an error.
 pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
-    let (made, dropped): (Vec<Vec<str>>, Vec<Vec<str>>) = if l.turn is .Some(t) { (t.made_numbers.clone(), t.dropped_numbers.clone()) } else { ([], []) }
-    let done: Result<(), Error> = try l.end_tables(commit, pool)
-    if made.len() + dropped.len() > 0 { l.end_numbers(made, dropped, commit && done is .Ok(_), pool)? }
+    let (made, dropped): (Vec<HeldNumbers>, Vec<HeldNumbers>) = if l.turn is .Some(t) { (t.made_numbers.clone(), t.dropped_numbers.clone()) } else { ([], []) }
+    let more: bool = made.len() + l.turn_changed.len() + l.turn_dropped.len() + l.changed_ducklake().len() > 0 || l.turn is .Some(t) && t.remotes.any(|r: RemoteTurn| -> bool { r.wrote })
+    // Nothing drops a sequence in one step with a commit to tables, so a conflict has to show before that.
+    let fits: Result<(), Error> = try { if commit && !l.is_broken() { l.check_numbers(dropped, pool)? } }
+    let done: Result<(), Error> = try l.end_tables(commit && fits is .Ok(_), pool)
+    // A table that is there, or may be, can have a default with a sequence that the transaction made.
+    let unsure: bool = done is .Err(.Ledger { error: .Unsure { .. } | .Partly { .. } })
+    let kept: Option<(Vec<str>, Error)> = if unsure { .None } else { l.end_numbers(made, dropped, commit && fits is .Ok(_) && done is .Ok(_), pool) }
+    fits?
     done?
+    let .Some((left, e)) = kept else { return }
+    if !commit || !more && left.len() == dropped.len() { fail e }
+    fail .Ledger { error: .Halfway { done: "the transaction is committed", left: if left.len() > 1 { "the sequences ${std.text.join(left, " and ")} weren't dropped" } else { "the sequence ${left[0]} wasn't dropped" }, why: reason(e) } }
 }
 
 priv fn Lake.end_tables(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
@@ -113,6 +129,8 @@ priv fn Lake.end_tables(mut l: Lake, commit: bool, pool: objstore.Pool) needs { 
     clear_uploads(mut l, std.mem.take(mut t.uploads))
     let changed: Vec<HeldTable> = std.mem.take(mut l.turn_changed)
     let dropped: Vec<Dropped> = std.mem.take(mut l.turn_dropped)
+    let in_lakes: Vec<Vec<str>> = l.changed_ducklake()
+    let lakes: Vec<DuckLakeTurn> = std.mem.take(mut l.lake_turns)
     let os: Vec<ledger.Open> = []
     for h in move changed { os.push(move h.open) }
     if commit && !t.broken {
@@ -127,10 +145,18 @@ priv fn Lake.end_tables(mut l: Lake, commit: bool, pool: objstore.Pool) needs { 
         // A successful commit takes the tables, and what follows has to tell which of them changed.
         let made: Vec<Vec<str>> = [o.name.clone() for o in commit_os if o.has_changed()]
         let done: Result<(), Error> = try {
+            // Statements are refused before it comes to this.
+            if in_lakes.len() > 0 && made.len() + dropped.len() > 0 { fail said("COMMIT can't change a DuckLake catalog and anything else in one step") }
+            for n in in_lakes {
+                check_commit_write(l, n)?
+                if !l.writes { fail .ReadOnly }
+                l.guard_rows(n)?
+            }
             for n in non_temp { check_commit_write(l, n)? }
             l.check_commit_names(non_temp)?
             ledger.commit_held(mut commit_os, mut l.rest, pool) catch { e => fail ledger_error(e) }
             for i in 0..dropped.len() { l.drop_seen(dropped[i], t.seen, pool)? }
+            commit_ducklake(lakes, pool)?
         }
         // What the transaction wrote to a table that it dropped then.
         let gone: Vec<ledger.Open> = []
@@ -142,9 +168,11 @@ priv fn Lake.end_tables(mut l: Lake, commit: bool, pool: objstore.Pool) needs { 
             if e is .Ledger { error: .Unsure { .. } } { fail e.clone() }
             ledger.forget_held(commit_os, pool)
             ledger.forget_held(mine, pool)
+            forget_ducklake(lakes, pool)
             if t.before is .Some(b) { l.restore(b) }
             fail e.clone()
         }
+        made.append_cloned(in_lakes)
         for i in 0..mine.len() {
             let one: Vec<ledger.Open> = [mine[i].clone()]
             let went: Result<(), ledger.LedgerError> = try ledger.commit_held(mut one, mut l.rest, pool)
@@ -183,6 +211,7 @@ priv fn Lake.end_tables(mut l: Lake, commit: bool, pool: objstore.Pool) needs { 
     for rt in mut t.remotes { end_remote_turn(mut rt, false) ?? () }
     ledger.forget_held(os, pool)
     ledger.forget_held(gone, pool)
+    forget_ducklake(lakes, pool)
     if t.before is .Some(b) { l.restore(b) }
     // DuckDB says nothing here, and then the changes are missing.
     if commit { fail said("nothing was committed: a statement of this transaction failed, so it was rolled back") }
@@ -227,6 +256,7 @@ pub fn Lake.drop_in_turn(mut l: Lake, name: Vec<str>, pool: objstore.Pool) -> bo
         if l.changed_at(key) is .Some(i) { l.turn_changed[i].open.clone() } else { move f }
     }
     check_shared(o)?
+    if !(if l.turn is .Some(t) { t.made.contains(key) } else { false }) { check_childless(name, l, pool)? }
     let whole: Vec<str> = if in_catalog(name, l) { full_name(name, l) } else { l.really(l.placed(name)) }
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return false }
     let own: bool = t.made.contains(key)
@@ -236,6 +266,7 @@ pub fn Lake.drop_in_turn(mut l: Lake, name: Vec<str>, pool: objstore.Pool) -> bo
             other = .Some(std.text.join(l.turn_changed[i].open.name, "."))
         }
     }
+    for changed in l.changed_ducklake() { other = .Some(std.text.join(changed, ".")) }
     if !own && other is .Some(n) {
         l.turn = .Some(move t)
         fail said("COMMIT can't change $n and drop ${std.text.join(name, ".")} in one step: DROP it after COMMIT, or replace a table with CREATE OR REPLACE TABLE")
@@ -294,6 +325,7 @@ pub fn Lake.leave(mut l: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, 
     clear_uploads(mut l, std.mem.take(mut t.uploads))
     let changed: Vec<HeldTable> = std.mem.take(mut l.turn_changed)
     let dropped: Vec<Dropped> = std.mem.take(mut l.turn_dropped)
+    let lakes: Vec<DuckLakeTurn> = std.mem.take(mut l.lake_turns)
     let os: Vec<ledger.Open> = []
     for h in move changed { os.push(move h.open) }
     let gone: Vec<ledger.Open> = []
@@ -301,7 +333,8 @@ pub fn Lake.leave(mut l: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, 
     for rt in mut t.remotes { end_remote_turn(mut rt, false) ?? () }
     ledger.forget_held(os, pool)
     ledger.forget_held(gone, pool)
-    l.end_numbers(t.made_numbers, [], false, pool) ?? ()
+    forget_ducklake(lakes, pool)
+    let _ = l.end_numbers(t.made_numbers, [], false, pool)
     l.close_servers()
     true
 }
@@ -505,6 +538,7 @@ pub fn Lake.check_turn(mut l: Lake, s: sql.Statement, pool: objstore.Pool) needs
     if name.len() == 0 || l.is_temp_place(name) { return }
     if reads { fail said("Cannot write to ${std.text.join(name, ".")} - transaction is launched in read-only mode") }
     if remote is .Some(other) { fail said("a transaction can't change both $other and ${std.text.join(name, ".")}: only one database can be written in a transaction") }
+    if l.check_ducklake_turn(name)? { return }
     if l.trigger_depth > 0 { l.mark_triggers() }
     l.know_made(name)
     let key: str = l.key(name)

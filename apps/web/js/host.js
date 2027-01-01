@@ -3,6 +3,9 @@
 // The module writes HTTP/1.1 requests in absolute form, as to a forward proxy, and reads HTTP/1.1 responses. With JSPI the
 // module is suspended while it waits, and requests run side by side. Without it they run one after another over synchronous
 // XMLHttpRequest, which browsers allow in workers.
+//
+// A suspended module may be called again. Each call that can be suspended is made by a `Fiber`, which has a stack of its own in the
+// module's memory, and `Host` lets one of them go on at a time.
 
 const decoder = new TextDecoder('latin1')
 const encoder = new TextEncoder()
@@ -25,9 +28,31 @@ function googleApi(url) {
   return `${server}/storage/v1/b/${bucket}/o/${encodeURIComponent(decodeURIComponent(key))}?alt=media`
 }
 
+// Where in Blood's thread block (std.rt.RtTls) it says what a call is in the middle of: the address of the innermost scope's cancellation
+// flag and of its hub, and how deep the call is in code that can't be interrupted.
+const KEPT = [72, 80, 280]
+const NOTHING_KEPT = KEPT.map(() => 0n)
+
+/** The part of the module's memory that a call keeps its variables in, which grows down from `top`. */
+export class Fiber {
+  constructor(top = 0) {
+    this.top = top
+    this.sp = top
+    this.kept = NOTHING_KEPT
+    this.news = false // whether a connection has had something since the last wait
+    this.resume = null // ends its wait
+  }
+
+  wake() {
+    this.news = true
+    this.resume?.()
+  }
+}
+
 class Connection {
   constructor(host) {
     this.host = host
+    this.fiber = host.running // who waits for it
     this.parts = [] // what was sent of a request
     this.closed = false
     this.asked = null // a request that a synchronous host has yet to make
@@ -76,13 +101,13 @@ class Connection {
     } catch {
       if (!abort.signal.aborted) this.failed = true
     }
-    if (!abort.signal.aborted) this.host.wake()
+    if (!abort.signal.aborted) this.fiber?.wake()
   }
 
   push(chunk) {
     if (chunk.length === 0 || this.closed) return
     this.queue.push(chunk)
-    this.host.wake()
+    this.fiber?.wake()
   }
 
   async fetch({ method, url, headers, body }, signal) {
@@ -178,7 +203,7 @@ class Connection {
 
   // Answers from a file of the page. `read` gives the bytes of a Blob.
   readFile({ method, url, headers }, read) {
-    const file = this.host.files.get(decodeURIComponent(url.slice(FILES.length)))
+    const file = this.host.files.get(decodeURIComponent(url.slice(FILES.length).split('?')[0]))
     if (!file) return this.pushWhole(404, {}, undefined, new Uint8Array(0))
     const [from, to] = span(headers.range, file.size)
     const known = { 'accept-ranges': 'bytes', etag: file.tag }
@@ -257,8 +282,11 @@ export class Host {
     this.connections = []
     this.files = new Map()
     this.closed = new Set() // Google's buckets without CORS rules
-    this.woken = false
-    this.waiter = null
+    this.running = null // the fiber that has the module, or is about to
+    this.turns = [] // what those do that could go on
+    this.stack = null // the module's stack pointer, if calls go beside each other
+    this.thread = 0 // where its thread block is
+    this.main = new Fiber() // the one with the module's own stack
     this.answer = { rows: [], error: null, stats: null }
     this.memory = null
     this.tags = 0
@@ -272,25 +300,74 @@ export class Host {
     return FILES + encodeURIComponent(name)
   }
 
-  wake() {
-    this.woken = true
-    this.waiter?.()
+  /** Calls an export that may wait, on the stack of `fiber`, which has nothing else to do. */
+  call(fiber, body) {
+    return new Promise((resolve, reject) => {
+      const over = (settle) => (x) => {
+        if (this.running === fiber) this.leave()
+        settle(x)
+      }
+      this.take(fiber, () => {
+        try {
+          Promise.resolve(body()).then(over(resolve), over(reject))
+        } catch (e) {
+          over(reject)(e)
+        }
+      })
+    })
+  }
+
+  // Has `fiber` do `what` as soon as no other one has the module.
+  take(fiber, what) {
+    this.turns.push([fiber, what])
+    this.next()
+  }
+
+  next() {
+    if (this.running || this.turns.length === 0) return
+    const [fiber, what] = this.turns.shift()
+    this.running = fiber
+    this.place(fiber.sp, fiber.kept)
+    what()
+  }
+
+  // What the page calls while all are away has its stack below the one that the module's own has got to.
+  leave() {
+    this.running = null
+    this.place(this.main.sp, NOTHING_KEPT)
+    queueMicrotask(() => this.next())
+  }
+
+  place(sp, kept) {
+    if (!this.stack) return
+    this.stack.value = sp
+    const words = new DataView(this.memory.buffer, this.thread)
+    KEPT.forEach((at, i) => words.setBigUint64(at, kept[i], true))
   }
 
   wait(ms) {
-    if (this.woken) {
-      this.woken = false
-      return
+    const fiber = this.running
+    if (this.stack) {
+      const words = new DataView(this.memory.buffer, this.thread)
+      fiber.sp = this.stack.value
+      fiber.kept = KEPT.map((at) => words.getBigUint64(at, true))
     }
     return new Promise((resolve) => {
       const done = () => {
+        if (fiber.resume !== done) return // both ways to end a wait can come at once
         clearTimeout(timer)
-        this.waiter = null
-        this.woken = false
-        resolve()
+        fiber.resume = null
+        fiber.news = false
+        this.take(fiber, () => {
+          fiber.sp = fiber.top
+          fiber.kept = NOTHING_KEPT
+          resolve()
+        })
       }
-      const timer = setTimeout(done, ms)
-      this.waiter = done
+      const timer = fiber.news ? 0 : setTimeout(done, ms)
+      fiber.resume = done
+      this.leave()
+      if (fiber.news) queueMicrotask(done) // the module is still on JavaScript's stack
     })
   }
 

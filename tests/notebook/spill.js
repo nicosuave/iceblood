@@ -1,7 +1,9 @@
 // A separate web_ask for each operation, including those that need an earlier cell's spill files.
 async (suspend) => {
-  const { Session, compile } = await import('/session.js')
-  const session = await Session.open(await compile(), { memory: 32, cache: 1, suspend })
+  const { Session } = await import('/session.js')
+  const body = (await fetch('/iceblood.wasm.gz')).body.pipeThrough(new DecompressionStream('gzip'))
+  const module = await WebAssembly.compile(await new Response(body).arrayBuffer())
+  const session = await Session.open(module, { memory: 32, cache: 1, suspend })
   try {
     let reply
     session.attend((bytes) => {
@@ -18,11 +20,11 @@ async (suspend) => {
     // Each uncompressed column alone exceeds the 8 MB that the desk keeps resident.
     const ids = []
     for (const id of [1, 2]) {
-      const { table } = await ask({ Run: { id, text: `select range + ${id} as n from range(1200000)` } }, 'Done')
+      const { table } = await ask({ Run: { id, text: `select range + ${id} as n from range(1200000)`, effect: 'Reads' } }, 'Done')
       if (!table.result || table.rows !== 1200000) throw new Error(JSON.stringify(table))
       ids.push(table.result)
     }
-    await ask({ Run: { id: 3, text: 'select 42' } }, 'Done')
+    await ask({ Run: { id: 3, text: 'select 42', effect: 'Reads' } }, 'Done')
     for (const [i, result] of ids.entries()) {
       const span = { result, view_id: 0, row: 1199616, column: 0 }
       await ask({ Rows: { spans: [span] } }, 'Rows')
