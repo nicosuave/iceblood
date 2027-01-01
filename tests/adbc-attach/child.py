@@ -1,0 +1,786 @@
+#!/usr/bin/env python3
+"""End-to-end tests for `iceblood adbc-child` against real ADBC drivers.
+
+Usage:
+    python3 tests/adbc-attach/child.py ICEBLOOD [--drivers sqlite,postgres,flightsql,duckdb] [--slow-10m]
+"""
+import argparse
+import concurrent.futures
+import glob
+import http.client
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.ipc as ipc
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def find_libpython() -> str | None:
+    import sysconfig
+    libdir = sysconfig.get_config_var("LIBDIR") or ""
+    ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
+    if libdir and ldlib:
+        p = os.path.join(libdir, ldlib)
+        if os.path.exists(p):
+            return p
+    for pat in ["/usr/local/lib/libpython3*.so*", "/usr/lib/*/libpython3*.so*"]:
+        hits = sorted(glob.glob(pat))
+        if hits:
+            return hits[0]
+    return None
+
+
+def discover_drivers() -> dict[str, dict]:
+    found: dict[str, dict] = {}
+    try:
+        import adbc_driver_sqlite
+        found["sqlite"] = {"path": adbc_driver_sqlite._driver_path(), "entrypoint": ""}
+    except Exception:
+        pass
+    try:
+        import adbc_driver_postgresql
+        found["postgres"] = {"path": adbc_driver_postgresql._driver_path(), "entrypoint": ""}
+    except Exception:
+        pass
+    try:
+        import adbc_driver_flightsql
+        found["flightsql"] = {"path": adbc_driver_flightsql._driver_path(), "entrypoint": ""}
+    except Exception:
+        pass
+    try:
+        import _duckdb
+        found["duckdb"] = {
+            "path": _duckdb.__file__,
+            "entrypoint": "duckdb_adbc_init",
+            "ld_preload": find_libpython(),
+        }
+    except Exception:
+        pass
+    return found
+
+
+class ChildClient:
+    def __init__(
+        self,
+        binary: str,
+        driver: str,
+        options: dict[str, str],
+        entrypoint: str = "",
+        paths: list[str] | None = None,
+        token: str | None = None,
+        env_extra: dict[str, str] | None = None,
+    ):
+        self.binary = binary
+        self.token = token or secrets.token_hex(24)
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        self.proc = subprocess.Popen(
+            [binary, "adbc-child"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        cfg = {
+            "token": self.token,
+            "driver": driver,
+            "entrypoint": entrypoint,
+            "paths": paths or [],
+            "options": options,
+        }
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write((json.dumps(cfg) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+        raw_line = self.proc.stdout.readline()
+        if not raw_line:
+            err = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
+            rc = self.proc.wait(timeout=5)
+            raise RuntimeError(f"adbc-child exited {rc} without stdout handshake; stderr={err!r}")
+        self.handshake = json.loads(raw_line.decode("utf-8"))
+        self.port: int | None = self.handshake.get("port")
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
+        auth: str | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[int, dict[str, str], bytes]:
+        assert self.port is not None
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        hdrs = {}
+        if auth is None:
+            hdrs["Authorization"] = f"Bearer {self.token}"
+        elif auth != "":
+            hdrs["Authorization"] = auth
+        if method == "POST":
+            hdrs["Content-Length"] = str(len(body))
+        if headers:
+            hdrs.update(headers)
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_hdrs, data
+        finally:
+            conn.close()
+
+    def query_table(
+        self,
+        sql: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 60.0,
+    ) -> tuple[pa.Table, dict[str, str]]:
+        status, rh, data = self.request("POST", "/v1/query", sql.encode("utf-8"), headers=headers, timeout=timeout)
+        if status != 200:
+            raise RuntimeError(f"query failed HTTP {status}: {data.decode('utf-8', 'replace')}")
+        reader = ipc.open_stream(data)
+        return reader.read_all(), rh
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                if self.proc.stdin and not self.proc.stdin.closed:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
+
+def read_rss_hwm_mb(pid: int) -> float:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def assert_eq_tables(got: pa.Table, ref: pa.Table, label: str) -> None:
+    assert got.num_rows == ref.num_rows, f"{label}: rows {got.num_rows} != {ref.num_rows}"
+    assert got.num_columns == ref.num_columns, f"{label}: cols {got.num_columns} != {ref.num_columns}"
+    assert got.column_names == ref.column_names, f"{label}: names {got.column_names} != {ref.column_names}"
+    for i, name in enumerate(got.column_names):
+        g = got.column(i).to_pylist()
+        r = ref.column(i).to_pylist()
+        assert len(g) == len(r)
+        for row_idx, (gv, rv) in enumerate(zip(g, r)):
+            if isinstance(gv, float) and isinstance(rv, float) and gv != gv and rv != rv:
+                continue
+            assert gv == rv, f"{label} col {name} row {row_idx}: got {gv!r} ({type(gv)}), expected {rv!r} ({type(rv)})"
+
+
+def run_common_contract_checks(child: ChildClient, label: str) -> None:
+    # 1. GET /v1/server
+    st, _, body = child.request("GET", "/v1/server")
+    assert st == 200, f"{label}: /v1/server -> {st} {body}"
+    info = json.loads(body)
+    assert info["protocol"] == 1
+    assert info["max_streams"] == 1
+    assert info["transactions"] is False
+    assert "types" in info["features"] and "estimates" in info["features"]
+    assert "uploads" not in info["features"]
+
+    # 2. Auth rejection (missing & wrong token -> 401)
+    st_no, _, _ = child.request("GET", "/v1/server", auth="")
+    assert st_no == 401, f"{label}: missing token expected 401, got {st_no}"
+    st_bad, _, _ = child.request("GET", "/v1/server", auth="Bearer wrong-token-value")
+    assert st_bad == 401, f"{label}: wrong token expected 401, got {st_bad}"
+
+    # 3. Unknown DELETE /v1/query/unknown -> 204
+    st_del, _, _ = child.request("DELETE", "/v1/query/no_such_id")
+    assert st_del == 204, f"{label}: unknown DELETE expected 204, got {st_del}"
+
+    print(f"  [{label}] common contract & auth checks OK")
+
+
+def test_sqlite(binary: str, drv_path: str, tmp: Path, run_10m: bool) -> None:
+    print("=== Testing SQLite driver ===")
+    db_path = tmp / "test.sqlite"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE items (id INTEGER, price REAL, name TEXT, raw BLOB)")
+    con.executemany(
+        "INSERT INTO items VALUES (?, ?, ?, ?)",
+        [
+            (1, 12.5, "alpha", b"\x01\x02"),
+            (2, None, "beta", None),
+            (None, -0.25, None, b""),
+            (4, 0.0, "gamma_%", b"\xff"),
+        ],
+    )
+    con.execute('CREATE TABLE "items_special%1" (k INTEGER, v TEXT)')
+    con.execute('INSERT INTO "items_special%1" VALUES (10, "ok")')
+    con.commit()
+    con.close()
+
+    child = ChildClient(binary, drv_path, {"uri": str(db_path)})
+    try:
+        assert child.port is not None
+        assert child.handshake["vendor"] == "SQLite", child.handshake
+        assert child.handshake["catalog"] == "main", child.handshake
+        assert child.handshake["schema"] == "", child.handshake
+        run_common_contract_checks(child, "sqlite")
+
+        # Schemas: SQLite has catalog "main", no schema -> null
+        st, _, body = child.request("POST", "/v1/adbc/schemas", b"{}")
+        assert st == 200, (st, body)
+        schemas = json.loads(body)["schemas"]
+        assert ["main", None] in schemas, f"SQLite schemas unexpected: {schemas}"
+
+        # Tables
+        st, _, body = child.request("POST", "/v1/adbc/tables", json.dumps({"catalog": "main", "schema": None}).encode())
+        assert st == 200, (st, body)
+        tnames = {t["name"] for t in json.loads(body)["tables"]}
+        assert "items" in tnames and "items_special%1" in tnames, tnames
+
+        # Table schema (GetTableSchema) & missing table -> 404 42P01
+        st, _, body = child.request("POST", "/v1/adbc/table", json.dumps({"catalog": "main", "schema": None, "name": "items"}).encode())
+        assert st == 200, (st, body)
+        tbl_schema = ipc.open_stream(body).schema
+        assert tbl_schema.names == ["id", "price", "name", "raw"], tbl_schema
+
+        st_miss, _, body_miss = child.request("POST", "/v1/adbc/table", json.dumps({"catalog": "main", "schema": None, "name": "no_such_table"}).encode())
+        assert st_miss == 404, (st_miss, body_miss)
+        assert json.loads(body_miss)["error"]["sqlstate"] == "42P01", body_miss
+
+        # Compare query results against Python adbc_driver_manager + pyarrow
+        import adbc_driver_manager
+        pdb = adbc_driver_manager.AdbcDatabase(driver=drv_path, uri=str(db_path))
+        pcn = adbc_driver_manager.AdbcConnection(pdb)
+        for q_label, sql in [
+            ("all_rows", "SELECT id, price, name, raw FROM items ORDER BY id"),
+            ("empty", "SELECT id, price, name, raw FROM items WHERE 1 = 0"),
+            ("special_table", 'SELECT k, v FROM "items_special%1"'),
+        ]:
+            got, rh = child.query_table(sql)
+            assert rh.get("iceblood-streams") == "1"
+            assert rh.get("iceblood-query-id")
+            pst = adbc_driver_manager.AdbcStatement(pcn)
+            pst.set_sql_query(sql)
+            ps, _ = pst.execute_query()
+            ref = pa.RecordBatchReader._import_from_c(ps.address).read_all()
+            pst.close()
+            assert_eq_tables(got, ref, f"sqlite:{q_label}")
+        pcn.close()
+        pdb.close()
+
+        # POST /v1/schema
+        st, _, body = child.request("POST", "/v1/schema", b"SELECT id, name FROM items")
+        assert st == 200, (st, body)
+        s_reader = ipc.open_stream(body)
+        assert s_reader.schema.names == ["id", "name"]
+        assert s_reader.read_all().num_rows == 0
+
+        # Error before stream starts
+        st, _, body = child.request("POST", "/v1/query", b"SELECT * FROM definitely_missing_xyz")
+        assert st >= 400, (st, body)
+        assert "error" in json.loads(body)
+
+        # Iceblood-Column-Types conversion + exact decimal + NaN rejection
+        got_dec, _ = child.query_table(
+            "SELECT '123.45' AS d, '99.5' AS f",
+            headers={"Iceblood-Column-Types": json.dumps(["DECIMAL(10, 2)", "DOUBLE"])},
+        )
+        assert got_dec.schema.field("d").type == pa.decimal128(10, 2)
+        assert got_dec.schema.field("f").type == pa.float64()
+        assert str(got_dec.column("d")[0].as_py()) == "123.45"
+        assert got_dec.column("f")[0].as_py() == 99.5
+
+        # Trailing error mid-stream: bad DECIMAL value (NaN) on row 2 -> stream cuts short, GET /v1/query/ID explains
+        qid_bad = "sqlite_trailing_nan"
+        conn = http.client.HTTPConnection("127.0.0.1", child.port, timeout=10)
+        conn.request(
+            "POST",
+            "/v1/query",
+            body=b"SELECT '1.23' AS d UNION ALL SELECT 'NaN' AS d",
+            headers={
+                "Authorization": f"Bearer {child.token}",
+                "Iceblood-Query-Id": qid_bad,
+                "Iceblood-Column-Types": json.dumps(["DECIMAL(10, 2)"]),
+                "Content-Length": str(len(b"SELECT '1.23' AS d UNION ALL SELECT 'NaN' AS d")),
+            },
+        )
+        resp = conn.getresponse()
+        assert resp.status == 200
+        try:
+            raw = resp.read()
+            # If the server closed without final chunk, http.client raises IncompleteRead, or Arrow stream has no EOS.
+            stream_failed = False
+            try:
+                ipc.open_stream(raw).read_all()
+            except Exception:
+                stream_failed = True
+            assert stream_failed, "expected truncated stream on trailing DECIMAL NaN error"
+        except http.client.IncompleteRead:
+            pass
+        finally:
+            conn.close()
+        st_q, _, body_q = child.request("GET", f"/v1/query/{qid_bad}")
+        assert st_q == 200, (st_q, body_q)
+        qinfo = json.loads(body_q)
+        assert qinfo["state"] == "failed", qinfo
+        assert "NaN" in qinfo["error"]["message"] or "infinity" in qinfo["error"]["message"], qinfo
+        assert "d" in qinfo["error"]["message"], qinfo
+
+        # 8 concurrent SQLite scans at once
+        def run_scan(k: int) -> int:
+            tbl, _ = child.query_table(
+                f"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50000) SELECT sum(x) + {k} FROM c"
+            )
+            return tbl.column(0)[0].as_py()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(run_scan, range(8)))
+        expected_sum = 50000 * 50001 // 2
+        assert results == [expected_sum + k for k in range(8)], results
+        print("  [sqlite] 8 concurrent scans OK")
+
+        # Cancel long recursive SQLite query within 300 ms (ADBC SQLite lacks StatementCancel,
+        # so the child drops the reader at the next batch).
+        qid_cancel = "sqlite_cancel_test"
+        long_sql = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500000000) SELECT x FROM c"
+        done_ev = threading.Event()
+        cancel_err: list[str] = []
+
+        def run_long():
+            conn = http.client.HTTPConnection("127.0.0.1", child.port, timeout=15.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/query",
+                    body=long_sql.encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {child.token}",
+                        "Iceblood-Query-Id": qid_cancel,
+                        "Content-Length": str(len(long_sql)),
+                    },
+                )
+                resp = conn.getresponse()
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                cancel_err.append("long query unexpectedly completed without truncation")
+            except Exception:
+                pass
+            finally:
+                conn.close()
+                done_ev.set()
+
+        t = threading.Thread(target=run_long, daemon=True)
+        t.start()
+        time.sleep(0.15)
+        t0 = time.monotonic()
+        st_c, _, _ = child.request("DELETE", f"/v1/query/{qid_cancel}")
+        assert st_c == 204
+        assert done_ev.wait(timeout=2.0), "cancelled SQLite query did not stop"
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert not cancel_err, cancel_err
+        assert elapsed_ms < 300.0, f"SQLite cancel took {elapsed_ms:.1f} ms (limit 300 ms)"
+        print(f"  [sqlite] cancel completed in {elapsed_ms:.1f} ms OK")
+
+        # 1M rows correctness
+        t1m, _ = child.query_table(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000) SELECT x, x * 2 AS y FROM c"
+        )
+        assert t1m.num_rows == 1_000_000
+        assert t1m.column(0)[0].as_py() == 1
+        assert t1m.column(0)[999_999].as_py() == 1_000_000
+        assert t1m.column(1)[999_999].as_py() == 2_000_000
+        print("  [sqlite] 1M rows OK")
+
+        # Backpressure & peak RSS check with slow client reading 10M rows
+        if run_10m:
+            sql_10m = (
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10000000) "
+                "SELECT x, 'payload_0123456789abcdef' AS s FROM c"
+            )
+            sock = socket.create_connection(("127.0.0.1", child.port), timeout=120)
+            req = (
+                f"POST /v1/query HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{child.port}\r\n"
+                f"Authorization: Bearer {child.token}\r\n"
+                f"Content-Length: {len(sql_10m)}\r\n"
+                f"Connection: close\r\n\r\n{sql_10m}"
+            ).encode()
+            sock.sendall(req)
+            total_bytes = 0
+            reads = 0
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                reads += 1
+                if reads % 200 == 0:
+                    time.sleep(0.01)
+            sock.close()
+            peak_mb = read_rss_hwm_mb(child.proc.pid)
+            print(f"  [sqlite] 10M rows slow client: {total_bytes / 1e6:.1f} MB streamed, child peak RSS = {peak_mb:.1f} MB")
+            assert total_bytes > 200_000_000
+            assert peak_mb < 350.0, f"child peak RSS too high under backpressure: {peak_mb:.1f} MB"
+    finally:
+        child.close()
+
+
+def test_postgres(binary: str, drv_path: str) -> None:
+    print("=== Testing PostgreSQL driver ===")
+    pg_uri = os.environ.get("ADBC_TEST_PG_URI", "postgresql://postgres:pgpass@127.0.0.1:5432/postgres")
+    # Set up test table via Python driver manager
+    import adbc_driver_manager
+    pdb = adbc_driver_manager.AdbcDatabase(driver=drv_path, uri=pg_uri)
+    pcn = adbc_driver_manager.AdbcConnection(pdb)
+    pst = adbc_driver_manager.AdbcStatement(pcn)
+    pst.set_sql_query("""
+        DROP TABLE IF EXISTS adbc_child_t;
+        CREATE TABLE adbc_child_t (
+            id INT,
+            big BIGINT,
+            dec_fixed NUMERIC(12, 3),
+            dec_unbounded NUMERIC,
+            flt DOUBLE PRECISION,
+            flag BOOLEAN,
+            txt TEXT,
+            raw BYTEA,
+            d DATE,
+            ts TIMESTAMP,
+            tstz TIMESTAMPTZ,
+            j JSONB,
+            u UUID
+        );
+        INSERT INTO adbc_child_t VALUES
+            (1, 100000000000, 123456.789, 987654.321, 1.5, true, 'hello', E'\\\\xDEADBEEF', DATE '2026-12-01', TIMESTAMP '2026-12-01 10:20:30', TIMESTAMPTZ '2026-12-01 10:20:30+00', '{"a": 1}', '550e8400-e29b-41d4-a716-446655440000'),
+            (2, -42, -0.001, 'NaN'::numeric, -3.25, false, '', NULL, DATE '1999-01-01', NULL, NULL, NULL, NULL),
+            (NULL, NULL, NULL, 'Infinity'::numeric, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        ANALYZE adbc_child_t;
+    """)
+    pst.execute_update()
+    pst.close()
+
+    child = ChildClient(binary, drv_path, {"uri": pg_uri})
+    try:
+        assert child.port is not None
+        assert "PostgreSQL" in child.handshake["vendor"], child.handshake
+        assert child.handshake["catalog"] == "postgres", child.handshake
+        assert child.handshake["schema"] == "public", child.handshake
+        run_common_contract_checks(child, "postgres")
+
+        # Schemas: filtered to current PG database ("postgres"), no template0/template1
+        st, _, body = child.request("POST", "/v1/adbc/schemas", b"{}")
+        assert st == 200, (st, body)
+        schemas = json.loads(body)["schemas"]
+        assert ["postgres", "public"] in schemas, schemas
+        assert all(c == "postgres" for c, _ in schemas), f"unexpected foreign PG catalogs: {schemas}"
+
+        # Tables
+        st, _, body = child.request("POST", "/v1/adbc/tables", json.dumps({"catalog": "postgres", "schema": "public"}).encode())
+        assert st == 200, (st, body)
+        tnames = {t["name"] for t in json.loads(body)["tables"]}
+        assert "adbc_child_t" in tnames, tnames
+
+        # Table schema: NUMERIC(12,3) -> Decimal128(12,3), unbounded NUMERIC -> Float64 + iceblood:converted=true,
+        # iceblood:source metadata present, Iceblood-Estimated-Rows header present after ANALYZE!
+        st, rh, body = child.request(
+            "POST",
+            "/v1/adbc/table",
+            json.dumps({"catalog": "postgres", "schema": "public", "name": "adbc_child_t"}).encode(),
+        )
+        assert st == 200, (st, body)
+        assert rh.get("iceblood-estimated-rows") == "3", f"expected estimated rows 3, got {rh}"
+        sch = ipc.open_stream(body).schema
+        f_fixed = sch.field("dec_fixed")
+        f_unb = sch.field("dec_unbounded")
+        assert f_fixed.type == pa.decimal128(12, 3), f_fixed
+        assert f_unb.type == pa.float64(), f_unb
+        assert f_unb.metadata and f_unb.metadata.get(b"iceblood:converted") == b"true", f_unb.metadata
+        assert f_fixed.metadata and f_fixed.metadata.get(b"iceblood:source") == b"numeric", f_fixed.metadata
+        assert sch.field("j").metadata and sch.field("j").metadata.get(b"iceblood:type") == b"JSON", sch.field("j").metadata
+        assert sch.field("u").metadata and sch.field("u").metadata.get(b"iceblood:type") == b"UUID", sch.field("u").metadata
+
+        # Missing table -> 404 42P01
+        st_m, _, body_m = child.request("POST", "/v1/adbc/table", json.dumps({"catalog": "postgres", "schema": "public", "name": "no_such_pg_table"}).encode())
+        assert st_m == 404 and json.loads(body_m)["error"]["sqlstate"] == "42P01", (st_m, body_m)
+
+        # Query with Iceblood-Column-Types for NUMERIC(12,3) and DOUBLE
+        got, _ = child.query_table(
+            "SELECT id, big, dec_fixed, dec_unbounded, flt, flag, txt, raw, d, ts, tstz, j, u FROM adbc_child_t ORDER BY id NULLS LAST",
+            headers={
+                "Iceblood-Types": "sql",
+                "Iceblood-Column-Types": json.dumps([None, None, "DECIMAL(12, 3)", "DOUBLE", None, None, None, None, None, None, None, None, None]),
+            },
+        )
+        assert got.num_rows == 3
+        assert got.schema.field("dec_fixed").type == pa.decimal128(12, 3)
+        assert str(got.column("dec_fixed")[0].as_py()) == "123456.789"
+        assert str(got.column("dec_fixed")[1].as_py()) == "-0.001"
+        assert got.column("dec_fixed")[2].as_py() is None
+        assert got.schema.field("dec_unbounded").type == pa.float64()
+        assert got.column("dec_unbounded")[0].as_py() == 987654.321
+        assert got.column("dec_unbounded")[1].as_py() != got.column("dec_unbounded")[1].as_py()  # NaN
+        assert got.column("dec_unbounded")[2].as_py() == float("inf")
+
+        # Empty result set
+        empty, _ = child.query_table("SELECT id, txt FROM adbc_child_t WHERE false")
+        assert empty.num_rows == 0 and empty.column_names == ["id", "txt"]
+
+        # Cancel SELECT pg_sleep(30) within 300 ms
+        qid_pg = "pg_cancel_sleep"
+        done_ev = threading.Event()
+        def run_sleep():
+            try:
+                child.query_table("SELECT pg_sleep(30)", headers={"Iceblood-Query-Id": qid_pg}, timeout=20.0)
+            except Exception:
+                pass
+            finally:
+                done_ev.set()
+
+        t = threading.Thread(target=run_sleep, daemon=True)
+        t.start()
+        time.sleep(0.25)
+        t0 = time.monotonic()
+        st_c, _, _ = child.request("DELETE", f"/v1/query/{qid_pg}")
+        assert st_c == 204
+        assert done_ev.wait(timeout=3.0), "pg_sleep(30) cancel did not finish"
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert elapsed_ms < 300.0, f"PostgreSQL cancel took {elapsed_ms:.1f} ms (limit 300 ms)"
+        print(f"  [postgres] cancel pg_sleep(30) completed in {elapsed_ms:.1f} ms OK")
+
+        # 8 concurrent PostgreSQL queries
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(child.query_table, f"SELECT sum(i) FROM generate_series(1, 10000) AS s(i) WHERE i > {k}") for k in range(8)]
+            vals = [f.result()[0].column(0)[0].as_py() for f in futs]
+        assert len(vals) == 8 and vals[0] == 50005000
+        print("  [postgres] 8 concurrent queries OK")
+
+        # 1M rows from PostgreSQL
+        t1m, _ = child.query_table("SELECT g, g * 3 AS g3 FROM generate_series(1, 1000000) AS g")
+        assert t1m.num_rows == 1_000_000
+        assert t1m.column(0)[0].as_py() == 1 and t1m.column(1)[999_999].as_py() == 3_000_000
+        print("  [postgres] 1M rows OK")
+    finally:
+        child.close()
+        pcn.close()
+        pdb.close()
+
+
+def test_flightsql(binary: str, drv_path: str) -> None:
+    print("=== Testing Flight SQL driver (Go) against `iceblood serve --flight-listen` ===")
+    http_port = find_free_port()
+    flight_port = find_free_port()
+    srv = subprocess.Popen(
+        [
+            binary, "serve", "--no-init",
+            "--listen", f"127.0.0.1:{http_port}",
+            "--flight-listen", f"127.0.0.1:{flight_port}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # Wait for Flight port to accept TCP
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", flight_port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("iceblood serve --flight-listen did not start")
+
+        child = ChildClient(binary, drv_path, {"uri": f"grpc+tcp://127.0.0.1:{flight_port}"})
+        try:
+            assert child.port is not None
+            run_common_contract_checks(child, "flightsql")
+            tbl, _ = child.query_table("SELECT i, i * 10 AS ten, 'row_' || i::VARCHAR AS label FROM range(100) t(i)")
+            assert tbl.num_rows == 100
+            assert tbl.column(0)[99].as_py() == 99
+            assert tbl.column(1)[99].as_py() == 990
+            assert tbl.column(2)[0].as_py() == "row_0"
+            print("  [flightsql] Go driver query OK")
+        finally:
+            child.close()
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait(timeout=5)
+
+
+def test_duckdb(binary: str, drv_info: dict) -> None:
+    print("=== Testing DuckDB ADBC driver ===")
+    env_extra = {}
+    if drv_info.get("ld_preload"):
+        env_extra["LD_PRELOAD"] = drv_info["ld_preload"]
+    child = ChildClient(
+        binary,
+        drv_info["path"],
+        {"path": ":memory:"},
+        entrypoint=drv_info["entrypoint"],
+        env_extra=env_extra,
+    )
+    try:
+        assert child.port is not None
+        run_common_contract_checks(child, "duckdb")
+        tbl, _ = child.query_table("SELECT 42::BIGINT AS a, 'duck'::VARCHAR AS b, 3.5::DOUBLE AS c, [1, 2, 3] AS lst, {'k': 7} AS st")
+        assert tbl.num_rows == 1
+        assert tbl.column("a")[0].as_py() == 42
+        assert tbl.column("b")[0].as_py() == "duck"
+        assert tbl.column("c")[0].as_py() == 3.5
+        assert tbl.column("lst")[0].as_py() == [1, 2, 3]
+        assert tbl.column("st")[0].as_py() == {"k": 7}
+        # Test Map type!
+        tbl_m, _ = child.query_table("SELECT MAP {'a': 1, 'b': 2} AS m")
+        assert tbl_m.num_rows == 1
+        assert dict(tbl_m.column("m")[0].as_py()) == {"a": 1, "b": 2}
+        print("  [duckdb] DuckDB ADBC query (nested + Map) OK")
+    finally:
+        child.close()
+
+
+def test_lifecycle_and_security(binary: str, sqlite_drv: str, tmp: Path) -> None:
+    print("=== Testing lifecycle, manifests, crash, stdin EOF, secrets ===")
+
+    # 1. Driver not found -> names driver, searched dirs, and `dbc install NAME`
+    c_miss = ChildClient(binary, "nonexistent_driver_xyz", {}, paths=[str(tmp / "custom_dir")])
+    assert "error" in c_miss.handshake, c_miss.handshake
+    msg = c_miss.handshake["error"]["message"]
+    assert "nonexistent_driver_xyz" in msg
+    assert str(tmp / "custom_dir") in msg
+    assert "dbc install nonexistent_driver_xyz" in msg
+    assert c_miss.proc.wait(timeout=5) == 1
+    print("  [lifecycle] driver-not-found message OK")
+
+    # 2. Manifest lookup in ADBC_DRIVER_PATH
+    mdir = tmp / "manifests"
+    mdir.mkdir()
+    (mdir / "my_sqlite.toml").write_text(
+        f'manifest_version = 1\n[Driver]\nshared = "{sqlite_drv}"\n'
+    )
+    c_man = ChildClient(binary, "my_sqlite", {"uri": ":memory:"}, env_extra={"ADBC_DRIVER_PATH": str(mdir)})
+    try:
+        assert c_man.port is not None
+        tbl, _ = c_man.query_table("SELECT 7 AS seven")
+        assert tbl.column(0)[0].as_py() == 7
+        print("  [lifecycle] ADBC_DRIVER_PATH manifest lookup OK")
+    finally:
+        c_man.close()
+
+    # 3. Secret redaction: driver error with secret value must redact secret to ***
+    secret_pw = "UltraSecretPassword98765"
+    c_sec = ChildClient(
+        binary,
+        sqlite_drv,
+        {"uri": ":memory:", "password": secret_pw},
+    )
+    # SQLite rejects unknown option "password" -> error must NOT leak secret_pw
+    if "error" in c_sec.handshake:
+        raw_out = json.dumps(c_sec.handshake)
+        stderr_txt = c_sec.proc.stderr.read().decode("utf-8", "replace") if c_sec.proc.stderr else ""
+        assert secret_pw not in raw_out and secret_pw not in stderr_txt
+        c_sec.proc.wait(timeout=5)
+    else:
+        c_sec.close()
+    print("  [lifecycle] secret redaction OK")
+
+    # 4. Stdin closed ends the child while a query is running
+    c_eof = ChildClient(binary, sqlite_drv, {"uri": ":memory:"})
+    long_sql = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500000000) SELECT sum(x) FROM c"
+    t = threading.Thread(target=lambda: _swallow(lambda: c_eof.query_table(long_sql, timeout=10.0)), daemon=True)
+    t.start()
+    time.sleep(0.15)
+    assert c_eof.proc.stdin is not None
+    c_eof.proc.stdin.close()
+    rc = c_eof.proc.wait(timeout=3)
+    assert rc == 0, f"expected clean exit 0 on stdin EOF, got {rc}"
+    print("  [lifecycle] stdin EOF exits running child cleanly OK")
+
+    # 5. Child killed with SIGSEGV is seen as error by client and leaves no process
+    c_crash = ChildClient(binary, sqlite_drv, {"uri": ":memory:"})
+    crash_err: list[Exception] = []
+    def run_for_crash():
+        try:
+            c_crash.query_table(long_sql, timeout=10.0)
+        except Exception as e:
+            crash_err.append(e)
+
+    t2 = threading.Thread(target=run_for_crash, daemon=True)
+    t2.start()
+    time.sleep(0.15)
+    c_crash.proc.send_signal(signal.SIGSEGV)
+    rc_crash = c_crash.proc.wait(timeout=5)
+    t2.join(timeout=5)
+    assert rc_crash == -signal.SIGSEGV or rc_crash == 128 + signal.SIGSEGV, f"unexpected crash rc={rc_crash}"
+    assert len(crash_err) == 1, "client did not observe error when child died with SIGSEGV"
+    assert c_crash.proc.poll() is not None
+    print("  [lifecycle] SIGSEGV crash handling OK")
+
+
+def _swallow(fn):
+    try:
+        fn()
+    except Exception:
+        pass
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("iceblood", help="Path to iceblood binary")
+    ap.add_argument("--drivers", default="", help="Comma-separated subset: sqlite,postgres,flightsql,duckdb")
+    ap.add_argument("--slow-10m", action="store_true", help="Include 10M-row slow-client backpressure RSS test")
+    args = ap.parse_args()
+
+    binary = os.path.abspath(args.iceblood)
+    discovered = discover_drivers()
+    wanted = [d.strip() for d in args.drivers.split(",") if d.strip()] if args.drivers else list(discovered.keys())
+    if not wanted:
+        sys.exit("No ADBC drivers discovered in environment")
+
+    print(f"Discovered drivers: {list(discovered.keys())}; running: {wanted}")
+    tmp = Path(tempfile.mkdtemp(prefix="adbc-child-test-"))
+    try:
+        if "sqlite" in wanted and "sqlite" in discovered:
+            test_sqlite(binary, discovered["sqlite"]["path"], tmp, run_10m=args.slow_10m)
+            test_lifecycle_and_security(binary, discovered["sqlite"]["path"], tmp)
+        if "postgres" in wanted and "postgres" in discovered:
+            test_postgres(binary, discovered["postgres"]["path"])
+        if "flightsql" in wanted and "flightsql" in discovered:
+            test_flightsql(binary, discovered["flightsql"]["path"])
+        if "duckdb" in wanted and "duckdb" in discovered:
+            test_duckdb(binary, discovered["duckdb"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("ALL ADBC CHILD TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
