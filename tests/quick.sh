@@ -56,6 +56,7 @@ server/auth.py
 attach-server/run.py
 attach-server/shapes.py
 attach-server/writes.py
+adbc-attach/attach.py --quick
 server/flight.py
 server/three_ways.py 1 2
 server/access.py
