@@ -285,7 +285,7 @@ async function open() {
   const own = notebooks.find((n) => n.slug === document.documentElement.dataset.notebook)
   const notebook = own?.file ?? first
   const given = linked()
-  const text = given ?? load(notebook, 'text')
+  const text = given ?? load(own?.slug ? `./${own.slug}/notebook.sql` : notebook, 'text')
   const env = {
     ...surface.imports(controls(access, () => api.memory.buffer, send)),
     notebook_editor: editing(canvas, editor, bytesAt, insert, send),

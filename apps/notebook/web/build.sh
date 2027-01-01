@@ -26,7 +26,7 @@ cp "$repo"/apps/notebook/workspace/{workspace.blood,package.lock} "$work/window/
   blood build apps/notebook --release --emit cdylib --target wasm32-unknown-unknown -o "$work/window.wasm"
 )
 
-cp "$web"/js/* "$repo"/apps/web/js/{errors,host,session}.js "$web"/notebooks/*.sql "$web/sample.json" "$out/"
+cp "$web"/js/* "$repo"/apps/web/js/{errors,host,session}.js "$web/sample.json" "$out/"
 gzip -9nc "$ICEBLOOD_WASM" > "$out/iceblood.wasm.gz"   # engine.js unpacks it
 rm -f "$out/iceblood.wasm"
 mv "$work/window.wasm" "$out/"
@@ -62,6 +62,7 @@ page() {
   if [ "$name.sql" = "$first" ]; then slug=; else
     t=$(replacement "$(html "$title")"); d=$(replacement "$(html "$about")")
     mkdir -p "$out/$slug"
+    cp "$file" "$out/$slug/notebook.sql"   # Cloudflare redirects an address with a comma or an apostrophe to itself, forever
     sed -e "s|<html lang=\"en\">|<html lang=\"en\" data-notebook=\"$slug\">|" -e "s|<title>.*</title>|<title>$t · iceblood</title>|" \
       -e "s|\(<meta name=\"description\" content=\"\)[^\"]*|\1$d|" -e "s|\(<meta property=\"og:title\" content=\"\)[^\"]*|\1$t|" \
       -e "s|\(<meta property=\"og:description\" content=\"\)[^\"]*|\1$d|" -e "s|https://iceblood.org/demo/|&$slug/|g" \
@@ -70,6 +71,7 @@ page() {
   printf '{"slug":"%s","title":"%s","file":"%s","description":"%s"}' "$slug" "$(json "$title")" "$(json "$name.sql")" "$(json "$about")"
 }
 {
+  cp "$web/notebooks/$first" "$out/"
   printf '['; page "$web/notebooks/$first"
   for file in "$web"/notebooks/*.sql; do
     [ "$(basename "$file")" = "$first" ] || { printf ',\n'; page "$file"; }
