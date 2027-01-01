@@ -91,10 +91,14 @@ priv fn approx_order(p: Pipe, d: ScanDraft, end: exec.Finish) -> Option<(vector.
     .None
 }
 
-/// Whether not all rows of its table come out of `p`. Those that an index found might then all be missing.
-priv fn is_filtered(p: Pipe, d: ScanDraft) -> bool {
+/// Whether `e` asks only that the vector in column `id` isn't null. No index names a row without one, so this is no filter of its rows,
+/// and near a null distance is answered as [[find_near]] says.
+priv fn wants_vector(e: exec.Ex, id: u64) -> bool { e.op == .Not && e.args[0].op == .IsNull && e.args[0].args[0].op == .Col && e.args[0].args[0].v.to_u64() == id }
+
+/// Whether not all rows of its table that have a vector in column `id` come out of `p`. Those that an index found might then all be missing.
+priv fn is_filtered(p: Pipe, d: ScanDraft, id: u64) -> bool {
     let s: view scan.ScanSpec = d.spec
-    s.ranges.len() + s.members.len() + s.sieves.len() + s.either.len() + s.search.len() + s.inside.len() + s.inner.len() > 0 || s.columns.any(|c: scan.Column| -> bool { c.one_of.len() > 0 || c.within.len() > 0 || c.only_null }) || p.steps.any(|s: exec.Step| -> bool { s is .Filter { .. } })
+    s.ranges.len() + s.members.len() + s.sieves.len() + s.either.len() + s.search.len() + s.inside.len() + s.inner.len() > 0 || s.columns.any(|c: scan.Column| -> bool { c.one_of.len() > 0 || c.within.len() > 0 || c.only_null }) || p.steps.any(|s: exec.Step| -> bool { s is .Filter { all } && !all.all(|e: exec.Ex| -> bool { wants_vector(e, id) }) })
 }
 
 /// Where a query wants more rows than this, looking at all of them is as good.
@@ -106,7 +110,8 @@ priv fn near_data(mut r: Runner, p: Pipe, end: exec.Finish) -> Option<Pipe> {
     if !d.types.any(|t: exec.Type| -> bool { t is .Nested(_) }) { return .None }
     let out: Pipe = p.clone()
     let u: ScanDraft = d.clone()
-    let approx: Option<(vector.Query, scan.Nearest)> = if is_filtered(p, d) { .None } else { approx_order(p, d, end) }
+    let approx: Option<(vector.Query, scan.Nearest)> = approx_order(p, d, end)
+    if approx is .Some((_, want)) && is_filtered(p, d, d.ids[want.col]) { approx = .None }
     let any: bool = false
     for c in 0..d.ids.len() {
         if !(d.types[c] is .Nested(_)) || !d.spec.columns[c].output || ends_with(end, d.ids[c]) { continue }
@@ -152,15 +157,17 @@ priv fn near_data(mut r: Runner, p: Pipe, end: exec.Finish) -> Option<Pipe> {
     .Some(move out)
 }
 
-/// The steps of `p` that decide which of its rows come out, and the columns those read.
-priv fn deciding(p: Pipe) -> (Vec<exec.Step>, Vec<u64>) {
+/// The steps of `p` that decide which of its rows with a vector in column `vectors` come out, and the columns those read.
+priv fn deciding(p: Pipe, vectors: u64) -> (Vec<exec.Step>, Vec<u64>) {
     let read: Vec<u64> = []
     let steps: Vec<exec.Step> = []
     for i in 0..p.steps.len() {
         match p.steps[p.steps.len() - 1 - i] {
             .Filter { all } => {
-                for e in all { want_ids(mut read, e.column_list()) }
-                steps.push(.Filter { all: all.clone() })
+                let some: Vec<exec.Ex> = [e.clone() for e in all if !wants_vector(e, vectors)]
+                if some.len() == 0 { continue }
+                for e in some { want_ids(mut read, e.column_list()) }
+                steps.push(.Filter { all: move some })
             }
             .Compute { items } => {
                 let some: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if read.contains(id)]
@@ -177,17 +184,20 @@ priv fn deciding(p: Pipe) -> (Vec<exec.Step>, Vec<u64>) {
 
 /// `p`, which ends with the rows nearest to a vector, without its filters and over only the rows that pass them,
 /// with how many those are. An index can then choose among these, which it couldn't do for the filters
-/// themselves. `.None` where no index would, or where the filters are about the vectors too.
+/// themselves. `.None` where no index would, or where the filters are about the vectors too. That there is one may be asked: rows
+/// without one are let through to the index, which doesn't name them, and the question stays for the files that it doesn't cover.
 /// Filtering first is what ACORN and Lance call prefiltering.
 priv fn prefiltered(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Pool) -> Option<(Pipe, u64)>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let .Scan(d) = p.source else { return .None }
-    if d.spec.only is .Some(_) || !is_filtered(p, d) { return .None }
+    if d.spec.only is .Some(_) { return .None }
     let .Some((q, want)) = approx_order(p, d, end) else { return .None }
+    let id: u64 = d.ids[want.col]
+    if !is_filtered(p, d, id) { return .None }
     if !scan.has_vector_index(r.tables[d.table].table, d.spec.columns[want.col].field_id, q) { return .None }
-    let (steps, read) = deciding(p)
-    if read.contains(d.ids[want.col]) { return .None }
+    let (steps, read) = deciding(p, id)
+    if read.contains(id) { return .None }
 
     let thin: ScanDraft = d.clone()
     for c in 0..thin.ids.len() { thin.spec.columns[c].output = read.contains(thin.ids[c]) }
@@ -216,7 +226,16 @@ priv fn prefiltered(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Poo
     u.spec.fields = []
     u.spec.search = []
     u.shown = []
-    let out = Pipe { source: .One, steps: [s.clone() for s in p.steps if s is .Compute { .. }] }
+    let out = Pipe { source: .One, steps: [] }
+    for s in p.steps {
+        match s {
+            .Filter { all } => {
+                let some: Vec<exec.Ex> = [e.clone() for e in all if wants_vector(e, id)]
+                if some.len() > 0 { out.steps.push(.Filter { all: move some }) }
+            }
+            _ => out.steps.push(s.clone()),
+        }
+    }
     let later: Vec<u64> = []
     for s in out.steps { if s is .Compute { items } { for (_, e) in items { want_ids(mut later, e.column_list()) } } }
     for c in 0..u.ids.len() {

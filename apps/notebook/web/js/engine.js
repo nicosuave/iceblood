@@ -1,6 +1,9 @@
-// The engine behind the notebook's page: one session, which answers the window's questions in the order they came.
+// The engine behind the notebook's page. While a query waits for the network, others go on: see session.js.
 import { FILES } from './host.js'
 import { Session } from './session.js'
+
+// How many queries go at once. Pages are seldom seen with more cells, and each may want 6 connections.
+const LANES = 4
 
 let session
 
@@ -41,10 +44,13 @@ const work = {
     await attach().catch((e) => console.error(e))
     for (const file of files) session.addFile(...file)
     for (const sql of setup) await session.query(sql).catch((e) => console.error(e))
-    session.attend((bytes) => postMessage({ said: bytes }, [bytes.buffer]))
+    session.attend((bytes) => postMessage({ said: bytes }, [bytes.buffer]), LANES)
   },
   add: ({ file }) => session.addFile(...file),
-  ask: ({ json }) => session.ask(json),
+  async ask({ json, run }) {
+    await session.ask(json)
+    if (run) postMessage({ over: run })
+  },
 }
 
 onmessage = async ({ data }) => {

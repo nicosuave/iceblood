@@ -33,7 +33,10 @@ function lend(bytes, body) {
   return r
 }
 
-// The engine. One that is to stop, or that stopped by itself, is replaced by a new one, as a query can't be interrupted.
+// How long a query that is to stop may take for it, in ms. The engine hears of it only when it waits for the network.
+const PATIENCE = 500
+
+// The engine. One that doesn't stop a query soon, or that stopped by itself, is replaced by a new one.
 const engine = {
   setup: [],
   files: [],
@@ -42,7 +45,8 @@ const engine = {
   waiting: [],
   ready: false,
   tried: 0,
-  since: 0,
+  since: new Map(), // by the number of a run, when it began
+  stopping: new Map(), // and who ends the engine if it doesn't stop
 
   start() {
     this.ready = false
@@ -50,10 +54,11 @@ const engine = {
     w.onmessage = ({ data }) => {
       if (w !== this.worker) return
       if (data.module) this.module = data.module
+      else if (data.over) this.over(data.over)
       else if (data.said) {
         if (!this.ready) for (const file of this.files.slice(this.sent)) w.postMessage({ op: 'add', file })
         this.ready = true
-        for (const json of this.waiting.splice(0)) w.postMessage({ op: 'ask', json })
+        for (const ask of this.waiting.splice(0)) w.postMessage({ op: 'ask', ...ask })
         lend(data.said, (at, n) => api.notebook_hear(page, at, n, now()))
         if (!data.said.length) return
         this.tried = 0
@@ -66,18 +71,34 @@ const engine = {
     w.postMessage({ op: 'open', module: this.module, setup: this.setup, files: this.files })
   },
 
-  // Answers for the engine, as one that is stopped can't.
   stop(id) {
-    const said = encoder.encode(JSON.stringify({ Failed: { id, line: 0, column: 0, what: 'interrupted', us: Math.round((performance.now() - this.since) * 1000) } }))
-    const message = new Uint8Array([...encoder.encode(`${said.length} 0\n`), ...said])
-    lend(message, (at, n) => api.notebook_hear(page, at, n, now()))
-    this.replace()
+    if (!this.since.has(id) || this.stopping.has(id)) return
+    this.stopping.set(id, setTimeout(() => this.end(), PATIENCE))
+    if (!this.ready) return this.end()
+    this.worker.postMessage({ op: 'ask', json: JSON.stringify({ Stop: { id } }) })
   },
 
-  replace() {
+  over(id) {
+    clearTimeout(this.stopping.get(id))
+    this.stopping.delete(id)
+    this.since.delete(id)
+  },
+
+  // Answers for the engine, which computes and hears nothing. What else it ran starts again with the next one.
+  end() {
+    for (const id of this.stopping.keys()) {
+      const said = encoder.encode(JSON.stringify({ Failed: { id, line: 0, column: 0, what: 'interrupted', us: Math.round((performance.now() - this.since.get(id)) * 1000) } }))
+      const message = new Uint8Array([...encoder.encode(`${said.length} 0\n`), ...said])
+      lend(message, (at, n) => api.notebook_hear(page, at, n, now()))
+    }
+    this.replace(true)
+  },
+
+  replace(again = false) {
     this.worker.terminate()
     this.waiting = []
-    api.notebook_died(page)
+    for (const id of [...this.since.keys()]) this.over(id)
+    api.notebook_died(page, again)
     if (++this.tried > 3) return this.wrong('it stops again and again')
     this.start()
     draw.soon()
@@ -100,10 +121,11 @@ const engine = {
 
   ask(json) {
     // The window may ask in the middle of a call into it, which has to be over before it hears more.
-    if (json.startsWith('{"Run"')) this.since = performance.now()
+    const run = json.startsWith('{"Run"') ? JSON.parse(json).Run.id : 0
+    if (run) this.since.set(run, performance.now())
     if (json.startsWith('{"Stop"')) queueMicrotask(() => this.stop(JSON.parse(json).Stop.id))
-    else if (this.ready) this.worker.postMessage({ op: 'ask', json })
-    else this.waiting.push(json)
+    else if (this.ready) this.worker.postMessage({ op: 'ask', json, run })
+    else this.waiting.push({ json, run })
   },
 }
 
