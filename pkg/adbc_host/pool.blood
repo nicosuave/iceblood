@@ -239,6 +239,7 @@ pub struct Host {
     pub meta: DriverMeta
     pub is_postgres: bool
     pub is_sqlite: bool
+    pub is_duckdb: bool
     pub secrets: Vec<str>
     priv pool: std.sync.Mutex<PoolState>
     priv queries: std.sync.Mutex<QueryRegistry>
@@ -317,6 +318,7 @@ pub fn open_host(config: StartupConfig) -> std.sync.Shared<Host> needs { std.sys
         meta: meta,
         is_postgres: is_pg,
         is_sqlite: is_sq,
+        is_duckdb: low_vendor.contains("duckdb"),
         secrets: move secrets,
         pool: std.sync.Mutex.new<PoolState>(PoolState { idle: [conn0], created: 1, closed: false, waiters: .None }),
         queries: std.sync.Mutex.new<QueryRegistry>(QueryRegistry {}),
@@ -898,7 +900,7 @@ pub fn Host.list_schemas(h: Host) -> Vec<(Option<str>, Option<str>)> needs { std
     defer h.release_conn(conn, ok)
 
     let only_cat: Option<str> = if h.is_postgres && h.meta.catalog.len() > 0 { .Some(h.meta.catalog.clone()) } else { .None }
-    let cat_pat: u64 = if only_cat is .Some(c) { alloc_cstr(escape_like_pattern(c))? } else { 0 }
+    let cat_pat: u64 = alloc_name_filter(only_cat)?
     defer free_mem(cat_pat)
     let stream_ptr: u64 = alloc_zeroed(ARROW_STREAM_BYTES)?
     defer free_mem(stream_ptr)
@@ -924,9 +926,9 @@ pub fn Host.list_tables(h: Host, catalog: Option<str>, schema: Option<str>) -> V
 
     let want_cat: Option<str> = opt_level(catalog)
     let want_sch: Option<str> = opt_level(schema)
-    let cat_pat: u64 = if want_cat is .Some(c) { alloc_cstr(escape_like_pattern(c))? } else { 0 }
+    let cat_pat: u64 = alloc_name_filter(want_cat)?
     defer free_mem(cat_pat)
-    let sch_pat: u64 = if want_sch is .Some(s) { alloc_cstr(escape_like_pattern(s))? } else { 0 }
+    let sch_pat: u64 = alloc_name_filter(want_sch)?
     defer free_mem(sch_pat)
     let stream_ptr: u64 = alloc_zeroed(ARROW_STREAM_BYTES)?
     defer free_mem(stream_ptr)
@@ -1213,23 +1215,20 @@ priv fn fetch_table_row_estimate(
     let out: Option<u64> = if in_time {
         done.with_mutex(|mut r: StatsResult| -> Option<u64> { r.rows })
     } else {
-        // Cancel the in-flight GetStatistics connection if driver supports ConnectionCancel.
-        let cn: u64 = done.with_mutex(|mut r: StatsResult| -> u64 {
-            r.timed_out = true
-            r.conn
-        })
-        if cn != 0 {
-            host_sh.with(|h: Host| {
+        // Cancel the GetStatistics in flight. The worker takes its connection back under this lock before it releases it, so
+        // the lock is held for as long as the driver uses the handle.
+        host_sh.with(|h: Host| {
+            done.with_mutex(|mut r: StatsResult| {
+                r.timed_out = true
                 let fn_cc: u64 = h.drv.slot(SLOT_CONN_CANCEL)
-                if fn_cc != 0 {
-                    if (try alloc_error(h.drv.is_1_1)).ok() is .Some(ep) {
-                        let _ = Driver.on1(fn_cc, cn, ep)
-                        release_adbc_error(ep)
-                        free_mem(ep)
-                    }
+                if r.conn == 0 || fn_cc == 0 { return }
+                if (try alloc_error(h.drv.is_1_1)).ok() is .Some(ep) {
+                    let _ = Driver.on1(fn_cc, r.conn, ep)
+                    release_adbc_error(ep)
+                    free_mem(ep)
                 }
             })
-        }
+        })
         .None
     }
     done.release_mutex()
@@ -1244,9 +1243,9 @@ priv fn run_stats_job(move j: StatsJob) needs { std.sys.Clock, C, Driver, std.Un
         if fn_st == 0 { return .None }
         let conn: u64 = (try h.acquire_conn()).ok() ?? return .None
         done.with_mutex(|mut r: StatsResult| { r.conn = conn })
-        let c_cat: u64 = if catalog is .Some(c) { (try alloc_cstr(escape_like_pattern(c))).ok() ?? 0 } else { 0 }
-        let c_sch: u64 = if schema is .Some(s) { (try alloc_cstr(escape_like_pattern(s))).ok() ?? 0 } else { 0 }
-        let c_tbl: u64 = (try alloc_cstr(escape_like_pattern(table))).ok() ?? 0
+        let c_cat: u64 = (try alloc_name_filter(catalog)).ok() ?? 0
+        let c_sch: u64 = (try alloc_name_filter(schema)).ok() ?? 0
+        let c_tbl: u64 = (try alloc_name_filter(.Some(table.clone()))).ok() ?? 0
         let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? 0
         let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? 0
         let stats_ok: bool = false
@@ -1282,184 +1281,61 @@ priv fn run_stats_job(move j: StatsJob) needs { std.sys.Clock, C, Driver, std.Un
     release_host(move host)
 }
 
-/// Whether the bare word `word` can make a statement that begins with `first` change something: `SELECT .. INTO`,
-/// writes inside WITH, and EXPLAIN ANALYZE, which runs what it explains (DESCRIBE is a synonym of EXPLAIN in MySQL).
-/// The engine refuses the same words in `adbc_query` (pkg/engine/adbc_catalog.blood).
-priv fn writes_after(first: str, word: str) -> bool {
-    if word == "INTO" { return true }
-    if first == "WITH" { return word is "INSERT" | "UPDATE" | "DELETE" | "MERGE" }
-    if first is "EXPLAIN" | "DESCRIBE" | "DESC" { return word is "ANALYZE" | "ANALYSE" }
-    false
-}
-
-/// Checks whether `sql` is safe to execute when inferring a schema without `StatementExecuteSchema`.
-/// Allows only single statements starting (after whitespace, `--` / nested `/* */` comments, and
-/// opening `(`) with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`, `DESC`, or `EXPLAIN`,
-/// without an unquoted word that [[writes_after]] names.
-pub fn is_read_only_schema_sql(sql: str) -> bool {
-    let n: u64 = sql.len()
-    let i: u64 = skip_sql_ws_and_comments(sql, 0) ?? return false
-    while i < n && sql.byte(i) == '(' {
-        i = skip_sql_ws_and_comments(sql, i + 1) ?? return false
+/// Runs `sql` on `conn` without reading rows.
+priv fn run_command(drv: LoadedDriver, conn: u64, sql: str, secrets: [str]) needs { C, Driver, std.Unsafe } fails { HostError } {
+    let fn_new: u64 = drv.slot(SLOT_STMT_NEW)
+    let fn_sql: u64 = drv.slot(SLOT_STMT_SET_SQL_QUERY)
+    let fn_exec: u64 = drv.slot(SLOT_STMT_EXECUTE_QUERY)
+    let fn_rel: u64 = drv.slot(SLOT_STMT_RELEASE)
+    if fn_new == 0 || fn_sql == 0 || fn_exec == 0 || fn_rel == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks statement functions") }
+    let stmt: u64 = alloc_zeroed(HANDLE_BYTES)?
+    defer free_mem(stmt)
+    let err_ptr: u64 = alloc_error(drv.is_1_1)?
+    defer free_mem(err_ptr)
+    let text: u64 = alloc_cstr(sql)?
+    defer free_mem(text)
+    let c1: u8 = Driver.on2(fn_new, conn, stmt, err_ptr)
+    if c1 != STATUS_OK { fail take_adbc_error(err_ptr, c1, "StatementNew failed", secrets) }
+    defer {
+        reset_error(err_ptr, drv.is_1_1)
+        let _ = Driver.on1(fn_rel, stmt, err_ptr)
+        release_adbc_error(err_ptr)
     }
-    if i >= n || !is_sql_ident_start(sql.byte(i)) { return false }
-    let wstart: u64 = i
-    while i < n && is_sql_ident_char(sql.byte(i)) { i += 1 }
-    let first: str = ascii_upper(sql[wstart..i])
-    let allowed: bool = first is "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN"
-    if !allowed { return false }
-
-    let saw_semi: bool = false
-    while i < n {
-        let next_i: u64 = skip_sql_ws_and_comments(sql, i) ?? return false
-        i = next_i
-        if i >= n { break }
-        let b: u8 = sql.byte(i)
-        if saw_semi { return false }
-        if b == ';' {
-            saw_semi = true
-            i += 1
-            continue
-        }
-        if b == '\'' || b == '"' || b == '`' {
-            i = skip_sql_quoted(sql, i, b, false) ?? return false
-            continue
-        }
-        if (b == 'E' || b == 'e') && i + 1 < n && sql.byte(i + 1) == '\'' {
-            i = skip_sql_quoted(sql, i + 1, '\'', true) ?? return false
-            continue
-        }
-        if b == '$' {
-            if try_skip_dollar_quoted(sql, i) is .Some(end_i) {
-                i = end_i
-                continue
-            }
-            if is_dollar_tag_start(sql, i) { return false }
-            i += 1
-            continue
-        }
-        if is_sql_ident_start(b) {
-            let ws: u64 = i
-            while i < n && is_sql_ident_char(sql.byte(i)) { i += 1 }
-            if writes_after(first, ascii_upper(sql[ws..i])) { return false }
-            continue
-        }
-        i += 1
-    }
-    true
+    let c2: u8 = Driver.on2(fn_sql, stmt, text, err_ptr)
+    if c2 != STATUS_OK { fail take_adbc_error(err_ptr, c2, "StatementSetSqlQuery failed", secrets) }
+    let c3: u8 = Driver.execute_query(fn_exec, stmt, 0, 0, err_ptr)
+    if c3 != STATUS_OK { fail take_adbc_error(err_ptr, c3, "$sql failed", secrets) }
 }
 
-priv fn is_sql_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11 || b == 12
+/// Has the database refuse writes of the next statement on `conn`, where it is known how. A transaction and not a setting of
+/// the session, which a connection pooler would pass on to other clients. SQLite's setting belongs to this process alone.
+pub fn Host.begin_reading(h: Host, conn: u64) needs { C, Driver, std.Unsafe } fails { HostError } {
+    let sql: str = if h.is_postgres { "BEGIN READ ONLY" } else if h.is_duckdb { "BEGIN TRANSACTION READ ONLY" } else if h.is_sqlite { "PRAGMA query_only = ON" } else { return }
+    run_command(h.drv, conn, sql, h.secrets)?
 }
 
-priv fn is_sql_ident_start(b: u8) -> bool {
-    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
-}
-
-priv fn is_sql_ident_char(b: u8) -> bool {
-    is_sql_ident_start(b) || (b >= '0' && b <= '9') || b == '$'
-}
-
-/// Skips whitespace, `--` line comments, and nested `/* ... */` block comments.
-/// Returns `.None` on an unclosed block comment.
-priv fn skip_sql_ws_and_comments(sql: str, from: u64) -> Option<u64> {
-    let n: u64 = sql.len()
-    let i: u64 = from
-    while i < n {
-        let b: u8 = sql.byte(i)
-        if is_sql_ws(b) {
-            i += 1
-            continue
-        }
-        if b == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
-            i += 2
-            while i < n && sql.byte(i) != '\n' { i += 1 }
-            continue
-        }
-        if b == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
-            let depth: u64 = 1
-            i += 2
-            while i < n && depth > 0 {
-                if sql.byte(i) == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
-                    depth += 1
-                    i += 2
-                } else if sql.byte(i) == '*' && i + 1 < n && sql.byte(i + 1) == '/' {
-                    depth -= 1
-                    i += 2
-                } else {
-                    i += 1
-                }
-            }
-            if depth != 0 { return .None }
-            continue
-        }
-        break
-    }
-    .Some(i)
-}
-
-priv fn skip_sql_quoted(sql: str, start: u64, quote: u8, allow_backslash: bool) -> Option<u64> {
-    let n: u64 = sql.len()
-    let i: u64 = start + 1
-    while i < n {
-        let b: u8 = sql.byte(i)
-        if allow_backslash && b == '\\' && i + 1 < n {
-            i += 2
-            continue
-        }
-        if b == quote {
-            if i + 1 < n && sql.byte(i + 1) == quote {
-                i += 2
-                continue
-            }
-            return .Some(i + 1)
-        }
-        i += 1
-    }
-    .None
-}
-
-priv fn is_dollar_tag_start(sql: str, start: u64) -> bool {
-    let n: u64 = sql.len()
-    if start + 1 >= n || sql.byte(start) != '$' { return false }
-    let i: u64 = start + 1
-    if sql.byte(i) == '$' { return true }
-    if !is_sql_ident_start(sql.byte(i)) { return false }
-    while i < n && (is_sql_ident_start(sql.byte(i)) || (sql.byte(i) >= '0' && sql.byte(i) <= '9')) { i += 1 }
-    i < n && sql.byte(i) == '$'
-}
-
-priv fn try_skip_dollar_quoted(sql: str, start: u64) -> Option<u64> {
-    if !is_dollar_tag_start(sql, start) { return .None }
-    let n: u64 = sql.len()
-    let i: u64 = start + 1
-    while i < n && sql.byte(i) != '$' { i += 1 }
-    let tag_end: u64 = i + 1
-    let tag: str = sql[start..tag_end]
-    let pos: u64 = tag_end
-    while pos + tag.len() <= n {
-        if sql[pos..pos + tag.len()] == tag { return .Some(pos + tag.len()) }
-        pos += 1
-    }
-    .None
+/// Ends what [[Host.begin_reading]] began. Returns whether the connection can be used again.
+pub fn Host.end_reading(h: Host, conn: u64) -> bool needs { C, Driver, std.Unsafe } {
+    if !(h.is_postgres || h.is_duckdb) { return true }
+    (try run_command(h.drv, conn, "ROLLBACK", h.secrets)).is_ok()
 }
 
 /// `POST /v1/schema`: returns the Arrow IPC schema stream for `sql`.
 /// Uses `StatementExecuteSchema` (1.1), falling back to `StatementExecuteQuery` + `get_schema`
-/// without reading rows only when `sql` passes `is_read_only_schema_sql`.
+/// without reading rows only when `sql` passes [[sqlwire.why_not_reading]].
 pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: bool) -> Vec<u8> needs { std.sys.Clock, C, Driver, std.Unsafe } fails { HostError } {
     let fn_snew: u64 = h.drv.slot(SLOT_STMT_NEW)
     let fn_ssql: u64 = h.drv.slot(SLOT_STMT_SET_SQL_QUERY)
     let fn_srel: u64 = h.drv.slot(SLOT_STMT_RELEASE)
     if fn_snew == 0 || fn_ssql == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks StatementNew or StatementSetSqlQuery") }
     let fn_ex_schema: u64 = h.drv.slot(SLOT_STMT_EXECUTE_SCHEMA)
-    if fn_ex_schema == 0 && !is_read_only_schema_sql(sql) {
+    if fn_ex_schema == 0 && sqlwire.why_not_reading(sql) is .Some(_) {
         fail HostError.new(501, "0A000", "refusing to infer schema for non-read-only SQL because driver does not support StatementExecuteSchema")
     }
     let conn: u64 = h.acquire_conn()?
     let ok: bool = false
-    defer h.release_conn(conn, ok)
+    defer h.release_conn(conn, ok && h.end_reading(conn))
+    h.begin_reading(conn)?
 
     let stmt: u64 = alloc_zeroed(HANDLE_BYTES)?
     defer free_mem(stmt)
@@ -1500,7 +1376,7 @@ pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: 
     }
 
     if !got_schema {
-        if !is_read_only_schema_sql(sql) {
+        if sqlwire.why_not_reading(sql) is .Some(_) {
             fail HostError.new(501, "0A000", "refusing to infer schema for non-read-only SQL because driver does not support StatementExecuteSchema")
         }
         let fn_exec: u64 = h.drv.slot(SLOT_STMT_EXECUTE_QUERY)

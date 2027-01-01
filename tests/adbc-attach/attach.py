@@ -818,6 +818,39 @@ def test_postgres_driver(binary: str, drv_path: str, pg_uri: str, tmp: Path, see
         p.wait(timeout=10)
         check(f"postgres: {how} to iceblood also ends the query in the database", began and wait_sleeping(False), f"began={began}")
 
+    # Names with `_`, which the filters of GetObjects take for a wildcard, in the database and the schema.
+    from urllib.parse import urlsplit
+    with pg_dbapi.connect(pg_uri, autocommit=True) as c, c.cursor() as cur:
+        cur.execute("DROP DATABASE IF EXISTS my_app")
+        cur.execute("CREATE DATABASE my_app")
+    app_uri = urlsplit(pg_uri)._replace(path="/my_app").geturl()
+    with pg_dbapi.connect(app_uri, autocommit=True) as c, c.cursor() as cur:
+        for stmt in [
+            "CREATE SCHEMA my_data", "CREATE SCHEMA myxdata", 'CREATE SCHEMA "100%"',
+            "CREATE TABLE my_data.my_rows (a int)", "INSERT INTO my_data.my_rows SELECT generate_series(1, 5000)", "ANALYZE my_data.my_rows",
+            "CREATE TABLE myxdata.other (a int)", 'CREATE TABLE "100%".odd (a int)',
+            "CREATE SEQUENCE my_data.seq",
+            "CREATE FUNCTION my_data.wipe() RETURNS bigint LANGUAGE sql AS 'DELETE FROM my_data.my_rows; SELECT 1::bigint'",
+        ]:
+            cur.execute(stmt)
+    app = f"ATTACH {sql_escape_str(app_uri)} AS app (TYPE adbc, DRIVER {sql_escape_str(drv_path)});"
+    for name, want in [("my_data", [["my_rows"]]), ("myxdata", [["other"]]), ('"100%"', [["odd"]])]:
+        rc, out, err = run_iceblood(binary, app + f"\nSHOW TABLES FROM app.{name};", str(folder))
+        check(f"postgres: SHOW TABLES in schema {name} of database my_app", rc == 0 and parse_csv_rows(out) == want, err or out)
+    rc, out, err = run_iceblood(binary, app + "\nEXPLAIN SELECT a FROM app.my_data.MY_ROWS;", str(folder))
+    check("postgres: row estimate of a table with _ in its name", rc == 0 and "est. 5000 rows" in out, err or out)
+
+    # Writes: the check of the text, whatever the quotes, and the read-only transaction behind it.
+    for what, text in [
+        ("escape string", "WITH x AS (SELECT E'a\\'b'), y AS (DELETE FROM my_data.my_rows RETURNING 1) SELECT count(*) FROM y --'\n"),
+        ("nextval", "SELECT nextval('my_data.seq')"),
+        ("function that deletes", "SELECT my_data.wipe()"),
+    ]:
+        rc, out, err = run_iceblood(binary, app + f"\nSELECT * FROM adbc_query('app', {sql_escape_str(text)});", str(folder))
+        check(f"postgres: adbc_query refuses a write ({what})", rc != 0, err or out)
+    rc, out, err = run_iceblood(binary, app + "\nSELECT count(*) FROM app.my_data.my_rows;", str(folder))
+    check("postgres: nothing was deleted", rc == 0 and parse_csv_rows(out) == [["5000"]], err or out)
+
     rc, out, err = run_iceblood(binary, attach + "\nSELECT * FROM adbc_query('pg', 'SELECT * FROM nowhere');", str(folder))
     check("postgres: adbc_query names the missing table", rc != 0 and "nowhere" in err, err or out)
 
