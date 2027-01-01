@@ -4,6 +4,8 @@ Scripts that compare iceblood with DuckDB and PyIceberg: random statements, whol
 need. They are Python because those engines are; iceblood and its build are not, and use nothing in this
 folder. The unit tests are in the packages, in Blood (`blood test`).
 
+The scripts need Python 3.12 or later: many nest quotes inside f-strings (PEP 701), a syntax error before that.
+
 ```sh
 blood pkg fetch
 blood build iceblood.main --release -o iceblood
