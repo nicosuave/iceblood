@@ -32,6 +32,7 @@ vectors() { # a package of its own for functions that are private to theirs
 
 pids=()
 translated q1.join Q1 "$here/queries/q1" & pids+=($!)
+translated joblight.q30 Q30 "$here/queries/joblight" & pids+=($!)
 translated scan.any_live AnyLive "$root" & pids+=($!)
 translated scan.page_may_reach PageMayReach "$root" & pids+=($!)
 vectors & pids+=($!)
@@ -39,9 +40,9 @@ blood run "$here/queries/q1/q1.blood" > "$work/q1.vec" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
 cd "$verify"
-theorems="Q1.correct AnyLive.correct AnyLive.correctEmpty PageMayReach.overlapCorrect PageMayReach.skipCorrect PageMayReach.int64Correct"
+theorems="Q1.correct AnyLive.correct AnyLive.correctEmpty PageMayReach.overlapCorrect PageMayReach.skipCorrect PageMayReach.int64Correct Q30.correct"
 {
-  printf 'import Proofs.%s\n' Q1Sql AnyLive PageMayReach
+  printf 'import Proofs.%s\n' Q1Sql AnyLive PageMayReach Q30
   # Each theorem proves the statement in Spec that its name says.
   for t in $theorems; do n=${t#*.}; echo "example : ${t%%.*}.$(tr '[:lower:]' '[:upper:]' <<< "${n:0:1}")${n:1} := $t"; done
   printf '#print axioms %s\n' $theorems
