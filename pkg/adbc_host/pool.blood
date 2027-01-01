@@ -1,13 +1,21 @@
-/// ADBC driver dynamic loader, database lifecycle, connection pool (up to 8),
+/// ADBC driver dynamic loader, database lifecycle, connection pool (up to 32 open, 4 idle),
 /// metadata operations, and active query / cancellation registry.
 namespace adbc_host
 
-/// Maximum pooled `AdbcConnection`s per child process.
-pub const MAX_POOL_CONNS: u64 = 8
+/// Maximum open `AdbcConnection`s per child process.
+pub const MAX_POOL_CONNS: u64 = 32
+/// Maximum idle `AdbcConnection`s retained in the pool.
+pub const MAX_IDLE_CONNS: u64 = 4
+/// Maximum wait time for a free connection before failing with SQLSTATE 53300 (10 seconds).
+pub const ACQUIRE_TIMEOUT_NS: u64 = 10_000_000_000
 /// Maximum retained completed query statuses for trailing error lookup (`GET /v1/query/ID`).
 priv const MAX_RETAINED_QUERIES: u64 = 1024
 /// Timeout for `ConnectionGetStatistics` row count estimate (2 seconds).
 priv const STATS_TIMEOUT_NS: u64 = 2_000_000_000
+/// Interval between repeated `StatementCancel` attempts while handles remain published (50 ms).
+priv const CANCEL_RETRY_NS: u64 = 50_000_000
+/// Maximum number of repeated cancel attempts (100 * 50 ms = 5 seconds).
+priv const CANCEL_MAX_ATTEMPTS: u64 = 100
 
 /// Startup configuration JSON received as the first line on stdin.
 @derive(Eq, Show)
@@ -197,6 +205,8 @@ pub struct ActiveHandles {
     pub stmt: u64 = 0
     pub conn: u64 = 0
     pub cancelled: bool = false
+    pub canceller_running: bool = false
+    pub done: bool = false
 }
 
 /// Completed or in-progress query state for `GET /v1/query/ID` and `DELETE /v1/query/ID`.
@@ -206,12 +216,19 @@ pub struct QueryRecord {
     pub state: str
     pub error: Option<HostError> = .None
     pub handles: Option<std.sync.Shared<std.sync.Mutex<ActiveHandles>>> = .None
+    pub done_flag: Option<std.sync.Shared<std.sync.WaitFlag>> = .None
 }
 
 priv struct PoolState {
     idle: Vec<u64> = []
     created: u64 = 0
     closed: bool = false
+    waiters: Option<std.sync.Shared<std.sync.WaitFlag>> = .None
+}
+
+priv struct QueryRegistry {
+    records: Vec<QueryRecord> = []
+    pre_cancelled: Vec<str> = []
 }
 
 /// Shared host state across all HTTP request threads.
@@ -222,9 +239,20 @@ pub struct Host {
     pub meta: DriverMeta
     pub is_postgres: bool
     pub secrets: Vec<str>
-    priv permits: std.sync.Semaphore
     priv pool: std.sync.Mutex<PoolState>
-    priv queries: std.sync.Mutex<Vec<QueryRecord>>
+    priv queries: std.sync.Mutex<QueryRegistry>
+}
+
+priv fn drop_wait_flag(move w: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move w, |move f: std.sync.WaitFlag| { std.sync.WaitFlag.close(move f) })
+}
+
+priv fn pool_wait_flag(mut p: PoolState) -> std.sync.Shared<std.sync.WaitFlag> {
+    if p.waiters is .Some(w) { return w.share() }
+    let fresh: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let out: std.sync.Shared<std.sync.WaitFlag> = fresh.share()
+    if std.mem.replace(mut p.waiters, .Some(move fresh)) is .Some(old) { drop_wait_flag(move old) }
+    out
 }
 
 /// Opens the driver, initializes the `AdbcDatabase` with `config.options`, opens connection 1,
@@ -286,9 +314,8 @@ pub fn open_host(config: StartupConfig) -> std.sync.Shared<Host> needs { std.sys
         meta: meta,
         is_postgres: is_pg,
         secrets: move secrets,
-        permits: std.sync.Semaphore.new(MAX_POOL_CONNS),
-        pool: std.sync.Mutex.new<PoolState>(PoolState { idle: [conn0], created: 1, closed: false }),
-        queries: std.sync.Mutex.new<Vec<QueryRecord>>([]),
+        pool: std.sync.Mutex.new<PoolState>(PoolState { idle: [conn0], created: 1, closed: false, waiters: .None }),
+        queries: std.sync.Mutex.new<QueryRegistry>(QueryRegistry {}),
     }
     std.sync.Shared.new<Host>(move host)
 }
@@ -360,45 +387,173 @@ priv fn release_database_handle(drv: LoadedDriver, db: u64) needs { C, Driver, s
 pub fn release_host(move host: std.sync.Shared<Host>) needs { C, Driver, std.Unsafe } {
     std.sync.Shared.release_with(move host) { move h =>
         let Host { drv, db, pool, queries, .. } = move h
-        let ps: PoolState = pool.into_inner()
-        for cn in ps.idle { release_connection_handle(drv, cn) }
-        let qs: Vec<QueryRecord> = queries.into_inner()
+        let PoolState { idle, waiters, .. } = pool.into_inner()
+        for cn in idle { release_connection_handle(drv, cn) }
+        if move waiters is .Some(w) { drop_wait_flag(move w) }
+        let QueryRegistry { records: qs, .. } = queries.into_inner()
         for q in move qs {
-            if move q.handles is .Some(sh) { sh.release_mutex() }
+            let QueryRecord { handles, done_flag, .. } = move q
+            if move handles is .Some(sh) { sh.release_mutex() }
+            if move done_flag is .Some(df) { drop_wait_flag(move df) }
         }
         release_database_handle(drv, db)
     }
 }
 
-/// Acquires a connection from the pool (creating up to `MAX_POOL_CONNS` on demand).
-pub fn Host.acquire_conn(h: Host) -> u64 needs { C, Driver, std.Unsafe } fails { HostError } {
-    h.permits.acquire(1)
-    let existing: Option<u64> = h.pool.with(|mut p: PoolState| -> Option<u64> {
-        if p.idle.len() > 0 { return p.idle.try_pop() }
-        p.created += 1
-        .None
+priv enum AcquireAction {
+    Got(u64)
+    Create
+    Wait(std.sync.Shared<std.sync.WaitFlag>)
+    Closed
+}
+
+priv fn is_too_many_connections(e: HostError) -> bool {
+    if e.sqlstate == "53300" { return true }
+    let low: str = ascii_lower(e.message)
+    low.contains("too many clients") || low.contains("too many connections")
+}
+
+priv fn too_many_connections_error(last: Option<HostError>) -> HostError {
+    match last {
+        .Some(e) => HostError.new(503, "53300", "ADBC connection pool limit ($MAX_POOL_CONNS open connections) or server connection limit reached after waiting 10 s: ${e.message}")
+        .None => HostError.new(503, "53300", "ADBC connection pool limit reached ($MAX_POOL_CONNS open connections) after waiting 10 s")
+    }
+}
+
+priv fn wake_pool_waiters(h: Host) {
+    let wake: Option<std.sync.Shared<std.sync.WaitFlag>> = h.pool.with(|mut p: PoolState| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+        std.mem.replace(mut p.waiters, .None)
     })
-    if existing is .Some(cn) { return cn }
-    match try open_one_connection(h.drv, h.db, h.secrets) {
-        .Ok(cn) => cn
-        .Err(e) => {
-            h.pool.with(|mut p: PoolState| { if p.created > 0 { p.created -= 1 } })
-            h.permits.release(1)
-            fail e
+    if move wake is .Some(w) {
+        w.with(|wf: std.sync.WaitFlag| { wf.notify_all() })
+        drop_wait_flag(move w)
+    }
+}
+
+/// Acquires a connection from the pool (creating up to `MAX_POOL_CONNS` on demand), waiting up to 10 s.
+pub fn Host.acquire_conn(h: Host) -> u64 needs { std.sys.Clock, C, Driver, std.Unsafe } fails { HostError } {
+    acquire_conn_inner(h, .None)?
+}
+
+/// Acquires a connection from the pool, aborting immediately with 499/57014 if `handles` is cancelled.
+pub fn Host.acquire_conn_cancellable(
+    h: Host,
+    handles: std.sync.Shared<std.sync.Mutex<ActiveHandles>>,
+) -> u64 needs { std.sys.Clock, C, Driver, std.Unsafe } fails { HostError } {
+    acquire_conn_inner(h, .Some(handles.share()))?
+}
+
+priv fn acquire_conn_inner(
+    h: Host,
+    move cancel_handles: Option<std.sync.Shared<std.sync.Mutex<ActiveHandles>>>,
+) -> u64 needs { std.sys.Clock, C, Driver, std.Unsafe } fails { HostError } {
+    defer {
+        if move cancel_handles is .Some(ch) { ch.release_mutex() }
+    }
+    let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), ACQUIRE_TIMEOUT_NS)
+    let last_too_many: Option<HostError> = .None
+    loop {
+        if cancel_handles is .Some(ch) {
+            if ch.with_mutex(|mut ah: ActiveHandles| -> bool { ah.cancelled }) {
+                fail HostError.new(499, "57014", "the query was cancelled")
+            }
+        }
+        let action: AcquireAction = h.pool.with(|mut p: PoolState| -> AcquireAction {
+            if p.closed { return .Closed }
+            if p.idle.len() > 0 {
+                if p.idle.try_pop() is .Some(cn) { return .Got(cn) }
+            }
+            if p.created < MAX_POOL_CONNS {
+                p.created += 1
+                return .Create
+            }
+            .Wait(pool_wait_flag(mut p))
+        })
+        match move action {
+            .Closed => fail HostError.new(503, "57P01", "ADBC driver host is shutting down")
+            .Got(cn) => return cn
+            .Create => {
+                match try open_one_connection(h.drv, h.db, h.secrets) {
+                    .Ok(cn) => return cn
+                    .Err(e) => {
+                        let too_many: bool = is_too_many_connections(e)
+                        let waiter: Option<std.sync.Shared<std.sync.WaitFlag>> = h.pool.with(|mut p: PoolState| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                            if p.created > 0 { p.created -= 1 }
+                            if too_many { .Some(pool_wait_flag(mut p)) } else { .None }
+                        })
+                        if !too_many {
+                            if move waiter is .Some(w) { drop_wait_flag(move w) }
+                            wake_pool_waiters(h)
+                            fail e
+                        }
+                        last_too_many = .Some(e)
+                        if move waiter is .Some(w) {
+                            let now: u64 = std.sys.Clock.now()
+                            if now >= deadline {
+                                drop_wait_flag(move w)
+                                fail too_many_connections_error(last_too_many)
+                            }
+                            if cancel_handles is .Some(ch) {
+                                if ch.with_mutex(|mut ah: ActiveHandles| -> bool { ah.cancelled }) {
+                                    drop_wait_flag(move w)
+                                    fail HostError.new(499, "57014", "the query was cancelled")
+                                }
+                            }
+                            let step: u64 = std.num.min(deadline - now, 100_000_000)
+                            let _ = w.with(|wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(step) })
+                            drop_wait_flag(move w)
+                        }
+                    }
+                }
+            }
+            .Wait(w) => {
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline {
+                    drop_wait_flag(move w)
+                    fail too_many_connections_error(last_too_many)
+                }
+                if cancel_handles is .Some(ch) {
+                    if ch.with_mutex(|mut ah: ActiveHandles| -> bool { ah.cancelled }) {
+                        drop_wait_flag(move w)
+                        fail HostError.new(499, "57014", "the query was cancelled")
+                    }
+                }
+                let rem: u64 = deadline - now
+                let _ = w.with(|wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(rem) })
+                drop_wait_flag(move w)
+            }
         }
     }
 }
 
-/// Returns a connection to the pool.
-pub fn Host.release_conn(h: Host, conn: u64) needs { C, Driver, std.Unsafe } {
+/// Returns a connection to the pool when `healthy` is true and fewer than `MAX_IDLE_CONNS` are idle;
+/// otherwise releases the C connection handle and decrements `created`.
+pub fn Host.release_conn(h: Host, conn: u64, healthy: bool = true) needs { C, Driver, std.Unsafe } {
     if conn == 0 { return }
-    let drop_it: bool = h.pool.with(|mut p: PoolState| -> bool {
-        if p.closed { return true }
-        p.idle.push(conn)
-        false
+    let (drop_it, wake): (bool, Option<std.sync.Shared<std.sync.WaitFlag>>) = h.pool.with(|mut p: PoolState| -> (bool, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+        if healthy && !p.closed && p.idle.len() < MAX_IDLE_CONNS {
+            p.idle.push(conn)
+            return (false, std.mem.replace(mut p.waiters, .None))
+        }
+        (true, .None)
     })
-    if drop_it { release_connection_handle(h.drv, conn) }
-    h.permits.release(1)
+    if drop_it {
+        release_connection_handle(h.drv, conn)
+        let wake2: Option<std.sync.Shared<std.sync.WaitFlag>> = h.pool.with(|mut p: PoolState| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+            if p.created > 0 { p.created -= 1 }
+            std.mem.replace(mut p.waiters, .None)
+        })
+        if move wake is .Some(w) { drop_wait_flag(move w) }
+        if move wake2 is .Some(w) {
+            w.with(|wf: std.sync.WaitFlag| { wf.notify_all() })
+            drop_wait_flag(move w)
+        }
+        return
+    }
+    if move wake is .Some(w) {
+        w.with(|wf: std.sync.WaitFlag| { wf.notify_all() })
+        drop_wait_flag(move w)
+    }
 }
 
 /// Probes driver metadata via `ConnectionGetInfo` and `ConnectionGetOption` (current catalog/schema).
@@ -462,36 +617,71 @@ priv fn get_conn_option_str(drv: LoadedDriver, conn: u64, key: str) -> Option<st
 // Active Query Registration & Cancellation
 // ---------------------------------------------------------------------------
 
-/// Registers a running query ID and returns its shared `ActiveHandles` lock.
-pub fn Host.register_query(h: Host, id: str) -> std.sync.Shared<std.sync.Mutex<ActiveHandles>> fails { HostError } {
+/// Registers a running query ID and returns its shared `ActiveHandles` lock and completion flag.
+/// If `DELETE /v1/query/ID` arrived before registration, records `"cancelled"` and fails immediately.
+pub fn Host.register_query(h: Host, id: str) -> (std.sync.Shared<std.sync.Mutex<ActiveHandles>>, std.sync.Shared<std.sync.WaitFlag>) fails { HostError } {
     let handles: std.sync.Shared<std.sync.Mutex<ActiveHandles>> = std.sync.Shared.new_mutex<ActiveHandles>(ActiveHandles {})
-    let dup: bool = h.queries.with(|mut qs: Vec<QueryRecord>| -> bool {
-        for q in qs {
-            if q.id == id && q.state == "running" { return true }
+    let done_flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    // 0 = ok, 1 = duplicate active id, 2 = pre-cancelled before register
+    let reg_state: u8 = h.queries.with(|mut reg: QueryRegistry| -> u8 {
+        for q in reg.records {
+            if q.id == id && q.state == "running" { return 1 }
         }
-        qs.push(QueryRecord { id: id.clone(), state: "running", error: .None, handles: .Some(handles.share()) })
-        trim_finished_queries(mut qs)
-        false
+        let pre_idx: Option<u64> = .None
+        for i in 0..reg.pre_cancelled.len() {
+            if reg.pre_cancelled[i] == id { pre_idx = .Some(i); break }
+        }
+        if pre_idx is .Some(idx) {
+            let _ = (try reg.pre_cancelled.remove(idx)).is_ok()
+            reg.records.push(QueryRecord {
+                id: id.clone(),
+                state: "cancelled",
+                error: .Some(HostError.new(499, "57014", "the query was cancelled")),
+                handles: .None,
+                done_flag: .None,
+            })
+            trim_finished_queries(mut reg.records)
+            return 2
+        }
+        reg.records.push(QueryRecord {
+            id: id.clone(),
+            state: "running",
+            error: .None,
+            handles: .Some(handles.share()),
+            done_flag: .Some(done_flag.share()),
+        })
+        trim_finished_queries(mut reg.records)
+        0
     })
-    if dup {
+    if reg_state == 1 {
         handles.release_mutex()
+        drop_wait_flag(move done_flag)
         fail HostError.new(409, "42710", "query id \"$id\" is already in use")
     }
-    handles
+    if reg_state == 2 {
+        handles.release_mutex()
+        drop_wait_flag(move done_flag)
+        fail HostError.new(499, "57014", "the query was cancelled")
+    }
+    (move handles, move done_flag)
 }
 
 /// Marks a query finished (`"done"`, `"failed"`, or `"cancelled"`), dropping its handle reference.
 pub fn Host.finish_query(h: Host, id: str, state: str, err: Option<HostError>) {
-    h.queries.with(|mut qs: Vec<QueryRecord>| {
-        for i in 0..qs.len() {
-            if qs[i].id == id {
-                qs[i].state = state.clone()
-                qs[i].error = err.clone()
-                if std.mem.replace(mut qs[i].handles, .None) is .Some(sh) { sh.release_mutex() }
+    h.queries.with(|mut reg: QueryRegistry| {
+        for i in 0..reg.records.len() {
+            if reg.records[i].id == id {
+                reg.records[i].state = state.clone()
+                reg.records[i].error = err.clone()
+                if std.mem.replace(mut reg.records[i].handles, .None) is .Some(sh) { sh.release_mutex() }
+                if std.mem.replace(mut reg.records[i].done_flag, .None) is .Some(df) {
+                    df.with(|wf: std.sync.WaitFlag| { wf.notify_all() })
+                    drop_wait_flag(move df)
+                }
                 break
             }
         }
-        trim_finished_queries(mut qs)
+        trim_finished_queries(mut reg.records)
     })
 }
 
@@ -505,8 +695,9 @@ priv fn trim_finished_queries(mut qs: Vec<QueryRecord>) {
         let rem: Result<QueryRecord, std.NotFound> = try qs.remove(idx)
         match move rem {
             .Ok(removed) => {
-                let QueryRecord { handles, .. } = move removed
+                let QueryRecord { handles, done_flag, .. } = move removed
                 if move handles is .Some(sh) { sh.release_mutex() }
+                if move done_flag is .Some(df) { drop_wait_flag(move df) }
             }
             .Err(_) => break
         }
@@ -515,51 +706,174 @@ priv fn trim_finished_queries(mut qs: Vec<QueryRecord>) {
 
 /// Returns `(state, error)` for `GET /v1/query/ID`.
 pub fn Host.query_status(h: Host, id: str) -> Option<(str, Option<HostError>)> {
-    h.queries.with(|mut qs: Vec<QueryRecord>| -> Option<(str, Option<HostError>)> {
-        for q in qs {
+    h.queries.with(|mut reg: QueryRegistry| -> Option<(str, Option<HostError>)> {
+        for q in reg.records {
             if q.id == id { return .Some((q.state.clone(), q.error.clone())) }
         }
         .None
     })
 }
 
-/// Cancels a running query via `StatementCancel` (1.1), `ConnectionCancel` (1.1), or cooperative flag.
-pub fn Host.cancel_query(h: Host, id: str) needs { C, Driver, std.Unsafe } {
-    let target: Option<std.sync.Shared<std.sync.Mutex<ActiveHandles>>> = h.queries.with(|mut qs: Vec<QueryRecord>| -> Option<std.sync.Shared<std.sync.Mutex<ActiveHandles>>> {
-        for q in qs {
-            if q.id == id {
-                if q.handles is .Some(sh) { return .Some(sh.share()) }
-                return .None
-            }
-        }
-        .None
-    })
-    let .Some(sh) = target else { return }
-    sh.with_mutex(|mut ah: ActiveHandles| {
-        ah.cancelled = true
-        let fn_sc: u64 = h.drv.slot(SLOT_STMT_CANCEL)
-        let fn_cc: u64 = h.drv.slot(SLOT_CONN_CANCEL)
+priv struct CancelJob {
+    host: std.sync.Shared<Host>
+    handles: std.sync.Shared<std.sync.Mutex<ActiveHandles>>
+    done_flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+/// Attempts one `StatementCancel` (falling back to `ConnectionCancel` if `NOT_IMPLEMENTED`).
+/// Returns `true` if cancellation is supported and handles were still published, `false` to stop retrying.
+priv fn try_cancel_once(drv: LoadedDriver, handles: std.sync.Shared<std.sync.Mutex<ActiveHandles>>) -> bool needs { C, Driver, std.Unsafe } {
+    handles.with_mutex(|mut ah: ActiveHandles| -> bool {
+        if ah.done || (ah.stmt == 0 && ah.conn == 0) { return false }
+        let fn_sc: u64 = drv.slot(SLOT_STMT_CANCEL)
+        let fn_cc: u64 = drv.slot(SLOT_CONN_CANCEL)
         if ah.stmt != 0 && fn_sc != 0 {
-            if (try alloc_error(h.drv.is_1_1)).ok() is .Some(err_ptr) {
+            if (try alloc_error(drv.is_1_1)).ok() is .Some(err_ptr) {
                 let code: u8 = Driver.on1(fn_sc, ah.stmt, err_ptr)
                 release_adbc_error(err_ptr)
-                // If StatementCancel returned NOT_IMPLEMENTED, fall back to ConnectionCancel.
-                if code == STATUS_NOT_IMPLEMENTED && ah.conn != 0 && fn_cc != 0 {
-                    at<AdbcError>(err_ptr).write(AdbcError { vendor_code: if h.drv.is_1_1 { ERROR_VENDOR_CODE_PRIVATE_DATA } else { 0 } })
-                    let _ = Driver.on1(fn_cc, ah.conn, err_ptr)
-                    release_adbc_error(err_ptr)
+                if code == STATUS_NOT_IMPLEMENTED {
+                    if ah.conn != 0 && fn_cc != 0 {
+                        at<AdbcError>(err_ptr).write(AdbcError { vendor_code: if drv.is_1_1 { ERROR_VENDOR_CODE_PRIVATE_DATA } else { 0 } })
+                        let c2: u8 = Driver.on1(fn_cc, ah.conn, err_ptr)
+                        release_adbc_error(err_ptr)
+                        free_mem(err_ptr)
+                        return c2 != STATUS_NOT_IMPLEMENTED
+                    }
+                    free_mem(err_ptr)
+                    return false
                 }
                 free_mem(err_ptr)
+                return true
             }
-        } else if ah.conn != 0 && fn_cc != 0 {
-            if (try alloc_error(h.drv.is_1_1)).ok() is .Some(err_ptr) {
-                let _ = Driver.on1(fn_cc, ah.conn, err_ptr)
+            return false
+        }
+        if ah.conn != 0 && fn_cc != 0 {
+            if (try alloc_error(drv.is_1_1)).ok() is .Some(err_ptr) {
+                let c2: u8 = Driver.on1(fn_cc, ah.conn, err_ptr)
                 release_adbc_error(err_ptr)
                 free_mem(err_ptr)
+                return c2 != STATUS_NOT_IMPLEMENTED
             }
         }
+        false
     })
+}
+
+/// C-ABI entry trampoline for the detached cancel-repeater thread.
+@c_fn("iceblood_adbc_host_run_cancel")
+pub fn on_run_cancel(handle: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { C, Driver } {
+            let key: std.hot.BoxKey<CancelJob> = std.hot.box_key<CancelJob>()
+            if std.hot.try_box_lease<CancelJob>(handle, key) is .Claimed { value: (lease, job) } {
+                std.hot.box_retire(move lease)
+                run_cancel_repeater(move job)
+            }
+        }
+    }
+    0
+}
+
+@target(os: "windows")
+@c_fn("iceblood_adbc_host_run_cancel_win")
+pub fn on_run_cancel_win(handle: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { C, Driver } {
+            let key: std.hot.BoxKey<CancelJob> = std.hot.box_key<CancelJob>()
+            if std.hot.try_box_lease<CancelJob>(handle, key) is .Claimed { value: (lease, job) } {
+                std.hot.box_retire(move lease)
+                run_cancel_repeater(move job)
+            }
+        }
+    }
+    0
+}
+
+priv fn run_cancel_repeater(move job: CancelJob) needs { C, Driver, std.Unsafe } {
+    let CancelJob { host, handles, done_flag } = move job
+    let drv: LoadedDriver = host.with(|h: Host| -> LoadedDriver { h.drv })
+    for _ in 0..CANCEL_MAX_ATTEMPTS {
+        let finished: bool = done_flag.with(|wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(CANCEL_RETRY_NS) })
+        if finished { break }
+        if !try_cancel_once(drv, handles) { break }
+    }
+    handles.with_mutex(|mut ah: ActiveHandles| { ah.canceller_running = false })
+    handles.release_mutex()
+    drop_wait_flag(move done_flag)
+    release_host(move host)
+}
+
+/// Cancels a running query: marks `cancelled`, wakes pool waiters, invokes `StatementCancel` /
+/// `ConnectionCancel`, and spawns a repeater thread (every 50 ms, releasing the mutex between
+/// attempts) while handles remain published so cancels arriving before `execute_query` starts are never lost.
+pub fn Host.cancel_query(host_sh: std.sync.Shared<Host>, id: str) needs { C, Sys, Driver, ThreadEntry, std.Unsafe } {
+    let target: Option<(std.sync.Shared<std.sync.Mutex<ActiveHandles>>, std.sync.Shared<std.sync.WaitFlag>, LoadedDriver)> =
+        host_sh.with(|h: Host| -> Option<(std.sync.Shared<std.sync.Mutex<ActiveHandles>>, std.sync.Shared<std.sync.WaitFlag>, LoadedDriver)> {
+            h.queries.with(|mut reg: QueryRegistry| -> Option<(std.sync.Shared<std.sync.Mutex<ActiveHandles>>, std.sync.Shared<std.sync.WaitFlag>, LoadedDriver)> {
+                for q in reg.records {
+                    if q.id == id {
+                        if q.handles is .Some(sh) && q.done_flag is .Some(df) {
+                            return .Some((sh.share(), df.share(), h.drv))
+                        }
+                        return .None
+                    }
+                }
+                // Record pre-cancel if DELETE raced ahead of POST /v1/query's register_query.
+                if !reg.pre_cancelled.contains(id) {
+                    reg.pre_cancelled.push(id.clone())
+                    if reg.pre_cancelled.len() > 256 {
+                        let _ = (try reg.pre_cancelled.remove(0)).is_ok()
+                    }
+                }
+                .None
+            })
+        })
+    let .Some((sh, df, drv)) = target else { return }
+
+    // Mark cancelled under mutex and wake any waiter blocked in `acquire_conn_cancellable`.
+    sh.with_mutex(|mut ah: ActiveHandles| { ah.cancelled = true })
+    host_sh.with(|h: Host| { wake_pool_waiters(h) })
+
+    // Attempt 1 immediately (acquires and releases `sh` mutex inside `try_cancel_once`).
+    let should_repeat: bool = try_cancel_once(drv, sh)
+    if should_repeat {
+        let spawn_now: bool = sh.with_mutex(|mut ah: ActiveHandles| -> bool {
+            if ah.done || (ah.stmt == 0 && ah.conn == 0) || ah.canceller_running { return false }
+            ah.canceller_running = true
+            true
+        })
+        if spawn_now {
+            let job = CancelJob {
+                host: host_sh.share(),
+                handles: sh.share(),
+                done_flag: df.share(),
+            }
+            match std.hot.try_box_new_shared<CancelJob>(move job) {
+                .Ok(handle) => {
+                    if !spawn_detached_os_thread(THREAD_KIND_CANCEL, handle) {
+                        let key: std.hot.BoxKey<CancelJob> = std.hot.box_key<CancelJob>()
+                        if std.hot.try_box_lease<CancelJob>(handle, key) is .Claimed { value: (lease, back) } {
+                            std.hot.box_retire(move lease)
+                            let CancelJob { host: h2, handles: sh2, done_flag: df2 } = move back
+                            sh2.with_mutex(|mut ah: ActiveHandles| { ah.canceller_running = false })
+                            sh2.release_mutex()
+                            drop_wait_flag(move df2)
+                            release_host(move h2)
+                        }
+                    }
+                }
+                .Err(back) => {
+                    let CancelJob { host: h2, handles: sh2, done_flag: df2 } = move back
+                    sh2.with_mutex(|mut ah: ActiveHandles| { ah.canceller_running = false })
+                    sh2.release_mutex()
+                    drop_wait_flag(move df2)
+                    release_host(move h2)
+                }
+            }
+        }
+    }
     sh.release_mutex()
+    drop_wait_flag(move df)
 }
 
 // ---------------------------------------------------------------------------
@@ -567,11 +881,12 @@ pub fn Host.cancel_query(h: Host, id: str) needs { C, Driver, std.Unsafe } {
 // ---------------------------------------------------------------------------
 
 /// `POST /v1/adbc/schemas`: returns `(catalog, schema)` pairs via `GetObjects(DB_SCHEMAS)`.
-pub fn Host.list_schemas(h: Host) -> Vec<(Option<str>, Option<str>)> needs { C, Driver, std.Unsafe } fails { HostError } {
+pub fn Host.list_schemas(h: Host) -> Vec<(Option<str>, Option<str>)> needs { std.sys.Clock, C, Driver, std.Unsafe } fails { HostError } {
     let fn_obj: u64 = h.drv.slot(SLOT_CONN_GET_OBJECTS)
     if fn_obj == 0 { fail HostError.new(501, "0A000", "ADBC driver does not implement ConnectionGetObjects") }
     let conn: u64 = h.acquire_conn()?
-    defer h.release_conn(conn)
+    let ok: bool = false
+    defer h.release_conn(conn, ok)
 
     let only_cat: Option<str> = if h.is_postgres && h.meta.catalog.len() > 0 { .Some(h.meta.catalog.clone()) } else { .None }
     let cat_pat: u64 = if only_cat is .Some(c) { alloc_cstr(escape_like_pattern(c))? } else { 0 }
@@ -585,15 +900,18 @@ pub fn Host.list_schemas(h: Host) -> Vec<(Option<str>, Option<str>)> needs { C, 
     if code != STATUS_OK { fail take_adbc_error(err_ptr, code, "ConnectionGetObjects failed", h.secrets) }
     release_adbc_error(err_ptr)
     defer release_c_stream(stream_ptr)
-    read_get_objects_schemas(stream_ptr, only_cat, h.secrets)?
+    let out: Vec<(Option<str>, Option<str>)> = read_get_objects_schemas(stream_ptr, only_cat, h.secrets)?
+    ok = true
+    out
 }
 
 /// `POST /v1/adbc/tables`: returns tables in `(catalog, schema)` via `GetObjects(TABLES)`.
-pub fn Host.list_tables(h: Host, catalog: Option<str>, schema: Option<str>) -> Vec<TableEntry> needs { C, Driver, std.Unsafe } fails { HostError } {
+pub fn Host.list_tables(h: Host, catalog: Option<str>, schema: Option<str>) -> Vec<TableEntry> needs { std.sys.Clock, C, Driver, std.Unsafe } fails { HostError } {
     let fn_obj: u64 = h.drv.slot(SLOT_CONN_GET_OBJECTS)
     if fn_obj == 0 { fail HostError.new(501, "0A000", "ADBC driver does not implement ConnectionGetObjects") }
     let conn: u64 = h.acquire_conn()?
-    defer h.release_conn(conn)
+    let ok: bool = false
+    defer h.release_conn(conn, ok)
 
     let want_cat: Option<str> = opt_level(catalog)
     let want_sch: Option<str> = opt_level(schema)
@@ -610,7 +928,9 @@ pub fn Host.list_tables(h: Host, catalog: Option<str>, schema: Option<str>) -> V
     if code != STATUS_OK { fail take_adbc_error(err_ptr, code, "ConnectionGetObjects failed", h.secrets) }
     release_adbc_error(err_ptr)
     defer release_c_stream(stream_ptr)
-    read_get_objects_tables(stream_ptr, want_cat, want_sch, h.secrets)?
+    let out: Vec<TableEntry> = read_get_objects_tables(stream_ptr, want_cat, want_sch, h.secrets)?
+    ok = true
+    out
 }
 
 /// `POST /v1/adbc/table`: returns `(schema_ipc_bytes, estimated_rows)`.
@@ -621,7 +941,7 @@ pub fn Host.describe_table(
     catalog: Option<str>,
     schema: Option<str>,
     name: str,
-) -> (Vec<u8>, Option<u64>) needs { C, Sys, Driver, ThreadEntry, std.Unsafe } fails { HostError } {
+) -> (Vec<u8>, Option<u64>) needs { std.sys.Clock, C, Sys, Driver, ThreadEntry, std.Unsafe } fails { HostError } {
     if name.len() == 0 { fail HostError.new(400, "42000", "table name is required") }
     let want_cat: Option<str> = opt_level(catalog)
     let want_sch: Option<str> = opt_level(schema)
@@ -631,7 +951,8 @@ pub fn Host.describe_table(
             let fn_ts: u64 = h.drv.slot(SLOT_CONN_GET_TABLE_SCHEMA)
             if fn_ts == 0 { fail HostError.new(501, "0A000", "ADBC driver does not implement ConnectionGetTableSchema") }
             let conn: u64 = h.acquire_conn()?
-            defer h.release_conn(conn)
+            let ok: bool = false
+            defer h.release_conn(conn, ok)
 
             let c_cat: u64 = if want_cat is .Some(c) { alloc_cstr(c)? } else { 0 }
             defer free_mem(c_cat)
@@ -656,11 +977,12 @@ pub fn Host.describe_table(
             defer release_c_schema(out_schema)
 
             // If PostgreSQL and at least one column is NUMERIC, query information_schema.columns for (precision, scale).
-            let pg_nums: Vec<(str, u8, i8)> = if h.is_postgres && schema_has_pg_numeric(out_schema) {
+            let (pg_nums, pg_ok): (Vec<(str, u8, i8)>, bool) = if h.is_postgres && schema_has_pg_numeric(out_schema) {
                 query_pg_numeric_precisions(h, conn, want_cat, want_sch, name)
-            } else { [] }
+            } else { ([], true) }
 
-            let (sch, _) = import_schema(out_schema, [], pg_nums, true, true)?
+            let (sch, _) = import_schema(out_schema, [], pg_nums, true, true, true)?
+            ok = pg_ok
             (move sch, h.drv.slot(SLOT_CONN_GET_STATISTICS) != 0)
         }
     })
@@ -694,14 +1016,16 @@ priv fn schema_has_pg_numeric(schema_ptr: u64) -> bool needs { C, std.Unsafe } {
 }
 
 /// Queries PostgreSQL `information_schema.columns` for `(column_name, numeric_precision, numeric_scale)`.
+/// Returns `(precisions, conn_healthy)`.
 priv fn query_pg_numeric_precisions(
     h: Host,
     conn: u64,
     catalog: Option<str>,
     schema: Option<str>,
     table: str,
-) -> Vec<(str, u8, i8)> needs { C, Driver, std.Unsafe } {
+) -> (Vec<(str, u8, i8)>, bool) needs { C, Driver, std.Unsafe } {
     let out: Vec<(str, u8, i8)> = []
+    let healthy: bool = false
     let eff_schema: str = schema ?? (if h.meta.schema.len() > 0 { h.meta.schema.clone() } else { "public" })
     let sql: str = "SELECT column_name, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_schema = ${sql_quote_literal(eff_schema)} AND table_name = ${sql_quote_literal(table)} AND numeric_precision IS NOT NULL AND numeric_scale IS NOT NULL"
     if catalog is .Some(cat) {
@@ -711,12 +1035,12 @@ priv fn query_pg_numeric_precisions(
     let fn_ssql: u64 = h.drv.slot(SLOT_STMT_SET_SQL_QUERY)
     let fn_exec: u64 = h.drv.slot(SLOT_STMT_EXECUTE_QUERY)
     let fn_srel: u64 = h.drv.slot(SLOT_STMT_RELEASE)
-    if fn_snew == 0 || fn_ssql == 0 || fn_exec == 0 { return out }
+    if fn_snew == 0 || fn_ssql == 0 || fn_exec == 0 { return (out, true) }
 
-    let stmt: u64 = (try alloc_zeroed(HANDLE_BYTES)).ok() ?? return out
-    let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? { free_mem(stmt); return out }
-    let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? { free_mem(stream_ptr); free_mem(stmt); return out }
-    let csql: u64 = (try alloc_cstr(sql)).ok() ?? { free_mem(err_ptr); free_mem(stream_ptr); free_mem(stmt); return out }
+    let stmt: u64 = (try alloc_zeroed(HANDLE_BYTES)).ok() ?? return (out, false)
+    let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? { free_mem(stmt); return (out, false) }
+    let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? { free_mem(stream_ptr); free_mem(stmt); return (out, false) }
+    let csql: u64 = (try alloc_cstr(sql)).ok() ?? { free_mem(err_ptr); free_mem(stream_ptr); free_mem(stmt); return (out, false) }
     let stmt_inited: bool = false
     let stream_inited: bool = false
 
@@ -758,7 +1082,7 @@ priv fn query_pg_numeric_precisions(
                             }
                         }
                     } {
-                        .Ok(_) => ()
+                        .Ok(_) => { healthy = true }
                         .Err(HostError { .. }) => ()
                     }
                     release_c_array(arr_ptr)
@@ -779,7 +1103,7 @@ priv fn query_pg_numeric_precisions(
     free_mem(err_ptr)
     free_mem(stream_ptr)
     free_mem(stmt)
-    out
+    (out, healthy)
 }
 
 priv struct StatsJob {
@@ -794,6 +1118,7 @@ priv struct StatsJob {
 @derive(Copy)
 priv struct StatsResult {
     finished: bool = false
+    timed_out: bool = false
     rows: Option<u64> = .None
     conn: u64 = 0
 }
@@ -802,7 +1127,7 @@ priv struct StatsResult {
 @c_fn("iceblood_adbc_host_run_stats")
 pub fn on_run_stats(handle: u64) -> u64 {
     provide { std.Unsafe } {
-        provide { C, Driver } {
+        provide { std.sys.Clock.Live, C, Driver } {
             let key: std.hot.BoxKey<StatsJob> = std.hot.box_key<StatsJob>()
             if std.hot.try_box_lease<StatsJob>(handle, key) is .Claimed { value: (lease, job) } {
                 std.hot.box_retire(move lease)
@@ -817,7 +1142,7 @@ pub fn on_run_stats(handle: u64) -> u64 {
 @c_fn("iceblood_adbc_host_run_stats_win")
 pub fn on_run_stats_win(handle: u64) -> u32 {
     provide { std.Unsafe } {
-        provide { C, Driver } {
+        provide { std.sys.Clock.Live, C, Driver } {
             let key: std.hot.BoxKey<StatsJob> = std.hot.box_key<StatsJob>()
             if std.hot.try_box_lease<StatsJob>(handle, key) is .Claimed { value: (lease, job) } {
                 std.hot.box_retire(move lease)
@@ -875,7 +1200,10 @@ priv fn fetch_table_row_estimate(
         done.with_mutex(|mut r: StatsResult| -> Option<u64> { r.rows })
     } else {
         // Cancel the in-flight GetStatistics connection if driver supports ConnectionCancel.
-        let cn: u64 = done.with_mutex(|mut r: StatsResult| -> u64 { r.conn })
+        let cn: u64 = done.with_mutex(|mut r: StatsResult| -> u64 {
+            r.timed_out = true
+            r.conn
+        })
         if cn != 0 {
             host_sh.with(|h: Host| {
                 let fn_cc: u64 = h.drv.slot(SLOT_CONN_CANCEL)
@@ -891,11 +1219,11 @@ priv fn fetch_table_row_estimate(
         .None
     }
     done.release_mutex()
-    flag.release()
+    drop_wait_flag(move flag)
     out
 }
 
-priv fn run_stats_job(move j: StatsJob) needs { C, Driver, std.Unsafe } {
+priv fn run_stats_job(move j: StatsJob) needs { std.sys.Clock, C, Driver, std.Unsafe } {
     let StatsJob { host, catalog, schema, table, done, flag } = move j
     let rows: Option<u64> = host.with(|h: Host| -> Option<u64> {
         let fn_st: u64 = h.drv.slot(SLOT_CONN_GET_STATISTICS)
@@ -907,10 +1235,12 @@ priv fn run_stats_job(move j: StatsJob) needs { C, Driver, std.Unsafe } {
         let c_tbl: u64 = (try alloc_cstr(escape_like_pattern(table))).ok() ?? 0
         let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? 0
         let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? 0
+        let stats_ok: bool = false
         let est: Option<u64> = if c_tbl != 0 && stream_ptr != 0 && err_ptr != 0 {
             let code: u8 = Driver.get_statistics(fn_st, conn, c_cat, c_sch, c_tbl, 1u8, stream_ptr, err_ptr)
             release_adbc_error(err_ptr)
             if code == STATUS_OK {
+                stats_ok = true
                 let got: Option<u64> = read_get_statistics_row_count(stream_ptr, catalog, schema, table, h.secrets)
                 release_c_stream(stream_ptr)
                 got
@@ -921,8 +1251,11 @@ priv fn run_stats_job(move j: StatsJob) needs { C, Driver, std.Unsafe } {
         free_mem(c_tbl)
         free_mem(c_sch)
         free_mem(c_cat)
-        done.with_mutex(|mut r: StatsResult| { r.conn = 0 })
-        h.release_conn(conn)
+        let was_timed_out: bool = done.with_mutex(|mut r: StatsResult| -> bool {
+            r.conn = 0
+            r.timed_out
+        })
+        h.release_conn(conn, stats_ok && !was_timed_out)
         est
     })
     done.with_mutex(|mut r: StatsResult| {
@@ -931,20 +1264,182 @@ priv fn run_stats_job(move j: StatsJob) needs { C, Driver, std.Unsafe } {
     })
     flag.with(|wf: std.sync.WaitFlag| { wf.notify_all() })
     done.release_mutex()
-    flag.release()
+    drop_wait_flag(move flag)
     release_host(move host)
+}
+
+/// Checks whether `sql` is safe to execute when inferring a schema without `StatementExecuteSchema`.
+/// Allows only single statements starting (after whitespace, `--` / nested `/* */` comments, and
+/// opening `(`) with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`,
+/// or `PRAGMA`; for `WITH`, also rejects any unquoted `INSERT`, `UPDATE`, `DELETE`, or `MERGE` word.
+pub fn is_read_only_schema_sql(sql: str) -> bool {
+    let n: u64 = sql.len()
+    let i: u64 = skip_sql_ws_and_comments(sql, 0) ?? return false
+    while i < n && sql.byte(i) == '(' {
+        i = skip_sql_ws_and_comments(sql, i + 1) ?? return false
+    }
+    if i >= n || !is_sql_ident_start(sql.byte(i)) { return false }
+    let wstart: u64 = i
+    while i < n && is_sql_ident_char(sql.byte(i)) { i += 1 }
+    let first: str = ascii_upper(sql[wstart..i])
+    let allowed: bool = first is "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "PRAGMA"
+    if !allowed { return false }
+
+    let check_dml: bool = first == "WITH"
+    let saw_semi: bool = false
+    while i < n {
+        let next_i: u64 = skip_sql_ws_and_comments(sql, i) ?? return false
+        i = next_i
+        if i >= n { break }
+        let b: u8 = sql.byte(i)
+        if saw_semi { return false }
+        if b == ';' {
+            saw_semi = true
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' || b == '`' {
+            i = skip_sql_quoted(sql, i, b, false) ?? return false
+            continue
+        }
+        if (b == 'E' || b == 'e') && i + 1 < n && sql.byte(i + 1) == '\'' {
+            i = skip_sql_quoted(sql, i + 1, '\'', true) ?? return false
+            continue
+        }
+        if b == '$' {
+            if try_skip_dollar_quoted(sql, i) is .Some(end_i) {
+                i = end_i
+                continue
+            }
+            if is_dollar_tag_start(sql, i) { return false }
+            i += 1
+            continue
+        }
+        if is_sql_ident_start(b) {
+            let ws: u64 = i
+            while i < n && is_sql_ident_char(sql.byte(i)) { i += 1 }
+            if check_dml {
+                let word: str = ascii_upper(sql[ws..i])
+                if word is "INSERT" | "UPDATE" | "DELETE" | "MERGE" { return false }
+            }
+            continue
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_sql_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11 || b == 12
+}
+
+priv fn is_sql_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn is_sql_ident_char(b: u8) -> bool {
+    is_sql_ident_start(b) || (b >= '0' && b <= '9') || b == '$'
+}
+
+/// Skips whitespace, `--` line comments, and nested `/* ... */` block comments.
+/// Returns `.None` on an unclosed block comment.
+priv fn skip_sql_ws_and_comments(sql: str, from: u64) -> Option<u64> {
+    let n: u64 = sql.len()
+    let i: u64 = from
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if is_sql_ws(b) {
+            i += 1
+            continue
+        }
+        if b == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i += 2
+            while i < n && sql.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            let depth: u64 = 1
+            i += 2
+            while i < n && depth > 0 {
+                if sql.byte(i) == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else if sql.byte(i) == '*' && i + 1 < n && sql.byte(i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if depth != 0 { return .None }
+            continue
+        }
+        break
+    }
+    .Some(i)
+}
+
+priv fn skip_sql_quoted(sql: str, start: u64, quote: u8, allow_backslash: bool) -> Option<u64> {
+    let n: u64 = sql.len()
+    let i: u64 = start + 1
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if allow_backslash && b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == quote {
+            if i + 1 < n && sql.byte(i + 1) == quote {
+                i += 2
+                continue
+            }
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_dollar_tag_start(sql: str, start: u64) -> bool {
+    let n: u64 = sql.len()
+    if start + 1 >= n || sql.byte(start) != '$' { return false }
+    let i: u64 = start + 1
+    if sql.byte(i) == '$' { return true }
+    if !is_sql_ident_start(sql.byte(i)) { return false }
+    while i < n && (is_sql_ident_start(sql.byte(i)) || (sql.byte(i) >= '0' && sql.byte(i) <= '9')) { i += 1 }
+    i < n && sql.byte(i) == '$'
+}
+
+priv fn try_skip_dollar_quoted(sql: str, start: u64) -> Option<u64> {
+    if !is_dollar_tag_start(sql, start) { return .None }
+    let n: u64 = sql.len()
+    let i: u64 = start + 1
+    while i < n && sql.byte(i) != '$' { i += 1 }
+    let tag_end: u64 = i + 1
+    let tag: str = sql[start..tag_end]
+    let pos: u64 = tag_end
+    while pos + tag.len() <= n {
+        if sql[pos..pos + tag.len()] == tag { return .Some(pos + tag.len()) }
+        pos += 1
+    }
+    .None
 }
 
 /// `POST /v1/schema`: returns the Arrow IPC schema stream for `sql`.
 /// Uses `StatementExecuteSchema` (1.1), falling back to `StatementExecuteQuery` + `get_schema`
-/// without reading rows when the driver lacks it.
-pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: bool) -> Vec<u8> needs { C, Driver, std.Unsafe } fails { HostError } {
+/// without reading rows only when `sql` passes `is_read_only_schema_sql`.
+pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: bool) -> Vec<u8> needs { std.sys.Clock, C, Driver, std.Unsafe } fails { HostError } {
     let fn_snew: u64 = h.drv.slot(SLOT_STMT_NEW)
     let fn_ssql: u64 = h.drv.slot(SLOT_STMT_SET_SQL_QUERY)
     let fn_srel: u64 = h.drv.slot(SLOT_STMT_RELEASE)
     if fn_snew == 0 || fn_ssql == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks StatementNew or StatementSetSqlQuery") }
+    let fn_ex_schema: u64 = h.drv.slot(SLOT_STMT_EXECUTE_SCHEMA)
+    if fn_ex_schema == 0 && !is_read_only_schema_sql(sql) {
+        fail HostError.new(501, "0A000", "refusing to infer schema for non-read-only SQL because driver does not support StatementExecuteSchema")
+    }
     let conn: u64 = h.acquire_conn()?
-    defer h.release_conn(conn)
+    let ok: bool = false
+    defer h.release_conn(conn, ok)
 
     let stmt: u64 = alloc_zeroed(HANDLE_BYTES)?
     defer free_mem(stmt)
@@ -972,7 +1467,6 @@ pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: 
     defer free_mem(c_schema_ptr)
 
     let got_schema: bool = false
-    let fn_ex_schema: u64 = h.drv.slot(SLOT_STMT_EXECUTE_SCHEMA)
     if fn_ex_schema != 0 {
         let cs: u8 = Driver.on2(fn_ex_schema, stmt, c_schema_ptr, err_ptr)
         if cs == STATUS_OK {
@@ -986,6 +1480,9 @@ pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: 
     }
 
     if !got_schema {
+        if !is_read_only_schema_sql(sql) {
+            fail HostError.new(501, "0A000", "refusing to infer schema for non-read-only SQL because driver does not support StatementExecuteSchema")
+        }
         let fn_exec: u64 = h.drv.slot(SLOT_STMT_EXECUTE_QUERY)
         if fn_exec == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks StatementExecuteQuery") }
         let stream_ptr: u64 = alloc_zeroed(ARROW_STREAM_BYTES)?
@@ -1005,5 +1502,6 @@ pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: 
         fail HostError.new(500, "XX000", "failed to encode Arrow schema: $e")
     } }
     arrow.write_end_of_stream(mut ipc)
+    ok = true
     ipc.into_vec()
 }
