@@ -33,12 +33,17 @@ function googleApi(url) {
 const KEPT = [72, 80, 280]
 const NOTHING_KEPT = KEPT.map(() => 0n)
 
+// Blood's latch (ensure_wasm_latch_runtime in its compiler) has a bit for running code and counts the imports that are being called, as
+// if they all ended in the order of a stack. So each fiber has its own. After a trap it says for good that the module can't be called.
+const DEAD = 2
+
 /** The part of the module's memory that a call keeps its variables in, which grows down from `top`. */
 export class Fiber {
   constructor(top = 0) {
     this.top = top
     this.sp = top
     this.kept = NOTHING_KEPT
+    this.latch = 0
     this.news = false // whether a connection has had something since the last wait
     this.resume = null // ends its wait
   }
@@ -286,6 +291,7 @@ export class Host {
     this.turns = [] // what those do that could go on
     this.stack = null // the module's stack pointer, if calls go beside each other
     this.thread = 0 // where its thread block is
+    this.latch = 0 // where its latch is
     this.main = new Fiber() // the one with the module's own stack
     this.answer = { rows: [], error: null, stats: null }
     this.memory = null
@@ -304,7 +310,10 @@ export class Host {
   call(fiber, body) {
     return new Promise((resolve, reject) => {
       const over = (settle) => (x) => {
-        if (this.running === fiber) this.leave()
+        if (this.running === fiber) {
+          this.over()
+          this.leave()
+        }
         settle(x)
       }
       this.take(fiber, () => {
@@ -327,30 +336,40 @@ export class Host {
     if (this.running || this.turns.length === 0) return
     const [fiber, what] = this.turns.shift()
     this.running = fiber
-    this.place(fiber.sp, fiber.kept)
+    this.over()
+    this.place(fiber)
     what()
   }
 
   // What the page calls while all are away has its stack below the one that the module's own has got to.
   leave() {
     this.running = null
-    this.place(this.main.sp, NOTHING_KEPT)
+    this.place({ sp: this.main.sp, kept: NOTHING_KEPT, latch: 0 })
     queueMicrotask(() => this.next())
   }
 
-  place(sp, kept) {
+  place({ sp, kept, latch }) {
     if (!this.stack) return
     this.stack.value = sp
-    const words = new DataView(this.memory.buffer, this.thread)
-    KEPT.forEach((at, i) => words.setBigUint64(at, kept[i], true))
+    const words = new DataView(this.memory.buffer)
+    KEPT.forEach((at, i) => words.setBigUint64(this.thread + at, kept[i], true))
+    if (words.getInt32(this.latch, true) !== DEAD) words.setInt32(this.latch, latch, true)
+  }
+
+  // No call is under way now, unless one ended with a trap.
+  over() {
+    if (!this.stack) return
+    const words = new DataView(this.memory.buffer)
+    if (words.getInt32(this.latch, true) !== 0) words.setInt32(this.latch, DEAD, true)
   }
 
   wait(ms) {
     const fiber = this.running
     if (this.stack) {
-      const words = new DataView(this.memory.buffer, this.thread)
+      const words = new DataView(this.memory.buffer)
       fiber.sp = this.stack.value
-      fiber.kept = KEPT.map((at) => words.getBigUint64(at, true))
+      fiber.kept = KEPT.map((at) => words.getBigUint64(this.thread + at, true))
+      fiber.latch = words.getInt32(this.latch, true)
     }
     return new Promise((resolve) => {
       const done = () => {
@@ -361,6 +380,7 @@ export class Host {
         this.take(fiber, () => {
           fiber.sp = fiber.top
           fiber.kept = NOTHING_KEPT
+          fiber.latch = 0
           resolve()
         })
       }
