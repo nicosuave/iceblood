@@ -10,7 +10,7 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 s=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Quiet,directory=sys.argv[1])); threading.Thread(target=s.serve_forever,daemon=True).start()
 # What the engine says to the window, by the names of the messages.
 LISTEN="""window.said=[]; const W=Worker; window.Worker=class extends W { constructor(...a){ super(...a); this.addEventListener('message',({data})=>{
-  if(!data.said) return said.push(['Broken',data]); const t=new TextDecoder().decode(data.said); const n=t.indexOf('\\n'); const m=JSON.parse(new TextDecoder().decode(data.said.subarray(n+1,n+1+Number(t.slice(0,n).split(' ')[0]))));
+  if(data.module) return; if(!data.said) return said.push(['Broken',data]); const t=new TextDecoder().decode(data.said); const n=t.indexOf('\\n'); const m=JSON.parse(new TextDecoder().decode(data.said.subarray(n+1,n+1+Number(t.slice(0,n).split(' ')[0]))));
   said.push(Object.entries(m)[0]) }) } }"""
 SETUP=['create temp view numbers as select range as n from range(500000)']
 NOTEBOOK="""-- @parts
@@ -35,7 +35,7 @@ with sync_playwright() as pw:
     for suspends in (True,False):
         page=b.new_page(viewport={'width':1360,'height':900}); errors=[]; page.on('pageerror',lambda e: errors.append(str(e))); page.add_init_script(LISTEN)
         if not suspends: page.route('**/host.js',lambda r: r.fulfill(content_type='text/javascript',body=r.fetch().text().replace("typeof WebAssembly.Suspending === 'function'",'false')))
-        page.route('**/sample.json',lambda r: r.fulfill(json={'notebook':'numbers.sql','setup':SETUP})); page.route('**/numbers.sql',lambda r: r.fulfill(body=NOTEBOOK))
+        page.route('**/sample.json',lambda r: r.fulfill(json={'notebook':'numbers.sql','setup':SETUP})); page.route('**/numbers.sql',lambda r: r.fulfill(body=NOTEBOOK)); page.route('**/a-century-of-television/notebook.sql',lambda r: r.fulfill(body='select count(*) as tv from numbers;'))
         said=lambda kind: page.evaluate('k => said.filter(m => m[0] === k).map(m => m[1])',kind)
         until=lambda kind,n: page.wait_for_function('([k, n]) => said.filter(m => m[0] === k).length >= n',arg=[kind,n],timeout=60000)
         page.goto(f'http://127.0.0.1:{s.server_port}/'); until('Done',2); page.wait_for_timeout(1000)
@@ -57,10 +57,21 @@ with sync_playwright() as pw:
             page.mouse.move(200,790); page.wait_for_timeout(500); check('and closes by '+how,page.screenshot(clip=body)==closed)
         # A file of the user's own, by the button's chooser, and a link to a cell.
         page.set_viewport_size({'width':1360,'height':900}); page.wait_for_timeout(500); done=len(said('Done'))
-        page.on('filechooser',lambda c: c.set_files({'name':'Bus riders.csv','mimeType':'text/csv','buffer':b'city,riders\nMadrid,1000\nNew York,2500\n'})); page.wait_for_timeout(300); page.mouse.click(272,96); until('Done',done+2)
+        page.on('filechooser',lambda c: c.set_files({'name':'Bus riders.csv','mimeType':'text/csv','buffer':b'city,riders\nMadrid,1000\nNew York,2500\n'})); page.mouse.click(236,60); page.wait_for_timeout(300); page.mouse.click(272,136); until('Done',done+2)
         own=said('Done')[-1]['table']; check('a chosen file is a table',own['names']==['city','riders'] and own['rows']==2)
+        done=len(said('Done')); page.goto(f'http://127.0.0.1:{s.server_port}/#sql='+quote('-- @two\nselect 1 + 1 as a;\nselect a * 21 as b from two;')); page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'b'",timeout=60000)
+        check('a link opens its cells',len(said('Done'))==done+2 and not errors)
+        page.set_viewport_size({'width':1360,'height':900}); page.goto(f'http://127.0.0.1:{s.server_port}/'); until('Done',2); page.evaluate('window.same = true')
+        # Another notebook of the list: the page, the window and the engine stay.
+        last=lambda name: page.wait_for_function("name => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === name",arg=name,timeout=60000)
+        page.mouse.click(120,206); page.wait_for_url('**/a-century-of-television/'); last('tv')
+        check('another notebook opens without loading the page again',page.evaluate('same') and len(said('Ready'))==1 and page.title().startswith('A century of television') and not errors)
+        done=len(said('Done')); page.go_back(); page.wait_for_function("() => document.title.startsWith('Query')"); until('Done',done+2); page.go_forward(); page.wait_for_function("() => document.title.startsWith('A century')"); last('tv')
+        check('back and forward change it',page.evaluate('same') and len(said('Ready'))==1 and not errors)
+        page.go_back(); last('part'); page.mouse.click(430,300); page.keyboard.press('Escape'); page.keyboard.press('b'); page.keyboard.press('Enter'); page.keyboard.type('select sum(a.range * b.range) from range(3000000) a, range(100000) b'); page.keyboard.press('Control+Enter'); page.wait_for_timeout(700)
+        going=len(said('Done')); page.mouse.click(120,206); until('Ready',2); last('tv')
+        check('a query of the notebook before is stopped',page.evaluate('same') and not errors)
         page.goto(f'http://127.0.0.1:{s.server_port}/#sql='+quote('-- @two\nselect 1 + 1 as a;\nselect a * 21 as b from two;')); page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'b'",timeout=60000)
-        check('a link opens its cells',len(said('Done'))==2 and not errors)
         check('window ABI rejects incompatible frame sizes',page.evaluate('''async () => {
           const { checkLayout } = await import('/canvas.js')
           try { checkLayout({notebook_stride: () => 0}) } catch (e) { return /layout/.test(e.message) }
