@@ -18,6 +18,7 @@ remote/trips.py
 server/descriptor_table.py
 server/crashed.py
 server/query_limits.py
+plain-parquet/closed_pipe.py
 server/full.py
 server/shared_pages.py
 server/held_texts.py 1 24
