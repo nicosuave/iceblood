@@ -183,7 +183,7 @@ def who_may_what():
     r = tried(Ice(BIN, u, place + "/rights"), "SELECT x FROM lake.s.t")
     check("a user who may only read: reads", r[0] == 0, r)
     r = tried(Ice(BIN, u, place + "/rights"), "INSERT INTO lake.s.t VALUES (2)")
-    files = [f for d, _, fs in os.walk(place + "/rights/s/t") for f in fs]
+    files = [f for d, _, fs in os.walk(place + "/rights/s") for f in fs]
     check("a user who may only read: the database's own words, and no file is left", r[0] != 0 and "permission denied" in r[2] and len([f for f in files if f.endswith(".json")]) == 1, (r, files))
     odd = "it''s \\ \"odd\""
     ice(f"CREATE SCHEMA lake.\"o'b\\\"; CREATE TABLE lake.\"o'b\\\".\"t';--\" AS SELECT 3 AS x")

@@ -255,7 +255,7 @@ ATTACH 's3://bucket/warehouse' AS lake (TYPE iceberg, SECRET lake_db, CATALOG_NA
 CREATE TABLE lake.shop.orders AS SELECT 1 AS id;
 ```
 
-The `ATTACH` path is where new tables go: `<path>/<namespace>/<table>`, or `<location>/<table>` if the namespace has the property `location`. It is a URL or an absolute path, and can be `''` for a catalog that gets no new tables. If the directory belongs to another table, such as one that was renamed, the new name gets a UUID as a suffix. The catalog can't vend storage credentials: use [storage secrets](#storage-secrets) or the environment.
+The `ATTACH` path is where new tables and views go: `<path>/<namespace>/<table>-<uuid>`, or `<location>/<table>-<uuid>` if the namespace has the property `location`. It is a URL or an absolute path, and can be `''` for a catalog that gets no new tables. The UUID gives every table a directory of its own, also after another one of its name was renamed or dropped; `WITH (location = '...')` names one without it. The catalog can't vend storage credentials: use [storage secrets](#storage-secrets) or the environment.
 
 | Option | Description |
 |---|---|
