@@ -1,0 +1,1009 @@
+/// ADBC driver dynamic loader, database lifecycle, connection pool (up to 8),
+/// metadata operations, and active query / cancellation registry.
+namespace adbc_host
+
+/// Maximum pooled `AdbcConnection`s per child process.
+pub const MAX_POOL_CONNS: u64 = 8
+/// Maximum retained completed query statuses for trailing error lookup (`GET /v1/query/ID`).
+priv const MAX_RETAINED_QUERIES: u64 = 1024
+/// Timeout for `ConnectionGetStatistics` row count estimate (2 seconds).
+priv const STATS_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// Startup configuration JSON received as the first line on stdin.
+@derive(Eq, Show)
+pub struct StartupConfig {
+    pub token: str
+    pub driver: str
+    pub entrypoint: str = ""
+    pub paths: Vec<str> = []
+    pub options: Vec<(str, str)> = []
+}
+
+/// Parses the startup JSON line from stdin.
+pub fn parse_startup_config(line: [u8]) -> StartupConfig fails { HostError } {
+    let c: std.json.Cursor = std.json.Cursor.new(line)
+    let k: std.json.Kind = c.kind() catch { _ => fail HostError.new(400, "08P01", "startup config is not valid JSON") }
+    if k != .Object { fail HostError.new(400, "08P01", "startup config must be a JSON object") }
+    let token: str = c.opt_str("token") catch { _ => fail HostError.new(400, "08P01", "invalid token field") } ?? ""
+    if token.len() == 0 { fail HostError.new(400, "08P01", "startup config requires a non-empty token") }
+    let driver: str = c.opt_str("driver") catch { _ => fail HostError.new(400, "08P01", "invalid driver field") } ?? ""
+    if driver.len() == 0 { fail HostError.new(400, "08P01", "startup config requires a driver") }
+    let entrypoint: str = c.opt_str("entrypoint") catch { _ => fail HostError.new(400, "08P01", "invalid entrypoint field") } ?? ""
+    let paths: Vec<str> = []
+    if (c.opt_field("paths") catch { _ => fail HostError.new(400, "08P01", "invalid paths field") }) is .Some(pc_v) {
+        let pc: std.json.Cursor = pc_v
+        let pk: std.json.Kind = pc.kind() catch { _ => fail HostError.new(400, "08P01", "invalid paths field") }
+        if pk == .Array {
+            loop {
+                let next: Option<std.json.Cursor> = pc.next_elem() catch { _ => fail HostError.new(400, "08P01", "invalid path entry") }
+                let .Some(el) = next else { break }
+                let s: str = el.as_str() catch { _ => fail HostError.new(400, "08P01", "path entry must be a string") }
+                paths.push(s)
+            }
+        }
+    }
+    let options: Vec<(str, str)> = []
+    if (c.opt_field("options") catch { _ => fail HostError.new(400, "08P01", "invalid options field") }) is .Some(oc_v) {
+        let oc: std.json.Cursor = oc_v
+        let ok: std.json.Kind = oc.kind() catch { _ => fail HostError.new(400, "08P01", "invalid options field") }
+        if ok == .Object {
+            loop {
+                let next: Option<std.json.Field> = oc.next_field() catch { _ => fail HostError.new(400, "08P01", "invalid options entry") }
+                let .Some(f) = next else { break }
+                let key: str = std.bytes.to_str(f.key_raw) catch { _ => fail HostError.new(400, "08P01", "invalid option key") }
+                let val_c: std.json.Cursor = f.value
+                let vk: std.json.Kind = val_c.kind() catch { _ => fail HostError.new(400, "08P01", "invalid option value") }
+                let val: str = match vk {
+                    .Str => val_c.as_str() catch { _ => fail HostError.new(400, "08P01", "invalid option string") }
+                    .Bool => if (val_c.as_bool() catch { std.json.Bad { .. } => false }) { "true" } else { "false" }
+                    .Number => std.text.from_utf8_lossy(val_c.raw() catch { _ => fail HostError.new(400, "08P01", "invalid option number") })
+                    .Null => continue
+                    _ => fail HostError.new(400, "08P01", "option \"$key\" value must be a scalar")
+                }
+                options.push((key, val))
+            }
+        }
+    }
+    StartupConfig { token: move token, driver: move driver, entrypoint: move entrypoint, paths: move paths, options: move options }
+}
+
+/// Loaded ADBC driver function table (immutable after startup).
+@derive(Copy)
+pub struct LoadedDriver {
+    pub table: u64
+    pub slots: u64
+    pub is_1_1: bool
+}
+
+pub fn LoadedDriver.slot(d: LoadedDriver, idx: u64) -> u64 needs { std.Unsafe } {
+    if idx >= d.slots { return 0 }
+    at<u64>(d.table + idx * 8).read()
+}
+
+/// Loads the shared library (never `dlclose`d), resolves the entry point, and initializes
+/// `AdbcDriver` asking for ADBC 1.1 with fallback to 1.0.
+pub fn load_driver(library: str, explicit_entry: str, secrets: [str]) -> LoadedDriver needs { C, Sys, Driver, std.Unsafe } fails { HostError } {
+    let lib: u64 = open_shared_library(library)?
+    let entry: u64 = if explicit_entry.len() > 0 {
+        let p: u64 = lookup_symbol(lib, explicit_entry)?
+        if p == 0 {
+            fail HostError.new(404, "02000", "ADBC entry point \"$explicit_entry\" not found in \"$library\"")
+        }
+        p
+    } else {
+        let derived: str = derive_entrypoint(library)
+        let p: u64 = lookup_symbol(lib, derived)?
+        if p != 0 { p } else {
+            let fallback: u64 = lookup_symbol(lib, "AdbcDriverInit")?
+            if fallback == 0 {
+                fail HostError.new(404, "02000", "ADBC entry point neither \"$derived\" nor \"AdbcDriverInit\" found in \"$library\"")
+            }
+            fallback
+        }
+    }
+
+    let table: u64 = alloc_zeroed(DRIVER_1_1_BYTES)?
+    let err_ptr: u64 = alloc_error(true) catch { e => { free_mem(table); fail e } }
+    let code_1_1: u8 = Driver.init(entry, VERSION_1_1, table, err_ptr)
+    if code_1_1 == STATUS_OK {
+        release_adbc_error(err_ptr)
+        free_mem(err_ptr)
+        return LoadedDriver { table: table, slots: DRIVER_1_1_SLOTS, is_1_1: true }
+    }
+    // Fall back to ADBC 1.0 if driver does not implement 1.1.
+    if code_1_1 == STATUS_NOT_IMPLEMENTED {
+        release_adbc_error(err_ptr)
+        // Re-zero table and err for 1.0 init.
+        for i in 0..DRIVER_1_1_SLOTS { at<u64>(table + i * 8).write(0) }
+        at<AdbcError>(err_ptr).write(AdbcError {})
+        let code_1_0: u8 = Driver.init(entry, VERSION_1_0, table, err_ptr)
+        if code_1_0 == STATUS_OK {
+            release_adbc_error(err_ptr)
+            free_mem(err_ptr)
+            return LoadedDriver { table: table, slots: DRIVER_1_0_SLOTS, is_1_1: false }
+        }
+        let he: HostError = take_adbc_error(err_ptr, code_1_0, "ADBC 1.0 driver init failed", secrets)
+        free_mem(err_ptr)
+        free_mem(table)
+        fail he
+    }
+    let he: HostError = take_adbc_error(err_ptr, code_1_1, "ADBC 1.1 driver init failed", secrets)
+    free_mem(err_ptr)
+    free_mem(table)
+    fail he
+}
+
+/// POSIX RTLD_NOW = 2 on Linux and macOS.
+priv const RTLD_NOW: i32 = 2
+/// Windows LOAD_WITH_ALTERED_SEARCH_PATH (untested on Windows).
+priv const WIN_LOAD_FLAGS: u32 = 0x0000_0008
+
+priv fn open_shared_library(path: str) -> u64 needs { C, Sys, std.Unsafe } fails { HostError } {
+    match std.os.target() {
+        .Linux => {
+            let cp: u64 = alloc_cstr(path)?
+            let h: u64 = Sys.dlopen(cp, RTLD_NOW)
+            free_mem(cp)
+            if h == 0 {
+                let why: str = read_cstr_lossy(Sys.dlerror()) ?? "dlopen failed"
+                fail HostError.new(500, "58030", "cannot load ADBC driver \"$path\": $why")
+            }
+            h
+        }
+        .MacOs => {
+            let cp: u64 = alloc_cstr(path)?
+            let h: u64 = Sys.mac_dlopen(cp, RTLD_NOW)
+            free_mem(cp)
+            if h == 0 {
+                let why: str = read_cstr_lossy(Sys.mac_dlerror()) ?? "dlopen failed"
+                fail HostError.new(500, "58030", "cannot load ADBC driver \"$path\": $why")
+            }
+            h
+        }
+        .Windows => {
+            let wp: u64 = alloc_wide_cstr(path)?
+            let h: u64 = Sys.win_load_library_ex_w(wp, 0, WIN_LOAD_FLAGS)
+            free_mem(wp)
+            if h == 0 {
+                let code: u32 = Sys.win_get_last_error()
+                fail HostError.new(500, "58030", "cannot load ADBC driver \"$path\" (Win32 error $code)")
+            }
+            h
+        }
+        _ => fail HostError.new(501, "0A000", "dynamic ADBC driver loading is unsupported on this OS")
+    }
+}
+
+priv fn lookup_symbol(lib: u64, name: str) -> u64 needs { C, Sys, std.Unsafe } fails { HostError } {
+    let cn: u64 = alloc_cstr(name)?
+    let p: u64 = match std.os.target() {
+        .Linux => Sys.dlsym(lib, cn)
+        .MacOs => Sys.mac_dlsym(lib, cn)
+        .Windows => Sys.win_get_proc_address(lib, cn)
+        _ => 0
+    }
+    free_mem(cn)
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Connection Pool & Active Query / Cancel State
+// ---------------------------------------------------------------------------
+
+/// Guarded C handles for a currently running query so `DELETE /v1/query/ID` can safely
+/// invoke `StatementCancel` / `ConnectionCancel` without racing `StatementRelease`.
+@derive(Copy)
+pub struct ActiveHandles {
+    pub stmt: u64 = 0
+    pub conn: u64 = 0
+    pub cancelled: bool = false
+}
+
+/// Completed or in-progress query state for `GET /v1/query/ID` and `DELETE /v1/query/ID`.
+pub struct QueryRecord {
+    pub id: str
+    /// `"running"`, `"done"`, `"failed"`, or `"cancelled"`.
+    pub state: str
+    pub error: Option<HostError> = .None
+    pub handles: Option<std.sync.Shared<std.sync.Mutex<ActiveHandles>>> = .None
+}
+
+priv struct PoolState {
+    idle: Vec<u64> = []
+    created: u64 = 0
+    closed: bool = false
+}
+
+/// Shared host state across all HTTP request threads.
+pub struct Host {
+    pub token: str
+    pub drv: LoadedDriver
+    pub db: u64
+    pub meta: DriverMeta
+    pub is_postgres: bool
+    pub secrets: Vec<str>
+    priv permits: std.sync.Semaphore
+    priv pool: std.sync.Mutex<PoolState>
+    priv queries: std.sync.Mutex<Vec<QueryRecord>>
+}
+
+/// Opens the driver, initializes the `AdbcDatabase` with `config.options`, opens connection 1,
+/// queries `GetInfo` and current catalog/schema, and returns a `Shared<Host>`.
+pub fn open_host(config: StartupConfig) -> std.sync.Shared<Host> needs { std.sys.Env, std.sys.Fs, C, Sys, Driver, std.Unsafe } fails { HostError } {
+    let secrets: Vec<str> = collect_secrets(config.token, config.options)
+    let resolved: ResolvedDriver = resolve_driver(config.driver, config.entrypoint, config.paths)?
+    let drv: LoadedDriver = load_driver(resolved.library, resolved.entrypoint, secrets)?
+
+    let db: u64 = alloc_zeroed(HANDLE_BYTES)?
+    let err_ptr: u64 = alloc_error(drv.is_1_1) catch { e => { free_mem(db); fail e } }
+    let init_res: Result<u64, HostError> = try {
+        let fn_db_new: u64 = drv.slot(SLOT_DB_NEW)
+        if fn_db_new == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks DatabaseNew") }
+        let c1: u8 = Driver.on1(fn_db_new, db, err_ptr)
+        if c1 != STATUS_OK { fail take_adbc_error(err_ptr, c1, "DatabaseNew failed", secrets) }
+        reset_error(err_ptr, drv.is_1_1)
+
+        // Pass all options via DatabaseSetOption; refused options are an error.
+        let fn_db_set: u64 = drv.slot(SLOT_DB_SET_OPTION)
+        for (k, v) in config.options {
+            if fn_db_set == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks DatabaseSetOption") }
+            let ck: u64 = alloc_cstr(k)?
+            let cv: u64 = alloc_cstr(v) catch { e => { free_mem(ck); fail e } }
+            let cs: u8 = Driver.set_option(fn_db_set, db, ck, cv, err_ptr)
+            free_mem(cv)
+            free_mem(ck)
+            if cs != STATUS_OK {
+                fail take_adbc_error(err_ptr, cs, "driver rejected option \"$k\"", secrets)
+            }
+            reset_error(err_ptr, drv.is_1_1)
+        }
+
+        let fn_db_init: u64 = drv.slot(SLOT_DB_INIT)
+        if fn_db_init == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks DatabaseInit") }
+        let c2: u8 = Driver.on1(fn_db_init, db, err_ptr)
+        if c2 != STATUS_OK { fail take_adbc_error(err_ptr, c2, "DatabaseInit failed", secrets) }
+        reset_error(err_ptr, drv.is_1_1)
+
+        // Open the first connection to verify connectivity and inspect metadata.
+        open_one_connection(drv, db, secrets)?
+    }
+    release_adbc_error(err_ptr)
+    free_mem(err_ptr)
+    let conn0: u64 = match init_res {
+        .Ok(cn) => cn
+        .Err(e) => {
+            release_database_handle(drv, db)
+            fail e
+        }
+    }
+
+    let meta: DriverMeta = probe_driver_meta(drv, conn0, secrets)
+    let is_pg: bool = ascii_lower(meta.vendor).contains("postgres")
+    let host = Host {
+        token: config.token.clone(),
+        drv: drv,
+        db: db,
+        meta: meta,
+        is_postgres: is_pg,
+        secrets: move secrets,
+        permits: std.sync.Semaphore.new(MAX_POOL_CONNS),
+        pool: std.sync.Mutex.new<PoolState>(PoolState { idle: [conn0], created: 1, closed: false }),
+        queries: std.sync.Mutex.new<Vec<QueryRecord>>([]),
+    }
+    std.sync.Shared.new<Host>(move host)
+}
+
+priv fn open_one_connection(drv: LoadedDriver, db: u64, secrets: [str]) -> u64 needs { C, Driver, std.Unsafe } fails { HostError } {
+    let conn: u64 = alloc_zeroed(HANDLE_BYTES)?
+    let err_ptr: u64 = alloc_error(drv.is_1_1) catch { e => { free_mem(conn); fail e } }
+    let res: Result<(), HostError> = try {
+        let fn_new: u64 = drv.slot(SLOT_CONN_NEW)
+        if fn_new == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks ConnectionNew") }
+        let c1: u8 = Driver.on1(fn_new, conn, err_ptr)
+        if c1 != STATUS_OK { fail take_adbc_error(err_ptr, c1, "ConnectionNew failed", secrets) }
+        reset_error(err_ptr, drv.is_1_1)
+
+        let fn_init: u64 = drv.slot(SLOT_CONN_INIT)
+        if fn_init == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks ConnectionInit") }
+        let c2: u8 = Driver.on2(fn_init, conn, db, err_ptr)
+        if c2 != STATUS_OK { fail take_adbc_error(err_ptr, c2, "ConnectionInit failed", secrets) }
+        reset_error(err_ptr, drv.is_1_1)
+
+        // Best-effort read-only mode after ConnectionInit (some drivers like Go Flight SQL
+        // reject unknown options queued before ConnectionInit; ignore unsupported errors here).
+        let fn_set: u64 = drv.slot(SLOT_CONN_SET_OPTION)
+        if fn_set != 0 {
+            let ck: u64 = alloc_cstr("adbc.connection.readonly")?
+            let cv: u64 = alloc_cstr("true") catch { e => { free_mem(ck); fail e } }
+            let _ = Driver.set_option(fn_set, conn, ck, cv, err_ptr)
+            free_mem(cv)
+            free_mem(ck)
+            reset_error(err_ptr, drv.is_1_1)
+        }
+    }
+    release_adbc_error(err_ptr)
+    free_mem(err_ptr)
+    if res is .Err(e) {
+        release_connection_handle(drv, conn)
+        fail e
+    }
+    conn
+}
+
+priv fn release_connection_handle(drv: LoadedDriver, conn: u64) needs { C, Driver, std.Unsafe } {
+    if conn == 0 { return }
+    let fn_rel: u64 = drv.slot(SLOT_CONN_RELEASE)
+    if fn_rel != 0 {
+        if (try alloc_error(drv.is_1_1)).ok() is .Some(err_ptr) {
+            let _ = Driver.on1(fn_rel, conn, err_ptr)
+            release_adbc_error(err_ptr)
+            free_mem(err_ptr)
+        }
+    }
+    free_mem(conn)
+}
+
+priv fn release_database_handle(drv: LoadedDriver, db: u64) needs { C, Driver, std.Unsafe } {
+    if db == 0 { return }
+    let fn_rel: u64 = drv.slot(SLOT_DB_RELEASE)
+    if fn_rel != 0 {
+        if (try alloc_error(drv.is_1_1)).ok() is .Some(err_ptr) {
+            let _ = Driver.on1(fn_rel, db, err_ptr)
+            release_adbc_error(err_ptr)
+            free_mem(err_ptr)
+        }
+    }
+    free_mem(db)
+}
+
+/// Releases one shared reference to `Host`, cleaning up pool and queries if it was the last.
+pub fn release_host(move host: std.sync.Shared<Host>) needs { C, Driver, std.Unsafe } {
+    std.sync.Shared.release_with(move host) { move h =>
+        let Host { drv, db, pool, queries, .. } = move h
+        let ps: PoolState = pool.into_inner()
+        for cn in ps.idle { release_connection_handle(drv, cn) }
+        let qs: Vec<QueryRecord> = queries.into_inner()
+        for q in move qs {
+            if move q.handles is .Some(sh) { sh.release_mutex() }
+        }
+        release_database_handle(drv, db)
+    }
+}
+
+/// Acquires a connection from the pool (creating up to `MAX_POOL_CONNS` on demand).
+pub fn Host.acquire_conn(h: Host) -> u64 needs { C, Driver, std.Unsafe } fails { HostError } {
+    h.permits.acquire(1)
+    let existing: Option<u64> = h.pool.with(|mut p: PoolState| -> Option<u64> {
+        if p.idle.len() > 0 { return p.idle.try_pop() }
+        p.created += 1
+        .None
+    })
+    if existing is .Some(cn) { return cn }
+    match try open_one_connection(h.drv, h.db, h.secrets) {
+        .Ok(cn) => cn
+        .Err(e) => {
+            h.pool.with(|mut p: PoolState| { if p.created > 0 { p.created -= 1 } })
+            h.permits.release(1)
+            fail e
+        }
+    }
+}
+
+/// Returns a connection to the pool.
+pub fn Host.release_conn(h: Host, conn: u64) needs { C, Driver, std.Unsafe } {
+    if conn == 0 { return }
+    let drop_it: bool = h.pool.with(|mut p: PoolState| -> bool {
+        if p.closed { return true }
+        p.idle.push(conn)
+        false
+    })
+    if drop_it { release_connection_handle(h.drv, conn) }
+    h.permits.release(1)
+}
+
+/// Probes driver metadata via `ConnectionGetInfo` and `ConnectionGetOption` (current catalog/schema).
+priv fn probe_driver_meta(drv: LoadedDriver, conn: u64, secrets: [str]) -> DriverMeta needs { C, Driver, std.Unsafe } {
+    let meta = DriverMeta {}
+    let fn_info: u64 = drv.slot(SLOT_CONN_GET_INFO)
+    if fn_info != 0 {
+        if (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() is .Some(stream_ptr) {
+            if (try alloc_error(drv.is_1_1)).ok() is .Some(err_ptr) {
+                let code: u8 = Driver.get_info(fn_info, conn, 0, 0, stream_ptr, err_ptr)
+                release_adbc_error(err_ptr)
+                free_mem(err_ptr)
+                if code == STATUS_OK {
+                    meta = read_get_info_stream(stream_ptr, secrets)
+                    release_c_stream(stream_ptr)
+                }
+            }
+            free_mem(stream_ptr)
+        }
+    }
+    meta.catalog = get_conn_option_str(drv, conn, "adbc.connection.catalog") ?? ""
+    meta.schema = get_conn_option_str(drv, conn, "adbc.connection.db_schema") ?? ""
+    meta
+}
+
+priv fn get_conn_option_str(drv: LoadedDriver, conn: u64, key: str) -> Option<str> needs { C, Driver, std.Unsafe } {
+    let fn_get: u64 = drv.slot(SLOT_CONN_GET_OPTION)
+    if fn_get == 0 { return .None }
+    let ck: u64 = (try alloc_cstr(key)).ok()?
+    let buf_size: u64 = 512
+    let vbuf: u64 = (try alloc_zeroed(buf_size)).ok() ?? { free_mem(ck); return .None }
+    let lbuf: u64 = (try alloc_zeroed(8)).ok() ?? { free_mem(vbuf); free_mem(ck); return .None }
+    let err_ptr: u64 = (try alloc_error(drv.is_1_1)).ok() ?? { free_mem(lbuf); free_mem(vbuf); free_mem(ck); return .None }
+    at<u64>(lbuf).write(buf_size)
+    let code: u8 = Driver.get_option(fn_get, conn, ck, vbuf, lbuf, err_ptr)
+    let out: Option<str> = if code == STATUS_OK {
+        let needed: u64 = at<u64>(lbuf).read()
+        if needed > 0 && needed <= buf_size {
+            read_cstr_lossy(vbuf)
+        } else if needed > buf_size && needed <= 65_536 {
+            let big: u64 = (try alloc_zeroed(needed)).ok() ?? 0
+            if big != 0 {
+                at<u64>(lbuf).write(needed)
+                reset_error(err_ptr, drv.is_1_1)
+                let c2: u8 = Driver.get_option(fn_get, conn, ck, big, lbuf, err_ptr)
+                let s: Option<str> = if c2 == STATUS_OK { read_cstr_lossy(big) } else { .None }
+                free_mem(big)
+                s
+            } else { .None }
+        } else { .None }
+    } else { .None }
+    release_adbc_error(err_ptr)
+    free_mem(err_ptr)
+    free_mem(lbuf)
+    free_mem(vbuf)
+    free_mem(ck)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Active Query Registration & Cancellation
+// ---------------------------------------------------------------------------
+
+/// Registers a running query ID and returns its shared `ActiveHandles` lock.
+pub fn Host.register_query(h: Host, id: str) -> std.sync.Shared<std.sync.Mutex<ActiveHandles>> fails { HostError } {
+    let handles: std.sync.Shared<std.sync.Mutex<ActiveHandles>> = std.sync.Shared.new_mutex<ActiveHandles>(ActiveHandles {})
+    let dup: bool = h.queries.with(|mut qs: Vec<QueryRecord>| -> bool {
+        for q in qs {
+            if q.id == id && q.state == "running" { return true }
+        }
+        qs.push(QueryRecord { id: id.clone(), state: "running", error: .None, handles: .Some(handles.share()) })
+        trim_finished_queries(mut qs)
+        false
+    })
+    if dup {
+        handles.release_mutex()
+        fail HostError.new(409, "42710", "query id \"$id\" is already in use")
+    }
+    handles
+}
+
+/// Marks a query finished (`"done"`, `"failed"`, or `"cancelled"`), dropping its handle reference.
+pub fn Host.finish_query(h: Host, id: str, state: str, err: Option<HostError>) {
+    h.queries.with(|mut qs: Vec<QueryRecord>| {
+        for i in 0..qs.len() {
+            if qs[i].id == id {
+                qs[i].state = state.clone()
+                qs[i].error = err.clone()
+                if std.mem.replace(mut qs[i].handles, .None) is .Some(sh) { sh.release_mutex() }
+                break
+            }
+        }
+        trim_finished_queries(mut qs)
+    })
+}
+
+priv fn trim_finished_queries(mut qs: Vec<QueryRecord>) {
+    while qs.len() > MAX_RETAINED_QUERIES {
+        let drop_idx: Option<u64> = .None
+        for i in 0..qs.len() {
+            if qs[i].state != "running" { drop_idx = .Some(i); break }
+        }
+        let .Some(idx) = drop_idx else { break }
+        let rem: Result<QueryRecord, std.NotFound> = try qs.remove(idx)
+        match move rem {
+            .Ok(removed) => {
+                let QueryRecord { handles, .. } = move removed
+                if move handles is .Some(sh) { sh.release_mutex() }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+/// Returns `(state, error)` for `GET /v1/query/ID`.
+pub fn Host.query_status(h: Host, id: str) -> Option<(str, Option<HostError>)> {
+    h.queries.with(|mut qs: Vec<QueryRecord>| -> Option<(str, Option<HostError>)> {
+        for q in qs {
+            if q.id == id { return .Some((q.state.clone(), q.error.clone())) }
+        }
+        .None
+    })
+}
+
+/// Cancels a running query via `StatementCancel` (1.1), `ConnectionCancel` (1.1), or cooperative flag.
+pub fn Host.cancel_query(h: Host, id: str) needs { C, Driver, std.Unsafe } {
+    let target: Option<std.sync.Shared<std.sync.Mutex<ActiveHandles>>> = h.queries.with(|mut qs: Vec<QueryRecord>| -> Option<std.sync.Shared<std.sync.Mutex<ActiveHandles>>> {
+        for q in qs {
+            if q.id == id {
+                if q.handles is .Some(sh) { return .Some(sh.share()) }
+                return .None
+            }
+        }
+        .None
+    })
+    let .Some(sh) = target else { return }
+    sh.with_mutex(|mut ah: ActiveHandles| {
+        ah.cancelled = true
+        let fn_sc: u64 = h.drv.slot(SLOT_STMT_CANCEL)
+        let fn_cc: u64 = h.drv.slot(SLOT_CONN_CANCEL)
+        if ah.stmt != 0 && fn_sc != 0 {
+            if (try alloc_error(h.drv.is_1_1)).ok() is .Some(err_ptr) {
+                let code: u8 = Driver.on1(fn_sc, ah.stmt, err_ptr)
+                release_adbc_error(err_ptr)
+                // If StatementCancel returned NOT_IMPLEMENTED, fall back to ConnectionCancel.
+                if code == STATUS_NOT_IMPLEMENTED && ah.conn != 0 && fn_cc != 0 {
+                    at<AdbcError>(err_ptr).write(AdbcError { vendor_code: if h.drv.is_1_1 { ERROR_VENDOR_CODE_PRIVATE_DATA } else { 0 } })
+                    let _ = Driver.on1(fn_cc, ah.conn, err_ptr)
+                    release_adbc_error(err_ptr)
+                }
+                free_mem(err_ptr)
+            }
+        } else if ah.conn != 0 && fn_cc != 0 {
+            if (try alloc_error(h.drv.is_1_1)).ok() is .Some(err_ptr) {
+                let _ = Driver.on1(fn_cc, ah.conn, err_ptr)
+                release_adbc_error(err_ptr)
+                free_mem(err_ptr)
+            }
+        }
+    })
+    sh.release_mutex()
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Driver Operations (Metadata, Schema, Statistics)
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/adbc/schemas`: returns `(catalog, schema)` pairs via `GetObjects(DB_SCHEMAS)`.
+pub fn Host.list_schemas(h: Host) -> Vec<(Option<str>, Option<str>)> needs { C, Driver, std.Unsafe } fails { HostError } {
+    let fn_obj: u64 = h.drv.slot(SLOT_CONN_GET_OBJECTS)
+    if fn_obj == 0 { fail HostError.new(501, "0A000", "ADBC driver does not implement ConnectionGetObjects") }
+    let conn: u64 = h.acquire_conn()?
+    defer h.release_conn(conn)
+
+    let only_cat: Option<str> = if h.is_postgres && h.meta.catalog.len() > 0 { .Some(h.meta.catalog.clone()) } else { .None }
+    let cat_pat: u64 = if only_cat is .Some(c) { alloc_cstr(escape_like_pattern(c))? } else { 0 }
+    defer free_mem(cat_pat)
+    let stream_ptr: u64 = alloc_zeroed(ARROW_STREAM_BYTES)?
+    defer free_mem(stream_ptr)
+    let err_ptr: u64 = alloc_error(h.drv.is_1_1)?
+    defer free_mem(err_ptr)
+
+    let code: u8 = Driver.get_objects(fn_obj, conn, OBJECT_DEPTH_DB_SCHEMAS, cat_pat, 0, 0, 0, 0, stream_ptr, err_ptr)
+    if code != STATUS_OK { fail take_adbc_error(err_ptr, code, "ConnectionGetObjects failed", h.secrets) }
+    release_adbc_error(err_ptr)
+    defer release_c_stream(stream_ptr)
+    read_get_objects_schemas(stream_ptr, only_cat, h.secrets)?
+}
+
+/// `POST /v1/adbc/tables`: returns tables in `(catalog, schema)` via `GetObjects(TABLES)`.
+pub fn Host.list_tables(h: Host, catalog: Option<str>, schema: Option<str>) -> Vec<TableEntry> needs { C, Driver, std.Unsafe } fails { HostError } {
+    let fn_obj: u64 = h.drv.slot(SLOT_CONN_GET_OBJECTS)
+    if fn_obj == 0 { fail HostError.new(501, "0A000", "ADBC driver does not implement ConnectionGetObjects") }
+    let conn: u64 = h.acquire_conn()?
+    defer h.release_conn(conn)
+
+    let want_cat: Option<str> = opt_level(catalog)
+    let want_sch: Option<str> = opt_level(schema)
+    let cat_pat: u64 = if want_cat is .Some(c) { alloc_cstr(escape_like_pattern(c))? } else { 0 }
+    defer free_mem(cat_pat)
+    let sch_pat: u64 = if want_sch is .Some(s) { alloc_cstr(escape_like_pattern(s))? } else { 0 }
+    defer free_mem(sch_pat)
+    let stream_ptr: u64 = alloc_zeroed(ARROW_STREAM_BYTES)?
+    defer free_mem(stream_ptr)
+    let err_ptr: u64 = alloc_error(h.drv.is_1_1)?
+    defer free_mem(err_ptr)
+
+    let code: u8 = Driver.get_objects(fn_obj, conn, OBJECT_DEPTH_TABLES, cat_pat, sch_pat, 0, 0, 0, stream_ptr, err_ptr)
+    if code != STATUS_OK { fail take_adbc_error(err_ptr, code, "ConnectionGetObjects failed", h.secrets) }
+    release_adbc_error(err_ptr)
+    defer release_c_stream(stream_ptr)
+    read_get_objects_tables(stream_ptr, want_cat, want_sch, h.secrets)?
+}
+
+/// `POST /v1/adbc/table`: returns `(schema_ipc_bytes, estimated_rows)`.
+/// Uses `GetTableSchema`, queries PostgreSQL `information_schema.columns` for NUMERIC precision
+/// when needed, and fetches `GetStatistics` row count with a 2 s timeout.
+pub fn Host.describe_table(
+    host_sh: std.sync.Shared<Host>,
+    catalog: Option<str>,
+    schema: Option<str>,
+    name: str,
+) -> (Vec<u8>, Option<u64>) needs { C, Sys, Driver, ThreadEntry, std.Unsafe } fails { HostError } {
+    if name.len() == 0 { fail HostError.new(400, "42000", "table name is required") }
+    let want_cat: Option<str> = opt_level(catalog)
+    let want_sch: Option<str> = opt_level(schema)
+
+    let desc_res: Result<(arrow.Schema, bool), HostError> = host_sh.with(|h: Host| -> Result<(arrow.Schema, bool), HostError> {
+        try {
+            let fn_ts: u64 = h.drv.slot(SLOT_CONN_GET_TABLE_SCHEMA)
+            if fn_ts == 0 { fail HostError.new(501, "0A000", "ADBC driver does not implement ConnectionGetTableSchema") }
+            let conn: u64 = h.acquire_conn()?
+            defer h.release_conn(conn)
+
+            let c_cat: u64 = if want_cat is .Some(c) { alloc_cstr(c)? } else { 0 }
+            defer free_mem(c_cat)
+            let c_sch: u64 = if want_sch is .Some(s) { alloc_cstr(s)? } else { 0 }
+            defer free_mem(c_sch)
+            let c_tbl: u64 = alloc_cstr(name)?
+            defer free_mem(c_tbl)
+            let out_schema: u64 = alloc_zeroed(ARROW_SCHEMA_BYTES)?
+            defer free_mem(out_schema)
+            let err_ptr: u64 = alloc_error(h.drv.is_1_1)?
+            defer free_mem(err_ptr)
+
+            let code: u8 = Driver.get_table_schema(fn_ts, conn, c_cat, c_sch, c_tbl, out_schema, err_ptr)
+            if code != STATUS_OK {
+                let he: HostError = take_adbc_error(err_ptr, code, "table \"$name\" not found", h.secrets)
+                if code == STATUS_NOT_FOUND || he.sqlstate == "42P01" || ascii_lower(he.message).contains("not found") || ascii_lower(he.message).contains("does not exist") {
+                    fail HostError { status: 404, sqlstate: "42P01", message: he.message, vendor_code: he.vendor_code }
+                }
+                fail he
+            }
+            release_adbc_error(err_ptr)
+            defer release_c_schema(out_schema)
+
+            // If PostgreSQL and at least one column is NUMERIC, query information_schema.columns for (precision, scale).
+            let pg_nums: Vec<(str, u8, i8)> = if h.is_postgres && schema_has_pg_numeric(out_schema) {
+                query_pg_numeric_precisions(h, conn, want_cat, want_sch, name)
+            } else { [] }
+
+            let (sch, _) = import_schema(out_schema, [], pg_nums, true, true)?
+            (move sch, h.drv.slot(SLOT_CONN_GET_STATISTICS) != 0)
+        }
+    })
+    let (arrow_schema, has_stats): (arrow.Schema, bool) = match move desc_res {
+        .Ok(v) => move v
+        .Err(e) => fail e
+    }
+
+    let ipc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let opts = arrow.IpcWriteOptions { alignment: 8, compression: .None }
+    let _ = arrow.write_schema_message(mut ipc, arrow_schema, opts) catch { e => {
+        fail HostError.new(500, "XX000", "failed to encode table Arrow schema: $e")
+    } }
+    arrow.write_end_of_stream(mut ipc)
+
+    let est: Option<u64> = if has_stats {
+        fetch_table_row_estimate(host_sh, want_cat, want_sch, name)
+    } else { .None }
+    (ipc.into_vec(), est)
+}
+
+priv fn schema_has_pg_numeric(schema_ptr: u64) -> bool needs { C, std.Unsafe } {
+    let s: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
+    if s.n_children <= 0 { return false }
+    for i in 0..s.n_children.to_u64() {
+        let cs_ptr: u64 = at<u64>(s.children + i * 8).read()
+        let meta: Vec<arrow.MetadataEntry> = read_schema_metadata(at<ArrowSchema>(cs_ptr).read().metadata)
+        if is_pg_numeric_meta(meta) { return true }
+    }
+    false
+}
+
+/// Queries PostgreSQL `information_schema.columns` for `(column_name, numeric_precision, numeric_scale)`.
+priv fn query_pg_numeric_precisions(
+    h: Host,
+    conn: u64,
+    catalog: Option<str>,
+    schema: Option<str>,
+    table: str,
+) -> Vec<(str, u8, i8)> needs { C, Driver, std.Unsafe } {
+    let out: Vec<(str, u8, i8)> = []
+    let eff_schema: str = schema ?? (if h.meta.schema.len() > 0 { h.meta.schema.clone() } else { "public" })
+    let sql: str = "SELECT column_name, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_schema = ${sql_quote_literal(eff_schema)} AND table_name = ${sql_quote_literal(table)} AND numeric_precision IS NOT NULL AND numeric_scale IS NOT NULL"
+    if catalog is .Some(cat) {
+        sql = "$sql AND table_catalog = ${sql_quote_literal(cat)}"
+    }
+    let fn_snew: u64 = h.drv.slot(SLOT_STMT_NEW)
+    let fn_ssql: u64 = h.drv.slot(SLOT_STMT_SET_SQL_QUERY)
+    let fn_exec: u64 = h.drv.slot(SLOT_STMT_EXECUTE_QUERY)
+    let fn_srel: u64 = h.drv.slot(SLOT_STMT_RELEASE)
+    if fn_snew == 0 || fn_ssql == 0 || fn_exec == 0 { return out }
+
+    let stmt: u64 = (try alloc_zeroed(HANDLE_BYTES)).ok() ?? return out
+    let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? { free_mem(stmt); return out }
+    let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? { free_mem(stream_ptr); free_mem(stmt); return out }
+    let csql: u64 = (try alloc_cstr(sql)).ok() ?? { free_mem(err_ptr); free_mem(stream_ptr); free_mem(stmt); return out }
+    let stmt_inited: bool = false
+    let stream_inited: bool = false
+
+    if Driver.on2(fn_snew, conn, stmt, err_ptr) == STATUS_OK {
+        stmt_inited = true
+        reset_error(err_ptr, h.drv.is_1_1)
+        if Driver.on2(fn_ssql, stmt, csql, err_ptr) == STATUS_OK {
+            reset_error(err_ptr, h.drv.is_1_1)
+            if Driver.execute_query(fn_exec, stmt, stream_ptr, 0, err_ptr) == STATUS_OK {
+                stream_inited = true
+                let sch_ptr: u64 = (try alloc_zeroed(ARROW_SCHEMA_BYTES)).ok() ?? 0
+                let arr_ptr: u64 = (try alloc_zeroed(ARROW_ARRAY_BYTES)).ok() ?? 0
+                if sch_ptr != 0 && arr_ptr != 0 {
+                    match try {
+                        stream_get_schema(stream_ptr, sch_ptr, h.secrets)?
+                        let rs: ArrowSchema = at<ArrowSchema>(sch_ptr).read()
+                        if rs.n_children >= 3 {
+                            let s0: u64 = at<u64>(rs.children).read()
+                            let s1: u64 = at<u64>(rs.children + 8).read()
+                            let s2: u64 = at<u64>(rs.children + 16).read()
+                            while stream_get_next(stream_ptr, arr_ptr, h.secrets)? {
+                                let a: ArrowArray = at<ArrowArray>(arr_ptr).read()
+                                if a.length > 0 && a.n_children >= 3 {
+                                    let c0: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
+                                    let c1: ArrowArray = at<ArrowArray>(at<u64>(a.children + 8).read()).read()
+                                    let c2: ArrowArray = at<ArrowArray>(at<u64>(a.children + 16).read()).read()
+                                    for r in 0..a.length.to_u64() {
+                                        let row: u64 = a.offset.to_u64() + r
+                                        if read_c_opt_str(c0, s0, row) is .Some(cname) {
+                                            if read_c_opt_i64(c1, s1, row) is .Some(p) && read_c_opt_i64(c2, s2, row) is .Some(sc) {
+                                                if p >= 1 && p <= 38 && sc >= 0 && sc <= p {
+                                                    out.push((cname, p.to_u8(), sc.to_i8()))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                release_c_array(arr_ptr)
+                            }
+                        }
+                    } {
+                        .Ok(_) => ()
+                        .Err(HostError { .. }) => ()
+                    }
+                    release_c_array(arr_ptr)
+                    release_c_schema(sch_ptr)
+                }
+                free_mem(arr_ptr)
+                free_mem(sch_ptr)
+            }
+        }
+    }
+    if stream_inited { release_c_stream(stream_ptr) }
+    if stmt_inited && fn_srel != 0 {
+        reset_error(err_ptr, h.drv.is_1_1)
+        let _ = Driver.on1(fn_srel, stmt, err_ptr)
+    }
+    release_adbc_error(err_ptr)
+    free_mem(csql)
+    free_mem(err_ptr)
+    free_mem(stream_ptr)
+    free_mem(stmt)
+    out
+}
+
+priv struct StatsJob {
+    host: std.sync.Shared<Host>
+    catalog: Option<str>
+    schema: Option<str>
+    table: str
+    done: std.sync.Shared<std.sync.Mutex<StatsResult>>
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+@derive(Copy)
+priv struct StatsResult {
+    finished: bool = false
+    rows: Option<u64> = .None
+    conn: u64 = 0
+}
+
+/// C-ABI entry trampoline so a detached OS thread can open `std.Unsafe` and `C`/`Driver`.
+@c_fn("iceblood_adbc_host_run_stats")
+pub fn on_run_stats(handle: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { C, Driver } {
+            let key: std.hot.BoxKey<StatsJob> = std.hot.box_key<StatsJob>()
+            if std.hot.try_box_lease<StatsJob>(handle, key) is .Claimed { value: (lease, job) } {
+                std.hot.box_retire(move lease)
+                run_stats_job(move job)
+            }
+        }
+    }
+    0
+}
+
+@target(os: "windows")
+@c_fn("iceblood_adbc_host_run_stats_win")
+pub fn on_run_stats_win(handle: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { C, Driver } {
+            let key: std.hot.BoxKey<StatsJob> = std.hot.box_key<StatsJob>()
+            if std.hot.try_box_lease<StatsJob>(handle, key) is .Claimed { value: (lease, job) } {
+                std.hot.box_retire(move lease)
+                run_stats_job(move job)
+            }
+        }
+    }
+    0
+}
+
+/// Calls `ConnectionGetStatistics` for a single table on a worker OS thread, giving up after 2 s.
+priv fn fetch_table_row_estimate(
+    host_sh: std.sync.Shared<Host>,
+    catalog: Option<str>,
+    schema: Option<str>,
+    table: str,
+) -> Option<u64> needs { C, Sys, Driver, ThreadEntry, std.Unsafe } {
+    let done: std.sync.Shared<std.sync.Mutex<StatsResult>> = std.sync.Shared.new_mutex<StatsResult>(StatsResult {})
+    let flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let job = StatsJob {
+        host: host_sh.share(),
+        catalog: catalog.clone(),
+        schema: schema.clone(),
+        table: table.clone(),
+        done: done.share(),
+        flag: flag.share(),
+    }
+    let handle: u64 = match std.hot.try_box_new_shared<StatsJob>(move job) {
+        .Ok(h) => h
+        .Err(back) => {
+            let StatsJob { host, done: d, flag: f, .. } = move back
+            release_host(move host)
+            d.release_mutex()
+            f.release()
+            done.release_mutex()
+            flag.release()
+            return .None
+        }
+    }
+    if !spawn_detached_os_thread(THREAD_KIND_STATS, handle) {
+        let key: std.hot.BoxKey<StatsJob> = std.hot.box_key<StatsJob>()
+        if std.hot.try_box_lease<StatsJob>(handle, key) is .Claimed { value: (lease, back) } {
+            std.hot.box_retire(move lease)
+            let StatsJob { host, done: d, flag: f, .. } = move back
+            release_host(move host)
+            d.release_mutex()
+            f.release()
+        }
+        done.release_mutex()
+        flag.release()
+        return .None
+    }
+    let in_time: bool = flag.with(|wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(STATS_TIMEOUT_NS) })
+    let out: Option<u64> = if in_time {
+        done.with_mutex(|mut r: StatsResult| -> Option<u64> { r.rows })
+    } else {
+        // Cancel the in-flight GetStatistics connection if driver supports ConnectionCancel.
+        let cn: u64 = done.with_mutex(|mut r: StatsResult| -> u64 { r.conn })
+        if cn != 0 {
+            host_sh.with(|h: Host| {
+                let fn_cc: u64 = h.drv.slot(SLOT_CONN_CANCEL)
+                if fn_cc != 0 {
+                    if (try alloc_error(h.drv.is_1_1)).ok() is .Some(ep) {
+                        let _ = Driver.on1(fn_cc, cn, ep)
+                        release_adbc_error(ep)
+                        free_mem(ep)
+                    }
+                }
+            })
+        }
+        .None
+    }
+    done.release_mutex()
+    flag.release()
+    out
+}
+
+priv fn run_stats_job(move j: StatsJob) needs { C, Driver, std.Unsafe } {
+    let StatsJob { host, catalog, schema, table, done, flag } = move j
+    let rows: Option<u64> = host.with(|h: Host| -> Option<u64> {
+        let fn_st: u64 = h.drv.slot(SLOT_CONN_GET_STATISTICS)
+        if fn_st == 0 { return .None }
+        let conn: u64 = (try h.acquire_conn()).ok() ?? return .None
+        done.with_mutex(|mut r: StatsResult| { r.conn = conn })
+        let c_cat: u64 = if catalog is .Some(c) { (try alloc_cstr(escape_like_pattern(c))).ok() ?? 0 } else { 0 }
+        let c_sch: u64 = if schema is .Some(s) { (try alloc_cstr(escape_like_pattern(s))).ok() ?? 0 } else { 0 }
+        let c_tbl: u64 = (try alloc_cstr(escape_like_pattern(table))).ok() ?? 0
+        let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? 0
+        let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? 0
+        let est: Option<u64> = if c_tbl != 0 && stream_ptr != 0 && err_ptr != 0 {
+            let code: u8 = Driver.get_statistics(fn_st, conn, c_cat, c_sch, c_tbl, 1u8, stream_ptr, err_ptr)
+            release_adbc_error(err_ptr)
+            if code == STATUS_OK {
+                let got: Option<u64> = read_get_statistics_row_count(stream_ptr, catalog, schema, table, h.secrets)
+                release_c_stream(stream_ptr)
+                got
+            } else { .None }
+        } else { .None }
+        free_mem(err_ptr)
+        free_mem(stream_ptr)
+        free_mem(c_tbl)
+        free_mem(c_sch)
+        free_mem(c_cat)
+        done.with_mutex(|mut r: StatsResult| { r.conn = 0 })
+        h.release_conn(conn)
+        est
+    })
+    done.with_mutex(|mut r: StatsResult| {
+        r.rows = rows
+        r.finished = true
+    })
+    flag.with(|wf: std.sync.WaitFlag| { wf.notify_all() })
+    done.release_mutex()
+    flag.release()
+    release_host(move host)
+}
+
+/// `POST /v1/schema`: returns the Arrow IPC schema stream for `sql`.
+/// Uses `StatementExecuteSchema` (1.1), falling back to `StatementExecuteQuery` + `get_schema`
+/// without reading rows when the driver lacks it.
+pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: bool) -> Vec<u8> needs { C, Driver, std.Unsafe } fails { HostError } {
+    let fn_snew: u64 = h.drv.slot(SLOT_STMT_NEW)
+    let fn_ssql: u64 = h.drv.slot(SLOT_STMT_SET_SQL_QUERY)
+    let fn_srel: u64 = h.drv.slot(SLOT_STMT_RELEASE)
+    if fn_snew == 0 || fn_ssql == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks StatementNew or StatementSetSqlQuery") }
+    let conn: u64 = h.acquire_conn()?
+    defer h.release_conn(conn)
+
+    let stmt: u64 = alloc_zeroed(HANDLE_BYTES)?
+    defer free_mem(stmt)
+    let err_ptr: u64 = alloc_error(h.drv.is_1_1)?
+    defer free_mem(err_ptr)
+
+    let c1: u8 = Driver.on2(fn_snew, conn, stmt, err_ptr)
+    if c1 != STATUS_OK { fail take_adbc_error(err_ptr, c1, "StatementNew failed", h.secrets) }
+    reset_error(err_ptr, h.drv.is_1_1)
+    defer {
+        if fn_srel != 0 {
+            reset_error(err_ptr, h.drv.is_1_1)
+            let _ = Driver.on1(fn_srel, stmt, err_ptr)
+            release_adbc_error(err_ptr)
+        }
+    }
+
+    let csql: u64 = alloc_cstr(sql)?
+    let c2: u8 = Driver.on2(fn_ssql, stmt, csql, err_ptr)
+    free_mem(csql)
+    if c2 != STATUS_OK { fail take_adbc_error(err_ptr, c2, "StatementSetSqlQuery failed", h.secrets) }
+    reset_error(err_ptr, h.drv.is_1_1)
+
+    let c_schema_ptr: u64 = alloc_zeroed(ARROW_SCHEMA_BYTES)?
+    defer free_mem(c_schema_ptr)
+
+    let got_schema: bool = false
+    let fn_ex_schema: u64 = h.drv.slot(SLOT_STMT_EXECUTE_SCHEMA)
+    if fn_ex_schema != 0 {
+        let cs: u8 = Driver.on2(fn_ex_schema, stmt, c_schema_ptr, err_ptr)
+        if cs == STATUS_OK {
+            release_adbc_error(err_ptr)
+            got_schema = true
+        } else if cs != STATUS_NOT_IMPLEMENTED {
+            fail take_adbc_error(err_ptr, cs, "StatementExecuteSchema failed", h.secrets)
+        } else {
+            reset_error(err_ptr, h.drv.is_1_1)
+        }
+    }
+
+    if !got_schema {
+        let fn_exec: u64 = h.drv.slot(SLOT_STMT_EXECUTE_QUERY)
+        if fn_exec == 0 { fail HostError.new(501, "0A000", "ADBC driver lacks StatementExecuteQuery") }
+        let stream_ptr: u64 = alloc_zeroed(ARROW_STREAM_BYTES)?
+        defer free_mem(stream_ptr)
+        let ce: u8 = Driver.execute_query(fn_exec, stmt, stream_ptr, 0, err_ptr)
+        if ce != STATUS_OK { fail take_adbc_error(err_ptr, ce, "StatementExecuteQuery failed", h.secrets) }
+        release_adbc_error(err_ptr)
+        defer release_c_stream(stream_ptr)
+        stream_get_schema(stream_ptr, c_schema_ptr, h.secrets)?
+    }
+
+    defer release_c_schema(c_schema_ptr)
+    let (arrow_schema, _) = import_schema(c_schema_ptr, overrides, [], sql_types, false)?
+    let ipc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let opts = arrow.IpcWriteOptions { alignment: 8, compression: .None }
+    let _ = arrow.write_schema_message(mut ipc, arrow_schema, opts) catch { e => {
+        fail HostError.new(500, "XX000", "failed to encode Arrow schema: $e")
+    } }
+    arrow.write_end_of_stream(mut ipc)
+    ipc.into_vec()
+}

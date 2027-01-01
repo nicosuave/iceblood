@@ -1,0 +1,432 @@
+/// ADBC metadata decoding (`GetInfo`, `GetObjects`, `GetStatistics`, `GetTableSchema`)
+/// and PostgreSQL `information_schema.columns` NUMERIC precision lookup.
+namespace adbc_host
+
+/// Database and driver identification reported on stdout startup handshake.
+@derive(Eq, Show)
+pub struct DriverMeta {
+    pub vendor: str = ""
+    pub vendor_version: str = ""
+    pub driver: str = ""
+    pub driver_version: str = ""
+    pub catalog: str = ""
+    pub schema: str = ""
+}
+
+/// One table entry returned by `POST /v1/adbc/tables`.
+@derive(Eq, Show)
+pub struct TableEntry {
+    pub name: str
+    pub table_type: str
+}
+
+/// Escapes SQL LIKE wildcards (`%`, `_`, `\`) for `GetObjects` pattern arguments.
+pub fn escape_like_pattern(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for c in std.bytes.of_str(s) {
+        if c == '%' || c == '_' || c == '\\' { out.push('\\') }
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Normalizes empty catalog/schema names from drivers (e.g. SQLite `""`) to `.None` (JSON `null`).
+pub fn opt_level(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) if s.len() > 0 => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Reads an optional string element at `row` from a C Arrow string column (`u` or `U`).
+priv fn read_c_opt_str(a: ArrowArray, schema_ptr: u64, row: u64) -> Option<str> needs { C, std.Unsafe } {
+    if a.length <= 0 || row >= a.length.to_u64() { return .None }
+    let idx: u64 = a.offset.to_u64() + row
+    if a.n_buffers > 0 && a.buffers != 0 && a.null_count != 0 {
+        let vptr: u64 = at<u64>(a.buffers).read()
+        if vptr != 0 {
+            let byte: u8 = at<u8>(vptr + idx / 8).read()
+            if ((byte >> (idx % 8).to_u8()) & 1) == 0 { return .None }
+        }
+    }
+    let fmt: str = read_cstr_lossy(at<ArrowSchema>(schema_ptr).read().format) ?? ""
+    if a.n_buffers < 3 || a.buffers == 0 { return .None }
+    let obuf: u64 = at<u64>(a.buffers + 8).read()
+    let dbuf: u64 = at<u64>(a.buffers + 16).read()
+    if obuf == 0 { return .None }
+    let (start, end): (u64, u64) = if fmt == "U" {
+        let s0: i64 = at<i64>(obuf + idx * 8).read()
+        let s1: i64 = at<i64>(obuf + (idx + 1) * 8).read()
+        if s0 < 0 || s1 < s0 { return .None }
+        (s0.to_u64(), s1.to_u64())
+    } else {
+        let s0: i32 = at<i32>(obuf + idx * 4).read()
+        let s1: i32 = at<i32>(obuf + (idx + 1) * 4).read()
+        if s0 < 0 || s1 < s0 { return .None }
+        (s0.to_u64(), s1.to_u64())
+    }
+    if end == start { return .Some("") }
+    if dbuf == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(read_bytes(dbuf + start, end - start)))
+}
+
+priv fn c_is_valid(a: ArrowArray, row: u64) -> bool needs { std.Unsafe } {
+    if a.length <= 0 || row >= a.length.to_u64() { return false }
+    if a.n_buffers <= 0 || a.buffers == 0 || a.null_count == 0 { return true }
+    let vptr: u64 = at<u64>(a.buffers).read()
+    if vptr == 0 { return true }
+    let idx: u64 = a.offset.to_u64() + row
+    ((at<u8>(vptr + idx / 8).read() >> (idx % 8).to_u8()) & 1) == 1
+}
+
+/// Reads list range `(start, end)` at `row` of a C Arrow list array (`+l` or `+L`).
+priv fn read_c_list_range(a: ArrowArray, schema_ptr: u64, row: u64) -> Option<(u64, u64)> needs { C, std.Unsafe } {
+    if !c_is_valid(a, row) || a.n_buffers < 2 || a.buffers == 0 { return .None }
+    let idx: u64 = a.offset.to_u64() + row
+    let obuf: u64 = at<u64>(a.buffers + 8).read()
+    if obuf == 0 { return .None }
+    let fmt: str = read_cstr_lossy(at<ArrowSchema>(schema_ptr).read().format) ?? ""
+    if fmt == "+L" {
+        let s0: i64 = at<i64>(obuf + idx * 8).read()
+        let s1: i64 = at<i64>(obuf + (idx + 1) * 8).read()
+        if s0 < 0 || s1 < s0 { return .None }
+        .Some((s0.to_u64(), s1.to_u64()))
+    } else {
+        let s0: i32 = at<i32>(obuf + idx * 4).read()
+        let s1: i32 = at<i32>(obuf + (idx + 1) * 4).read()
+        if s0 < 0 || s1 < s0 { return .None }
+        .Some((s0.to_u64(), s1.to_u64()))
+    }
+}
+
+/// Decodes `AdbcConnectionGetInfo` stream into `DriverMeta` (vendor, driver, versions).
+/// GetInfo schema: `(info_name: uint32, info_value: dense_union<0: utf8, ...>)`.
+pub fn read_get_info_stream(stream_ptr: u64, secrets: [str]) -> DriverMeta needs { C, Driver, std.Unsafe } {
+    let meta = DriverMeta {}
+    let schema_ptr: u64 = alloc_zeroed(ARROW_SCHEMA_BYTES) catch { HostError { .. } => return meta }
+    let array_ptr: u64 = alloc_zeroed(ARROW_ARRAY_BYTES) catch { HostError { .. } => { free_mem(schema_ptr); return meta } }
+    if (try stream_get_schema(stream_ptr, schema_ptr, secrets)).is_ok() {
+        let rs: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
+        if rs.n_children >= 2 {
+            let val_s_ptr: u64 = at<u64>(rs.children + 8).read()
+            let val_s: ArrowSchema = at<ArrowSchema>(val_s_ptr).read()
+            loop {
+                let more: bool = match try stream_get_next(stream_ptr, array_ptr, secrets) {
+                    .Ok(v) => v
+                    .Err(HostError { .. }) => false
+                }
+                if !more { break }
+                let a: ArrowArray = at<ArrowArray>(array_ptr).read()
+                if a.length > 0 && a.n_children >= 2 {
+                    let code_a: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
+                    let union_a: ArrowArray = at<ArrowArray>(at<u64>(a.children + 8).read()).read()
+                    if code_a.n_buffers >= 2 && code_a.buffers != 0 && union_a.n_buffers >= 2 && union_a.buffers != 0 && union_a.n_children >= 1 && val_s.n_children >= 1 {
+                        let cbuf: u64 = at<u64>(code_a.buffers + 8).read()
+                        let tbuf: u64 = at<u64>(union_a.buffers).read()
+                        let obuf: u64 = at<u64>(union_a.buffers + 8).read()
+                        let str_a: ArrowArray = at<ArrowArray>(at<u64>(union_a.children).read()).read()
+                        let str_s_ptr: u64 = at<u64>(val_s.children).read()
+                        for r in 0..a.length.to_u64() {
+                            let cidx: u64 = code_a.offset.to_u64() + a.offset.to_u64() + r
+                            let uidx: u64 = union_a.offset.to_u64() + a.offset.to_u64() + r
+                            let code: u32 = at<u32>(cbuf + cidx * 4).read()
+                            let type_id: i8 = at<i8>(tbuf + uidx).read()
+                            if type_id != 0 { continue }
+                            let child_row: i32 = at<i32>(obuf + uidx * 4).read()
+                            if child_row < 0 { continue }
+                            let .Some(s) = read_c_opt_str(str_a, str_s_ptr, child_row.to_u64()) else { continue }
+                            match code {
+                                INFO_VENDOR_NAME => meta.vendor = s
+                                INFO_VENDOR_VERSION => meta.vendor_version = s
+                                INFO_DRIVER_NAME => meta.driver = s
+                                INFO_DRIVER_VERSION => meta.driver_version = s
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                release_c_array(array_ptr)
+            }
+        }
+    }
+    release_c_array(array_ptr)
+    release_c_schema(schema_ptr)
+    free_mem(array_ptr)
+    free_mem(schema_ptr)
+    meta
+}
+
+/// Decodes `AdbcConnectionGetObjects(depth=DB_SCHEMAS)` stream into `(catalog, schema)` pairs.
+/// Missing levels (null or empty string) come back as `.None`.
+pub fn read_get_objects_schemas(
+    stream_ptr: u64,
+    only_catalog: Option<str>,
+    secrets: [str],
+) -> Vec<(Option<str>, Option<str>)> needs { C, Driver, std.Unsafe } fails { HostError } {
+    let out: Vec<(Option<str>, Option<str>)> = []
+    let schema_ptr: u64 = alloc_zeroed(ARROW_SCHEMA_BYTES)?
+    let array_ptr: u64 = alloc_zeroed(ARROW_ARRAY_BYTES) catch { e => { free_mem(schema_ptr); fail e } }
+    let res: Result<(), HostError> = try {
+        stream_get_schema(stream_ptr, schema_ptr, secrets)?
+        let rs: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
+        if rs.n_children < 2 { fail HostError.new(500, "XX000", "GetObjects schema has fewer than 2 columns") }
+        let cat_s_ptr: u64 = at<u64>(rs.children).read()
+        let list_s_ptr: u64 = at<u64>(rs.children + 8).read()
+        let list_s: ArrowSchema = at<ArrowSchema>(list_s_ptr).read()
+        if list_s.n_children != 1 { fail HostError.new(500, "XX000", "GetObjects catalog_db_schemas is not a list") }
+        let dbs_struct_s_ptr: u64 = at<u64>(list_s.children).read()
+        let dbs_struct_s: ArrowSchema = at<ArrowSchema>(dbs_struct_s_ptr).read()
+        if dbs_struct_s.n_children < 1 { fail HostError.new(500, "XX000", "GetObjects DB_SCHEMA_SCHEMA has no fields") }
+        let dbs_name_s_ptr: u64 = at<u64>(dbs_struct_s.children).read()
+
+        while stream_get_next(stream_ptr, array_ptr, secrets)? {
+            let a: ArrowArray = at<ArrowArray>(array_ptr).read()
+            if a.length > 0 && a.n_children >= 2 {
+                let cat_a: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
+                let list_a: ArrowArray = at<ArrowArray>(at<u64>(a.children + 8).read()).read()
+                let dbs_struct_a: ArrowArray = if list_a.n_children >= 1 { at<ArrowArray>(at<u64>(list_a.children).read()).read() } else { ArrowArray {} }
+                let dbs_name_a: ArrowArray = if dbs_struct_a.n_children >= 1 { at<ArrowArray>(at<u64>(dbs_struct_a.children).read()).read() } else { ArrowArray {} }
+                for r in 0..a.length.to_u64() {
+                    let row: u64 = a.offset.to_u64() + r
+                    let cat: Option<str> = opt_level(read_c_opt_str(cat_a, cat_s_ptr, row))
+                    if only_catalog is .Some(want) && !(cat is .Some(c) && c == want) { continue }
+                    if read_c_list_range(list_a, list_s_ptr, row) is .Some((s0, s1)) {
+                        if s0 == s1 {
+                            // Catalog with empty schema list: only emit if no schema filter and not a foreign PG DB.
+                            if only_catalog is .None && cat is .Some(_) {
+                                // Skip catalogs with zero accessible schemas (e.g. Postgres template0/template1).
+                                continue
+                            }
+                        }
+                        for j in s0..s1 {
+                            let srow: u64 = dbs_struct_a.offset.to_u64() + j
+                            let sch: Option<str> = if c_is_valid(dbs_struct_a, j) {
+                                opt_level(read_c_opt_str(dbs_name_a, dbs_name_s_ptr, srow))
+                            } else { .None }
+                            out.push((cat.clone(), sch))
+                        }
+                    } else if cat is .Some(_) {
+                        out.push((cat, .None))
+                    }
+                }
+            }
+            release_c_array(array_ptr)
+        }
+    }
+    release_c_array(array_ptr)
+    release_c_schema(schema_ptr)
+    free_mem(array_ptr)
+    free_mem(schema_ptr)
+    res?
+    out
+}
+
+/// Decodes `AdbcConnectionGetObjects(depth=TABLES)` stream into `(name, type)` pairs,
+/// filtering again by exact `want_catalog` and `want_schema` (because GetObjects uses LIKE patterns).
+pub fn read_get_objects_tables(
+    stream_ptr: u64,
+    want_catalog: Option<str>,
+    want_schema: Option<str>,
+    secrets: [str],
+) -> Vec<TableEntry> needs { C, Driver, std.Unsafe } fails { HostError } {
+    let out: Vec<TableEntry> = []
+    let schema_ptr: u64 = alloc_zeroed(ARROW_SCHEMA_BYTES)?
+    let array_ptr: u64 = alloc_zeroed(ARROW_ARRAY_BYTES) catch { e => { free_mem(schema_ptr); fail e } }
+    let res: Result<(), HostError> = try {
+        stream_get_schema(stream_ptr, schema_ptr, secrets)?
+        let rs: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
+        if rs.n_children < 2 { fail HostError.new(500, "XX000", "GetObjects schema has fewer than 2 columns") }
+        let cat_s_ptr: u64 = at<u64>(rs.children).read()
+        let list_s_ptr: u64 = at<u64>(rs.children + 8).read()
+        let dbs_struct_s_ptr: u64 = at<u64>(at<ArrowSchema>(list_s_ptr).read().children).read()
+        let dbs_struct_s: ArrowSchema = at<ArrowSchema>(dbs_struct_s_ptr).read()
+        if dbs_struct_s.n_children < 2 { fail HostError.new(500, "XX000", "GetObjects DB_SCHEMA_SCHEMA malformed") }
+        let dbs_name_s_ptr: u64 = at<u64>(dbs_struct_s.children).read()
+        let tbl_list_s_ptr: u64 = at<u64>(dbs_struct_s.children + 8).read()
+        let tbl_struct_s_ptr: u64 = at<u64>(at<ArrowSchema>(tbl_list_s_ptr).read().children).read()
+        let tbl_struct_s: ArrowSchema = at<ArrowSchema>(tbl_struct_s_ptr).read()
+        if tbl_struct_s.n_children < 2 { fail HostError.new(500, "XX000", "GetObjects TABLE_SCHEMA malformed") }
+        let tbl_name_s_ptr: u64 = at<u64>(tbl_struct_s.children).read()
+        let tbl_type_s_ptr: u64 = at<u64>(tbl_struct_s.children + 8).read()
+
+        while stream_get_next(stream_ptr, array_ptr, secrets)? {
+            let a: ArrowArray = at<ArrowArray>(array_ptr).read()
+            if a.length > 0 && a.n_children >= 2 {
+                let cat_a: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
+                let list_a: ArrowArray = at<ArrowArray>(at<u64>(a.children + 8).read()).read()
+                let dbs_struct_a: ArrowArray = at<ArrowArray>(at<u64>(list_a.children).read()).read()
+                let dbs_name_a: ArrowArray = at<ArrowArray>(at<u64>(dbs_struct_a.children).read()).read()
+                let tbl_list_a: ArrowArray = at<ArrowArray>(at<u64>(dbs_struct_a.children + 8).read()).read()
+                let tbl_struct_a: ArrowArray = at<ArrowArray>(at<u64>(tbl_list_a.children).read()).read()
+                let tbl_name_a: ArrowArray = at<ArrowArray>(at<u64>(tbl_struct_a.children).read()).read()
+                let tbl_type_a: ArrowArray = at<ArrowArray>(at<u64>(tbl_struct_a.children + 8).read()).read()
+
+                for r in 0..a.length.to_u64() {
+                    let row: u64 = a.offset.to_u64() + r
+                    let cat: Option<str> = opt_level(read_c_opt_str(cat_a, cat_s_ptr, row))
+                    if want_catalog is .Some(wc) && !(cat is .Some(c) && c == wc) { continue }
+                    let .Some((s0, s1)) = read_c_list_range(list_a, list_s_ptr, row) else { continue }
+                    for j in s0..s1 {
+                        if !c_is_valid(dbs_struct_a, j) { continue }
+                        let srow: u64 = dbs_struct_a.offset.to_u64() + j
+                        let sch: Option<str> = opt_level(read_c_opt_str(dbs_name_a, dbs_name_s_ptr, srow))
+                        if want_schema is .Some(ws) && !(sch is .Some(sc) && sc == ws) { continue }
+                        let .Some((t0, t1)) = read_c_list_range(tbl_list_a, tbl_list_s_ptr, srow) else { continue }
+                        for k in t0..t1 {
+                            if !c_is_valid(tbl_struct_a, k) { continue }
+                            let trow: u64 = tbl_struct_a.offset.to_u64() + k
+                            let .Some(tname) = read_c_opt_str(tbl_name_a, tbl_name_s_ptr, trow) else { continue }
+                            let ttype: str = read_c_opt_str(tbl_type_a, tbl_type_s_ptr, trow) ?? "table"
+                            out.push(TableEntry { name: move tname, table_type: move ttype })
+                        }
+                    }
+                }
+            }
+            release_c_array(array_ptr)
+        }
+    }
+    release_c_array(array_ptr)
+    release_c_schema(schema_ptr)
+    free_mem(array_ptr)
+    free_mem(schema_ptr)
+    res?
+    out
+}
+
+/// Decodes `AdbcConnectionGetStatistics` stream to extract the table-level row count estimate
+/// (`statistic_key == 6`, `column_name == null`) matching exact `want_table`.
+pub fn read_get_statistics_row_count(
+    stream_ptr: u64,
+    want_catalog: Option<str>,
+    want_schema: Option<str>,
+    want_table: str,
+    secrets: [str],
+) -> Option<u64> needs { C, Driver, std.Unsafe } {
+    let found: Option<u64> = .None
+    let schema_ptr: u64 = alloc_zeroed(ARROW_SCHEMA_BYTES) catch { HostError { .. } => return .None }
+    let array_ptr: u64 = alloc_zeroed(ARROW_ARRAY_BYTES) catch { HostError { .. } => { free_mem(schema_ptr); return .None } }
+    let _ = match try {
+        stream_get_schema(stream_ptr, schema_ptr, secrets)?
+        let rs: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
+        if rs.n_children < 2 { return .None }
+        let cat_s_ptr: u64 = at<u64>(rs.children).read()
+        let list_s_ptr: u64 = at<u64>(rs.children + 8).read()
+        let dbs_s_ptr: u64 = at<u64>(at<ArrowSchema>(list_s_ptr).read().children).read()
+        let dbs_s: ArrowSchema = at<ArrowSchema>(dbs_s_ptr).read()
+        if dbs_s.n_children < 2 { return .None }
+        let dbs_name_s_ptr: u64 = at<u64>(dbs_s.children).read()
+        let st_list_s_ptr: u64 = at<u64>(dbs_s.children + 8).read()
+        let st_s_ptr: u64 = at<u64>(at<ArrowSchema>(st_list_s_ptr).read().children).read()
+        let st_s: ArrowSchema = at<ArrowSchema>(st_s_ptr).read()
+        if st_s.n_children < 4 { return .None }
+        let tbl_s_ptr: u64 = at<u64>(st_s.children).read()
+        let col_s_ptr: u64 = at<u64>(st_s.children + 8).read()
+
+        while stream_get_next(stream_ptr, array_ptr, secrets)? {
+            let a: ArrowArray = at<ArrowArray>(array_ptr).read()
+            if found is .None && a.length > 0 && a.n_children >= 2 {
+                let cat_a: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
+                let list_a: ArrowArray = at<ArrowArray>(at<u64>(a.children + 8).read()).read()
+                let dbs_a: ArrowArray = at<ArrowArray>(at<u64>(list_a.children).read()).read()
+                let dbs_name_a: ArrowArray = at<ArrowArray>(at<u64>(dbs_a.children).read()).read()
+                let st_list_a: ArrowArray = at<ArrowArray>(at<u64>(dbs_a.children + 8).read()).read()
+                let st_a: ArrowArray = at<ArrowArray>(at<u64>(st_list_a.children).read()).read()
+                if st_a.n_children >= 4 {
+                    let tbl_a: ArrowArray = at<ArrowArray>(at<u64>(st_a.children).read()).read()
+                    let col_a: ArrowArray = at<ArrowArray>(at<u64>(st_a.children + 8).read()).read()
+                    let key_a: ArrowArray = at<ArrowArray>(at<u64>(st_a.children + 16).read()).read()
+                    let val_a: ArrowArray = at<ArrowArray>(at<u64>(st_a.children + 24).read()).read()
+                    for r in 0..a.length.to_u64() {
+                        let row: u64 = a.offset.to_u64() + r
+                        let cat: Option<str> = opt_level(read_c_opt_str(cat_a, cat_s_ptr, row))
+                        if want_catalog is .Some(wc) && !(cat is .Some(c) && c == wc) { continue }
+                        let .Some((s0, s1)) = read_c_list_range(list_a, list_s_ptr, row) else { continue }
+                        for j in s0..s1 {
+                            if !c_is_valid(dbs_a, j) { continue }
+                            let srow: u64 = dbs_a.offset.to_u64() + j
+                            let sch: Option<str> = opt_level(read_c_opt_str(dbs_name_a, dbs_name_s_ptr, srow))
+                            if want_schema is .Some(ws) && !(sch is .Some(sc) && sc == ws) { continue }
+                            let .Some((k0, k1)) = read_c_list_range(st_list_a, st_list_s_ptr, srow) else { continue }
+                            for k in k0..k1 {
+                                if !c_is_valid(st_a, k) { continue }
+                                let krow: u64 = st_a.offset.to_u64() + k
+                                if !(read_c_opt_str(tbl_a, tbl_s_ptr, krow) is .Some(tn) && tn == want_table) { continue }
+                                // Table-level statistic has NULL column_name.
+                                if read_c_opt_str(col_a, col_s_ptr, krow) is .Some(_) { continue }
+                                if key_a.n_buffers < 2 || key_a.buffers == 0 { continue }
+                                let kbuf: u64 = at<u64>(key_a.buffers + 8).read()
+                                let key_val: i16 = at<i16>(kbuf + (key_a.offset.to_u64() + krow) * 2).read()
+                                if key_val != STATISTIC_ROW_COUNT_KEY { continue }
+                                if read_stat_union_u64(val_a, krow) is .Some(rc) {
+                                    found = .Some(rc)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            release_c_array(array_ptr)
+        }
+    } {
+        .Ok(_) => ()
+        .Err(HostError { .. }) => ()
+    }
+    release_c_array(array_ptr)
+    release_c_schema(schema_ptr)
+    free_mem(array_ptr)
+    free_mem(schema_ptr)
+    found
+}
+
+/// Reads `VALUE_SCHEMA` dense union (0: int64, 1: uint64, 2: float64, 3: binary) as non-negative `u64`.
+priv fn read_stat_union_u64(val_a: ArrowArray, row: u64) -> Option<u64> needs { std.Unsafe } {
+    if val_a.n_buffers < 2 || val_a.buffers == 0 || val_a.n_children < 3 { return .None }
+    let uidx: u64 = val_a.offset.to_u64() + row
+    let tbuf: u64 = at<u64>(val_a.buffers).read()
+    let obuf: u64 = at<u64>(val_a.buffers + 8).read()
+    if tbuf == 0 || obuf == 0 { return .None }
+    let tid: i8 = at<i8>(tbuf + uidx).read()
+    let crow: i32 = at<i32>(obuf + uidx * 4).read()
+    if crow < 0 { return .None }
+    let idx: u64 = crow.to_u64()
+    if tid == 0 {
+        let ca: ArrowArray = at<ArrowArray>(at<u64>(val_a.children).read()).read()
+        if !c_is_valid(ca, idx) || ca.n_buffers < 2 { return .None }
+        let v: i64 = at<i64>(at<u64>(ca.buffers + 8).read() + (ca.offset.to_u64() + idx) * 8).read()
+        return if v >= 0 { .Some(v.to_u64()) } else { .None }
+    }
+    if tid == 1 {
+        let ca: ArrowArray = at<ArrowArray>(at<u64>(val_a.children + 8).read()).read()
+        if !c_is_valid(ca, idx) || ca.n_buffers < 2 { return .None }
+        return .Some(at<u64>(at<u64>(ca.buffers + 8).read() + (ca.offset.to_u64() + idx) * 8).read())
+    }
+    if tid == 2 {
+        let ca: ArrowArray = at<ArrowArray>(at<u64>(val_a.children + 16).read()).read()
+        if !c_is_valid(ca, idx) || ca.n_buffers < 2 { return .None }
+        let bits: u64 = at<u64>(at<u64>(ca.buffers + 8).read() + (ca.offset.to_u64() + idx) * 8).read()
+        let d: f64 = std.f64.from_bits(bits)
+        if d >= 0.0 && d == d && d < 18446744073709551615.0 { return .Some(d.round().to_u64()) }
+    }
+    .None
+}
+
+/// Reads integer value from a C Arrow integer column (`i`, `l`, `s`) at `row`.
+pub fn read_c_opt_i64(a: ArrowArray, schema_ptr: u64, row: u64) -> Option<i64> needs { C, std.Unsafe } {
+    if !c_is_valid(a, row) || a.n_buffers < 2 || a.buffers == 0 { return .None }
+    let buf: u64 = at<u64>(a.buffers + 8).read()
+    if buf == 0 { return .None }
+    let idx: u64 = a.offset.to_u64() + row
+    let fmt: str = read_cstr_lossy(at<ArrowSchema>(schema_ptr).read().format) ?? ""
+    match fmt {
+        "i" => .Some(at<i32>(buf + idx * 4).read().to_i64())
+        "l" => .Some(at<i64>(buf + idx * 8).read())
+        "s" => .Some(at<i16>(buf + idx * 2).read().to_i64())
+        _ => .None
+    }
+}
+
+/// Escapes a SQL single-quoted string literal (`'` -> `''`).
+pub fn sql_quote_literal(s: str) -> str {
+    "'${s.replace("'", "''")}'"
+}

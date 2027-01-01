@@ -1,0 +1,827 @@
+/// Loopback HTTP/1.1 server and CLI entry point for `iceblood adbc-child`.
+///
+/// Each accepted TCP connection runs on its own OS thread so blocking ADBC driver calls never
+/// stall cancellations (`DELETE /v1/query/ID`), metadata lookups, or concurrent queries, and
+/// TCP socket backpressure propagates directly to `ArrowArrayStream.get_next`.
+namespace adbc_host
+
+priv const MAX_HEAD_BYTES: u64 = 65_536
+priv const MAX_BODY_BYTES: u64 = 16_777_216
+priv const ARROW_CONTENT_TYPE: str = "application/vnd.apache.arrow.stream"
+
+/// Entry point for the hidden command `iceblood adbc-child`.
+pub fn command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, C, Sys, Driver, ThreadEntry, std.Unsafe } {
+    run_child()
+}
+
+/// C-ABI entry trampoline for the stdin EOF leash thread.
+@c_fn("iceblood_adbc_host_run_leash")
+pub fn on_run_leash(_arg: u64) -> u64 {
+    provide { std.sys.SystemStdio, std.sys.SystemProcess } {
+        watch_stdin_eof()
+    }
+    0
+}
+
+@target(os: "windows")
+@c_fn("iceblood_adbc_host_run_leash_win")
+pub fn on_run_leash_win(_arg: u64) -> u32 {
+    provide { std.sys.SystemStdio, std.sys.SystemProcess } {
+        watch_stdin_eof()
+    }
+    0
+}
+
+priv fn watch_stdin_eof() needs { std.sys.Stdio, std.sys.Process } {
+    let sink = std.bytes.Bytes.new()
+    loop {
+        sink.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut sink) ?? 0
+        if n == 0 {
+            std.sys.Process.exit(0)
+            break
+        }
+    }
+}
+
+/// C-ABI entry trampoline so each accepted HTTP connection thread can open `std.Unsafe` and `C`/`Driver`.
+@c_fn("iceblood_adbc_host_run_conn")
+pub fn on_run_conn(handle: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { std.sys.Net.Live, std.sys.Random.Live, C, Sys, Driver, ThreadEntry } {
+            let key: std.hot.BoxKey<ConnJob> = std.hot.box_key<ConnJob>()
+            if std.hot.try_box_lease<ConnJob>(handle, key) is .Claimed { value: (lease, job) } {
+                std.hot.box_retire(move lease)
+                serve_connection(move job)
+            }
+        }
+    }
+    0
+}
+
+@target(os: "windows")
+@c_fn("iceblood_adbc_host_run_conn_win")
+pub fn on_run_conn_win(handle: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { std.sys.Net.Live, std.sys.Random.Live, C, Sys, Driver, ThreadEntry } {
+            let key: std.hot.BoxKey<ConnJob> = std.hot.box_key<ConnJob>()
+            if std.hot.try_box_lease<ConnJob>(handle, key) is .Claimed { value: (lease, job) } {
+                std.hot.box_retire(move lease)
+                serve_connection(move job)
+            }
+        }
+    }
+    0
+}
+
+priv fn run_child() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, C, Sys, Driver, ThreadEntry, std.Unsafe } {
+    let line: Vec<u8> = read_stdin_line() catch { e => {
+        write_startup_error(e)
+        return 1
+    } }
+    let cfg: StartupConfig = parse_startup_config(line) catch { e => {
+        write_startup_error(e)
+        return 1
+    } }
+    let host: std.sync.Shared<Host> = open_host(cfg) catch { e => {
+        write_startup_error(e)
+        return 1
+    } }
+
+    let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.parse("127.0.0.1:0") catch { std.Malformed => {
+        write_startup_error(HostError.new(500, "XX000", "failed to parse loopback address"))
+        release_host(move host)
+        return 1
+    } }
+    let listener: std.os.Fd = std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 128 }) catch { e => {
+        write_startup_error(HostError.new(500, "58030", "cannot listen on 127.0.0.1:0: $e"))
+        release_host(move host)
+        return 1
+    } }
+    let port: u16 = std.sys.Net.local_port(listener) catch { e => {
+        std.sys.Net.close_quiet(move listener)
+        write_startup_error(HostError.new(500, "58030", "cannot read bound port: $e"))
+        release_host(move host)
+        return 1
+    } }
+
+    // Emit the single startup JSON line on stdout.
+    let ready: str = host.with(|h: Host| -> str { format_ready_json(port, h.meta) })
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(ready)) ?? ()
+
+    // Watch stdin on a dedicated OS thread: exit promptly when parent closes stdin.
+    let _ = spawn_detached_os_thread(THREAD_KIND_LEASH, 0)
+
+    // Accept loop: spawn one OS thread per client connection.
+    while true {
+        let client_fd: std.os.Fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => continue }
+        let job = ConnJob { fd: move client_fd, host: host.share() }
+        let handle: u64 = match std.hot.try_box_new_shared<ConnJob>(move job) {
+            .Ok(h) => h
+            .Err(back) => {
+                let ConnJob { fd, host: h } = move back
+                std.sys.Net.close_quiet(move fd)
+                release_host(move h)
+                continue
+            }
+        }
+        if !spawn_detached_os_thread(THREAD_KIND_CONN, handle) {
+            let key: std.hot.BoxKey<ConnJob> = std.hot.box_key<ConnJob>()
+            if std.hot.try_box_lease<ConnJob>(handle, key) is .Claimed { value: (lease, back) } {
+                std.hot.box_retire(move lease)
+                let ConnJob { fd, host: h } = move back
+                std.sys.Net.close_quiet(move fd)
+                release_host(move h)
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    release_host(move host)
+    0
+}
+
+priv struct ConnJob {
+    fd: std.os.Fd
+    host: std.sync.Shared<Host>
+}
+
+/// Reads the first newline-terminated line from stdin (up to 1 MiB).
+priv fn read_stdin_line() -> Vec<u8> needs { std.sys.Stdio } fails { HostError } {
+    let buf = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.new()
+    while buf.len() < 1_048_576 {
+        tmp.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut tmp) catch { e => fail HostError.new(400, "08P01", "failed reading stdin: $e") }
+        if n == 0 { break }
+        let s: [u8] = tmp.view_of()
+        let nl: u64 = std.bytes.find_byte(s, 0, s.len(), '\n')
+        if nl < s.len() {
+            buf.push_bytes(s[0..nl])
+            return buf.into_vec()
+        }
+        buf.push_bytes(s)
+    }
+    if buf.len() == 0 { fail HostError.new(400, "08P01", "empty startup configuration on stdin") }
+    buf.into_vec()
+}
+
+priv fn write_startup_error(e: HostError) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("${format_error_json(e)}\n")) ?? ()
+}
+
+// ---------------------------------------------------------------------------
+// JSON Formatting Helpers
+// ---------------------------------------------------------------------------
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for c in std.bytes.of_str(s) {
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            b if b < 0x20 => {
+                out.push_str("\\u00")
+                out.push_hex(b.to_u64(), 2, .Lower)
+            }
+            b => out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+pub fn format_ready_json(port: u16, m: DriverMeta) -> str {
+    "{\"port\":$port,\"vendor\":${json_escape(m.vendor)},\"vendor_version\":${json_escape(m.vendor_version)},\"driver\":${json_escape(m.driver)},\"driver_version\":${json_escape(m.driver_version)},\"catalog\":${json_escape(m.catalog)},\"schema\":${json_escape(m.schema)}}\n"
+}
+
+pub fn format_error_json(e: HostError) -> str {
+    let parts: Vec<str> = ["\"message\":${json_escape(e.message)}"]
+    if e.sqlstate.len() > 0 { parts.push("\"sqlstate\":${json_escape(e.sqlstate)}") }
+    if e.vendor_code is .Some(c) { parts.push("\"code\":$c") }
+    "{\"error\":{${std.text.join(parts, ",")}}}"
+}
+
+priv fn format_server_info_json() -> str {
+    "{\"name\":\"iceblood\",\"version\":${json_escape(version.NUMBER)},\"commit\":${json_escape(version.commit())},\"protocol\":1,\"codecs\":[],\"max_streams\":1,\"parameters\":false,\"transactions\":false,\"features\":[\"types\",\"estimates\"]}"
+}
+
+priv fn format_schemas_json(pairs: [(Option<str>, Option<str>)]) -> str {
+    let items: Vec<str> = []
+    for (cat, sch) in pairs {
+        let c: str = match cat { .Some(s) => json_escape(s), .None => "null" }
+        let s: str = match sch { .Some(x) => json_escape(x), .None => "null" }
+        items.push("[$c,$s]")
+    }
+    "{\"schemas\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn format_tables_json(tables: [TableEntry]) -> str {
+    let items: Vec<str> = []
+    for t in tables {
+        items.push("{\"name\":${json_escape(t.name)},\"type\":${json_escape(t.table_type)}}")
+    }
+    "{\"tables\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn format_query_status_json(id: str, state: str, err: Option<HostError>) -> str {
+    let base: str = "{\"id\":${json_escape(id)},\"state\":${json_escape(state)}"
+    match err {
+        .Some(e) => {
+            let parts: Vec<str> = ["\"message\":${json_escape(e.message)}"]
+            if e.sqlstate.len() > 0 { parts.push("\"sqlstate\":${json_escape(e.sqlstate)}") }
+            if e.vendor_code is .Some(c) { parts.push("\"code\":$c") }
+            "$base,\"error\":{${std.text.join(parts, ",")}}}"
+        }
+        .None => "$base}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Request Parser & Connection Loop
+// ---------------------------------------------------------------------------
+
+priv struct HttpRequest {
+    method: str = ""
+    path: str = ""
+    token: str = ""
+    has_auth: bool = false
+    dup_auth: bool = false
+    content_length: u64 = 0
+    has_content_length: bool = false
+    query_id: str = ""
+    sql_types: bool = false
+    column_types_raw: str = ""
+    close: bool = false
+    expects_continue: bool = false
+    head_size: u64 = 0
+}
+
+priv fn serve_connection(move job: ConnJob) needs { std.sys.Net, std.sys.Random, C, Sys, Driver, ThreadEntry, std.Unsafe } {
+    let ConnJob { fd, host } = move job
+    let rx = std.bytes.Bytes.new()
+    let keep_alive: bool = true
+    while keep_alive {
+        let req_opt: Option<(HttpRequest, Vec<u8>)> = read_http_request(fd, mut rx) catch { e => {
+            if (try send_error(fd, e, true)).is_err() { keep_alive = false }
+            break
+        } }
+        let .Some((req, body)) = req_opt else { break }
+
+        // Authenticate every request using constant-time Bearer token check.
+        let authed: bool = !req.dup_auth && req.has_auth && host.with(|h: Host| -> bool { constant_time_eq(req.token, h.token) })
+        if !authed {
+            if (try send_error(fd, HostError.new(401, "28000", "missing or invalid bearer token"), true)).is_err() { keep_alive = false }
+            break
+        }
+
+        let close_after: bool = req.close
+        let handled: Result<bool, HostError> = try dispatch_request(fd, host, req, body, close_after)
+        match handled {
+            .Ok(stay_open) => { keep_alive = stay_open && !close_after }
+            .Err(e) => {
+                if (try send_error(fd, e, close_after)).is_err() { break }
+                keep_alive = !close_after
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    release_host(move host)
+}
+
+priv fn read_http_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<(HttpRequest, Vec<u8>)> needs { std.sys.Net } fails { HostError } {
+    // Read until complete HTTP header block (\r\n\r\n or \n\n).
+    let req: HttpRequest = loop {
+        if find_head_end(rx.view_of()) is .Some(end_pos) {
+            let parsed: HttpRequest = parse_http_head(rx.view_range(0, end_pos))?
+            parsed.head_size = end_pos
+            break parsed
+        }
+        if rx.len() > MAX_HEAD_BYTES { fail HostError.new(431, "08P01", "request head too long") }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 65_536) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 {
+            if rx.len() == 0 { return .None }
+            fail HostError.new(400, "08P01", "incomplete HTTP request")
+        }
+    }
+    if req.expects_continue {
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")) catch { std.sys.IoError { .. } => fail HostError.new(400, "08P01", "connection closed before body") }
+    }
+    let need_total: u64 = req.head_size + req.content_length
+    while rx.len() < need_total {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, std.num.min(65_536, need_total - rx.len())) catch { _ => fail HostError.new(400, "08P01", "connection closed while reading body") }
+        if n == 0 { fail HostError.new(400, "08P01", "truncated request body") }
+    }
+    let body: Vec<u8> = rx.view_range(req.head_size, need_total).to_vec()
+    // Shift any pipelined tail bytes to the front of `rx`.
+    let rem_len: u64 = rx.len() - need_total
+    if rem_len == 0 {
+        rx.clear()
+    } else {
+        let tail: Vec<u8> = rx.view_range(need_total, rx.len()).to_vec()
+        rx.clear()
+        rx.push_bytes(tail)
+    }
+    .Some((req, move body))
+}
+
+priv fn find_head_end(b: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        let end: u64 = std.bytes.find_byte(b, at, b.len(), '\n')
+        if end >= b.len() { return .None }
+        if end == at || (end == at + 1 && b[at] == '\r') { return .Some(end + 1) }
+        at = end + 1
+    }
+}
+
+priv fn parse_http_head(head: [u8]) -> HttpRequest fails { HostError } {
+    let r = HttpRequest {}
+    let at: u64 = 0
+    let first: bool = true
+    while at < head.len() {
+        let end: u64 = std.bytes.find_byte(head, at, head.len(), '\n')
+        let stop: u64 = if end > at && head[end - 1] == '\r' { end - 1 } else { end }
+        let line: [u8] = head[at..stop]
+        at = if end < head.len() { end + 1 } else { head.len() }
+        if first {
+            let line_s: str = std.bytes.to_str(line) catch { _ => fail HostError.new(400, "08P01", "request line is not UTF-8") }
+            let parts: Vec<str> = line_s.split(" ")
+            if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") { fail HostError.new(400, "08P01", "malformed HTTP request line") }
+            r.method = parts[0].clone()
+            let target: str = parts[1].clone()
+            let qpos: u64 = (try target.find("?")).ok() ?? target.len()
+            r.path = target[0..qpos].clone()
+            r.close = parts[2] == "HTTP/1.0"
+            first = false
+            continue
+        }
+        if line.len() == 0 { break }
+        let colon: u64 = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon >= line.len() { fail HostError.new(400, "08P01", "malformed header line") }
+        let name: str = ascii_lower(std.bytes.to_str(line[0..colon]) catch { _ => fail HostError.new(400, "08P01", "header is not UTF-8") })
+        let val: str = (std.bytes.to_str(line[colon + 1..line.len()]) catch { _ => fail HostError.new(400, "08P01", "header value is not UTF-8") }).trim()
+        match name {
+            "authorization" => {
+                if r.has_auth { r.dup_auth = true }
+                r.has_auth = true
+                if ascii_lower(val).starts_with("bearer ") {
+                    r.token = val[7..val.len()].trim()
+                }
+            }
+            "content-length" => {
+                let n: u64 = std.text.parse_u64(val) catch { _ => fail HostError.new(400, "08P01", "invalid Content-Length") }
+                if r.has_content_length && n != r.content_length { fail HostError.new(400, "08P01", "conflicting Content-Length headers") }
+                if n > MAX_BODY_BYTES { fail HostError.new(413, "08P01", "request body exceeds maximum size") }
+                r.has_content_length = true
+                r.content_length = n
+            }
+            "transfer-encoding" => fail HostError.new(411, "08P01", "chunked request bodies are not supported; send Content-Length")
+            "iceblood-query-id" => {
+                if !valid_query_id(val) { fail HostError.new(400, "08P01", "invalid Iceblood-Query-Id") }
+                r.query_id = val
+            }
+            "iceblood-types" => { r.sql_types = ascii_lower(val) == "sql" }
+            "iceblood-column-types" => { r.column_types_raw = val }
+            "expect" => { r.expects_continue = ascii_lower(val) == "100-continue" }
+            "connection" => {
+                let lv: str = ascii_lower(val)
+                if lv.contains("close") { r.close = true }
+                if lv.contains("keep-alive") { r.close = false }
+            }
+            _ => {}
+        }
+    }
+    if r.method == "POST" && !r.has_content_length {
+        fail HostError.new(411, "08P01", "POST requires Content-Length")
+    }
+    r
+}
+
+priv fn valid_query_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    for c in std.bytes.of_str(s) {
+        let l: u8 = std.text.ascii_lower(c)
+        if !((l >= 'a' && l <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn gen_query_id() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return "q0" }
+    let b = std.bytes.Bytes.new()
+    for x in raw { b.push_hex(x.to_u64(), 2, .Lower) }
+    b.to_str() ?? "q0"
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint Dispatch
+// ---------------------------------------------------------------------------
+
+/// Dispatches one authenticated HTTP request. Returns `true` if connection may remain open.
+priv fn dispatch_request(
+    fd: std.os.Fd,
+    host: std.sync.Shared<Host>,
+    req: HttpRequest,
+    body: Vec<u8>,
+    close: bool,
+) -> bool needs { std.sys.Net, std.sys.Random, C, Sys, Driver, ThreadEntry, std.Unsafe } fails { HostError } {
+    if req.path == "/v1/server" {
+        if req.method != "GET" { fail HostError.new(405, "08P01", "GET required for /v1/server") }
+        send_json(fd, 200, format_server_info_json(), close) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    if req.path == "/v1/query" {
+        if req.method != "POST" { fail HostError.new(405, "08P01", "POST required for /v1/query") }
+        let sql: str = std.bytes.to_str(body) catch { _ => fail HostError.new(400, "22021", "SQL query is not valid UTF-8") }
+        let overrides: Vec<TargetType> = parse_column_types_header(req.column_types_raw)?
+        let id: str = if req.query_id.len() > 0 { req.query_id.clone() } else { gen_query_id() }
+        return run_streaming_query(fd, host, id, sql, overrides, req.sql_types, close)?
+    }
+    if req.path.starts_with("/v1/query/") {
+        let id: str = req.path[10..req.path.len()].clone()
+        if id.len() == 0 || id.contains("/") { fail HostError.new(404, "02000", "unknown endpoint") }
+        if req.method == "DELETE" {
+            host.with(|h: Host| { h.cancel_query(id) })
+            send_no_content(fd, close) catch { std.sys.IoError { .. } => return false }
+            return true
+        }
+        if req.method == "GET" {
+            let st: Option<(str, Option<HostError>)> = host.with(|h: Host| -> Option<(str, Option<HostError>)> { h.query_status(id) })
+            let .Some((state, err)) = st else { fail HostError.new(404, "02000", "unknown query id") }
+            send_json(fd, 200, format_query_status_json(id, state, err), close) catch { std.sys.IoError { .. } => return false }
+            return true
+        }
+        fail HostError.new(405, "08P01", "GET or DELETE required for /v1/query/ID")
+    }
+    if req.path == "/v1/schema" {
+        if req.method != "POST" { fail HostError.new(405, "08P01", "POST required for /v1/schema") }
+        let sql: str = std.bytes.to_str(body) catch { _ => fail HostError.new(400, "22021", "SQL query is not valid UTF-8") }
+        let overrides: Vec<TargetType> = parse_column_types_header(req.column_types_raw)?
+        let ipc_res: Result<Vec<u8>, HostError> = host.with(|h: Host| -> Result<Vec<u8>, HostError> { try h.query_schema(sql, overrides, req.sql_types) })
+        let ipc: Vec<u8> = match move ipc_res { .Ok(v) => move v, .Err(e) => fail e }
+        send_arrow_body(fd, ipc, .None, close) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    if req.path == "/v1/adbc/schemas" {
+        if req.method != "POST" { fail HostError.new(405, "08P01", "POST required for /v1/adbc/schemas") }
+        let pairs_res: Result<Vec<(Option<str>, Option<str>)>, HostError> = host.with(|h: Host| -> Result<Vec<(Option<str>, Option<str>)>, HostError> { try h.list_schemas() })
+        let pairs: Vec<(Option<str>, Option<str>)> = match move pairs_res { .Ok(v) => move v, .Err(e) => fail e }
+        send_json(fd, 200, format_schemas_json(pairs), close) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    if req.path == "/v1/adbc/tables" {
+        if req.method != "POST" { fail HostError.new(405, "08P01", "POST required for /v1/adbc/tables") }
+        let (cat, sch) = parse_catalog_schema_body(body)?
+        let tables_res: Result<Vec<TableEntry>, HostError> = host.with(|h: Host| -> Result<Vec<TableEntry>, HostError> { try h.list_tables(cat, sch) })
+        let tables: Vec<TableEntry> = match move tables_res { .Ok(v) => move v, .Err(e) => fail e }
+        send_json(fd, 200, format_tables_json(tables), close) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    if req.path == "/v1/adbc/table" {
+        if req.method != "POST" { fail HostError.new(405, "08P01", "POST required for /v1/adbc/table") }
+        let (cat, sch, name) = parse_table_body(body)?
+        let (ipc, est) = Host.describe_table(host, cat, sch, name)?
+        send_arrow_body(fd, ipc, est, close) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    fail HostError.new(404, "02000", "unknown endpoint ${req.path}")
+}
+
+priv fn parse_catalog_schema_body(body: [u8]) -> (Option<str>, Option<str>) fails { HostError } {
+    if body.len() == 0 { return (.None, .None) }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let k: std.json.Kind = c.kind() catch { _ => fail HostError.new(400, "08P01", "body is not valid JSON") }
+    if k != .Object { fail HostError.new(400, "08P01", "body must be a JSON object") }
+    let cat: Option<str> = read_opt_json_str(c, "catalog")?
+    let sch: Option<str> = read_opt_json_str(c, "schema")?
+    (cat, sch)
+}
+
+priv fn parse_table_body(body: [u8]) -> (Option<str>, Option<str>, str) fails { HostError } {
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let k: std.json.Kind = c.kind() catch { _ => fail HostError.new(400, "08P01", "body is not valid JSON") }
+    if k != .Object { fail HostError.new(400, "08P01", "body must be a JSON object") }
+    let cat: Option<str> = read_opt_json_str(c, "catalog")?
+    let sch: Option<str> = read_opt_json_str(c, "schema")?
+    let name: str = read_opt_json_str(c, "name")? ?? ""
+    if name.len() == 0 { fail HostError.new(400, "42000", "table name is required") }
+    (cat, sch, name)
+}
+
+priv fn read_opt_json_str(c: std.json.Cursor, key: str) -> Option<str> fails { HostError } {
+    let opt: Option<std.json.Cursor> = c.opt_field(key) catch { _ => fail HostError.new(400, "08P01", "invalid JSON field $key") }
+    let .Some(v) = opt else { return .None }
+    let k: std.json.Kind = v.kind() catch { _ => fail HostError.new(400, "08P01", "invalid JSON field $key") }
+    match k {
+        .Null => .None
+        .Str => .Some(v.as_str() catch { _ => fail HostError.new(400, "08P01", "field $key must be a string") })
+        _ => fail HostError.new(400, "08P01", "field $key must be a string or null")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Query Execution with TCP Backpressure & Trailing Errors
+// ---------------------------------------------------------------------------
+
+/// Runs `POST /v1/query` streaming Arrow IPC chunks over `fd`.
+/// Before the first response byte is sent, failures propagate as `HostError` (yielding HTTP 4xx/5xx JSON).
+/// After the response head and schema are sent, failures record `state = "failed"` in the registry
+/// and close the socket without EOS / final HTTP chunk (return `false`), so `pkg/client` queries
+/// `GET /v1/query/ID` to recover the exact error.
+priv fn run_streaming_query(
+    fd: std.os.Fd,
+    host: std.sync.Shared<Host>,
+    id: str,
+    sql: str,
+    overrides: [TargetType],
+    sql_types: bool,
+    close: bool,
+) -> bool needs { std.sys.Net, C, Driver, std.Unsafe } fails { HostError } {
+    let handles_res: Result<std.sync.Shared<std.sync.Mutex<ActiveHandles>>, HostError> = host.with(|h: Host| -> Result<std.sync.Shared<std.sync.Mutex<ActiveHandles>>, HostError> {
+        try h.register_query(id)
+    })
+    let handles: std.sync.Shared<std.sync.Mutex<ActiveHandles>> = match move handles_res { .Ok(v) => move v, .Err(e) => fail e }
+    let conn_res: Result<u64, HostError> = host.with(|h: Host| -> Result<u64, HostError> { try h.acquire_conn() })
+    let conn: u64 = match conn_res {
+        .Ok(c) => c
+        .Err(e) => {
+            host.with(|h: Host| { h.finish_query(id, "failed", .Some(e.clone())) })
+            handles.release_mutex()
+            fail e
+        }
+    }
+
+    let (drv, secrets): (LoadedDriver, Vec<str>) = host.with(|h: Host| -> (LoadedDriver, Vec<str>) { (h.drv, h.secrets.clone()) })
+    let stmt: u64 = alloc_zeroed(HANDLE_BYTES) catch { e => {
+        host.with(|h: Host| { h.release_conn(conn); h.finish_query(id, "failed", .Some(e.clone())) })
+        handles.release_mutex()
+        fail e
+    } }
+    let stream_ptr: u64 = alloc_zeroed(ARROW_STREAM_BYTES) catch { e => {
+        free_mem(stmt)
+        host.with(|h: Host| { h.release_conn(conn); h.finish_query(id, "failed", .Some(e.clone())) })
+        handles.release_mutex()
+        fail e
+    } }
+    let err_ptr: u64 = alloc_error(drv.is_1_1) catch { e => {
+        free_mem(stream_ptr)
+        free_mem(stmt)
+        host.with(|h: Host| { h.release_conn(conn); h.finish_query(id, "failed", .Some(e.clone())) })
+        handles.release_mutex()
+        fail e
+    } }
+
+    let stmt_inited: bool = false
+    let stream_inited: bool = false
+    let head_sent: bool = false
+    let net_broken: bool = false
+
+    let outcome: Result<(), HostError> = try {
+        let fn_snew: u64 = drv.slot(SLOT_STMT_NEW)
+        let fn_ssql: u64 = drv.slot(SLOT_STMT_SET_SQL_QUERY)
+        let fn_exec: u64 = drv.slot(SLOT_STMT_EXECUTE_QUERY)
+        if fn_snew == 0 || fn_ssql == 0 || fn_exec == 0 {
+            fail HostError.new(501, "0A000", "ADBC driver lacks statement execution functions")
+        }
+
+        let c1: u8 = Driver.on2(fn_snew, conn, stmt, err_ptr)
+        if c1 != STATUS_OK { fail take_adbc_error(err_ptr, c1, "StatementNew failed", secrets) }
+        stmt_inited = true
+        reset_error(err_ptr, drv.is_1_1)
+
+        // Publish statement and connection handles for concurrent cancellation.
+        let already_cancelled: bool = handles.with_mutex(|mut ah: ActiveHandles| -> bool {
+            if ah.cancelled { return true }
+            ah.stmt = stmt
+            ah.conn = conn
+            false
+        })
+        if already_cancelled { fail HostError.new(499, "57014", "the query was cancelled") }
+
+        let csql: u64 = alloc_cstr(sql)?
+        let c2: u8 = Driver.on2(fn_ssql, stmt, csql, err_ptr)
+        free_mem(csql)
+        if c2 != STATUS_OK { fail take_adbc_error(err_ptr, c2, "StatementSetSqlQuery failed", secrets) }
+        reset_error(err_ptr, drv.is_1_1)
+
+        let c3: u8 = Driver.execute_query(fn_exec, stmt, stream_ptr, 0, err_ptr)
+        if c3 != STATUS_OK {
+            let was_cancelled: bool = handles.with_mutex(|mut ah: ActiveHandles| -> bool { ah.cancelled })
+            let he: HostError = take_adbc_error(err_ptr, c3, "StatementExecuteQuery failed", secrets)
+            if was_cancelled { fail HostError.new(499, "57014", "the query was cancelled") }
+            fail he
+        }
+        stream_inited = true
+        release_adbc_error(err_ptr)
+
+        if handles.with_mutex(|mut ah: ActiveHandles| -> bool { ah.cancelled }) {
+            fail HostError.new(499, "57014", "the query was cancelled")
+        }
+
+        // Fetch schema and validate/convert before sending HTTP 200 head.
+        let c_schema_ptr: u64 = alloc_zeroed(ARROW_SCHEMA_BYTES)?
+        defer free_mem(c_schema_ptr)
+        stream_get_schema(stream_ptr, c_schema_ptr, secrets)?
+        defer release_c_schema(c_schema_ptr)
+
+        let (out_schema, plans) = import_schema(c_schema_ptr, overrides, [], sql_types, false)?
+        let use_map_body: bool = schema_has_map(out_schema)
+
+        // Encode schema IPC message.
+        let schema_msg = std.bytes.Bytes.new()
+        let write_opts = arrow.IpcWriteOptions { alignment: 8, compression: .None }
+        let _ = arrow.write_schema_message(mut schema_msg, out_schema, write_opts) catch { e => {
+            fail HostError.new(500, "XX000", "failed to encode Arrow schema: $e")
+        } }
+
+        // Answer first bytes as soon as the schema is known!
+        let conn_hdr: str = if close { "Connection: close\r\n" } else { "Connection: keep-alive\r\n" }
+        let head: str = "HTTP/1.1 200 OK\r\nContent-Type: $ARROW_CONTENT_TYPE\r\nCache-Control: no-store\r\nIceblood-Query-Id: $id\r\nIceblood-Streams: 1\r\nTransfer-Encoding: chunked\r\n$conn_hdr\r\n"
+        head_sent = true
+        if (try std.sys.Net.send(fd, std.bytes.of_str(head))).is_err() {
+            net_broken = true
+            fail HostError.new(499, "57014", "client disconnected")
+        }
+        if (try send_chunk(fd, schema_msg.view_of())).is_err() {
+            net_broken = true
+            fail HostError.new(499, "57014", "client disconnected")
+        }
+
+        // Stream batches with TCP backpressure and >16 MiB batch slicing.
+        let c_array_ptr: u64 = alloc_zeroed(ARROW_ARRAY_BYTES)?
+        defer free_mem(c_array_ptr)
+        let scratch: arrow.IpcCompressScratch = arrow.IpcCompressScratch.new()
+        let emitted_dicts: Vec<arrow.EmittedDict> = []
+        let chunk_buf = std.bytes.Bytes.new()
+        let total_rows: u64 = 0
+
+        loop {
+            if handles.with_mutex(|mut ah: ActiveHandles| -> bool { ah.cancelled }) {
+                fail HostError.new(499, "57014", "the query was cancelled")
+            }
+            let has_next: bool = stream_get_next(stream_ptr, c_array_ptr, secrets) catch { e => {
+                if handles.with_mutex(|mut ah: ActiveHandles| -> bool { ah.cancelled }) {
+                    fail HostError.new(499, "57014", "the query was cancelled")
+                }
+                fail e
+            } }
+            if !has_next { break }
+
+            let batch_res: Result<(), HostError> = try {
+                let a: ArrowArray = at<ArrowArray>(c_array_ptr).read()
+                if a.length < 0 { fail HostError.new(500, "XX000", "driver returned negative batch length") }
+                let rows: u64 = a.length.to_u64()
+                if rows > 0 {
+                    let est: u64 = estimate_c_batch_bytes(a, c_schema_ptr)
+                    let slice_rows: u64 = if est > MAX_BATCH_BYTES && rows > 1 {
+                        std.num.max(rows * MAX_BATCH_BYTES / est, 1)
+                    } else { rows }
+                    let pos: u64 = 0
+                    while pos < rows {
+                        if handles.with_mutex(|mut ah: ActiveHandles| -> bool { ah.cancelled }) {
+                            fail HostError.new(499, "57014", "the query was cancelled")
+                        }
+                        let take: u64 = std.num.min(slice_rows, rows - pos)
+                        chunk_buf.clear()
+                        encode_c_batch_slice(
+                            a,
+                            c_schema_ptr,
+                            out_schema,
+                            plans,
+                            pos,
+                            take,
+                            total_rows + pos,
+                            use_map_body,
+                            mut scratch,
+                            mut emitted_dicts,
+                            mut chunk_buf,
+                        )?
+                        if (try send_chunk(fd, chunk_buf.view_of())).is_err() {
+                            net_broken = true
+                            fail HostError.new(499, "57014", "client disconnected")
+                        }
+                        pos += take
+                    }
+                    total_rows += rows
+                }
+            }
+            release_c_array(c_array_ptr)
+            batch_res?
+        }
+
+        // Send Arrow EOS + final HTTP chunk.
+        let eos = std.bytes.Bytes.new()
+        arrow.write_end_of_stream(mut eos)
+        if (try send_chunk(fd, eos.view_of())).is_err() {
+            net_broken = true
+            fail HostError.new(499, "57014", "client disconnected")
+        }
+        if (try std.sys.Net.send(fd, std.bytes.of_str("0\r\n\r\n"))).is_err() {
+            net_broken = true
+            fail HostError.new(499, "57014", "client disconnected")
+        }
+    }
+
+    // Clear active handles BEFORE releasing stream/statement/connection so cancel never UAFs.
+    handles.with_mutex(|mut ah: ActiveHandles| {
+        ah.stmt = 0
+        ah.conn = 0
+    })
+    if stream_inited { release_c_stream(stream_ptr) }
+    if stmt_inited {
+        let fn_srel: u64 = drv.slot(SLOT_STMT_RELEASE)
+        if fn_srel != 0 {
+            reset_error(err_ptr, drv.is_1_1)
+            let _ = Driver.on1(fn_srel, stmt, err_ptr)
+        }
+    }
+    release_adbc_error(err_ptr)
+    free_mem(err_ptr)
+    free_mem(stream_ptr)
+    free_mem(stmt)
+    host.with(|h: Host| { h.release_conn(conn) })
+    handles.release_mutex()
+
+    match outcome {
+        .Ok(_) => {
+            host.with(|h: Host| { h.finish_query(id, "done", .None) })
+            true
+        }
+        .Err(e) => {
+            let final_state: str = if e.sqlstate == "57014" { "cancelled" } else { "failed" }
+            host.with(|h: Host| { h.finish_query(id, final_state, .Some(e.clone())) })
+            if head_sent {
+                // Close connection without final chunk / EOS so client sees trailing failure and fetches GET /v1/query/ID.
+                return false
+            }
+            if net_broken { return false }
+            fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Response Writers
+// ---------------------------------------------------------------------------
+
+priv fn status_reason(status: u32) -> str {
+    match status {
+        200 => "OK"
+        204 => "No Content"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        411 => "Length Required"
+        413 => "Payload Too Large"
+        431 => "Request Header Fields Too Large"
+        499 => "Client Closed Request"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        _ => "Internal Server Error"
+    }
+}
+
+priv fn send_json(fd: std.os.Fd, status: u32, body: str, close: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: str = if close { "close" } else { "keep-alive" }
+    let msg: str = "HTTP/1.1 $status ${status_reason(status)}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: ${body.len()}\r\nConnection: $conn\r\n\r\n$body"
+    std.sys.Net.send(fd, std.bytes.of_str(msg))?
+}
+
+priv fn send_no_content(fd: std.os.Fd, close: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: str = if close { "close" } else { "keep-alive" }
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: $conn\r\n\r\n"))?
+}
+
+priv fn send_arrow_body(fd: std.os.Fd, body: [u8], est_rows: Option<u64>, close: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: str = if close { "close" } else { "keep-alive" }
+    let est_hdr: str = match est_rows {
+        .Some(n) => "Iceblood-Estimated-Rows: $n\r\n"
+        .None => ""
+    }
+    let head: str = "HTTP/1.1 200 OK\r\nContent-Type: $ARROW_CONTENT_TYPE\r\nCache-Control: no-store\r\n${est_hdr}Content-Length: ${body.len()}\r\nConnection: $conn\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(head))?
+    if body.len() > 0 { std.sys.Net.send(fd, body)? }
+}
+
+priv fn send_error(fd: std.os.Fd, e: HostError, close: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    send_json(fd, e.status, format_error_json(e), close)?
+}
+
+priv fn send_chunk(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if data.len() == 0 { return }
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_hex(data.len(), 1, .Lower)
+    prefix.push_str("\r\n")
+    std.sys.Net.send(fd, prefix.view_of())?
+    std.sys.Net.send(fd, data)?
+    std.sys.Net.send(fd, std.bytes.of_str("\r\n"))?
+}
