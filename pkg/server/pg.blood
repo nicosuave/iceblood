@@ -83,6 +83,8 @@ pub struct PgConn {
     priv kept: u64
     /// The settings as the session began, for RESET.
     priv first: Vec<(str, str)>
+    /// Whether the open block has had a query, after which it can't become one that writes.
+    priv queried: bool
     priv tx_buf: std.bytes.Bytes
 }
 
@@ -109,6 +111,7 @@ pub fn PgConn.new(handshake_held: bool) -> PgConn {
         copy_in: .None,
         kept: 0,
         first: [],
+        queried: false,
         tx_buf: std.bytes.Bytes.new(),
     }
 }
@@ -682,6 +685,12 @@ priv fn pg_exec_one_stmt(
         }
     }
 
+    if pg_is_query(action) { pg.queried = true }
+    if pg_mode_refusal(pg, sess, s, action) is .Some(ei) {
+        sess.handle_error(ei, true, mut pg.tx_buf)
+        return false
+    }
+
     let fmt_opts: PgFormatOpts = pg_format_options_from_session(sess)
     let timeout_ms: u64 = pg_statement_timeout_ms(sess)
 
@@ -704,7 +713,7 @@ priv fn pg_exec_one_stmt(
         }
         .LocalUtility { tag, set_guc, set_local, reset_guc, reset_all, deallocate_all, deallocate_name, close_all_portals, close_portal_name } => {
             if set_guc is .Some((k, v)) {
-                if set_local { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) }
+                if set_local || k == "transaction_read_only" { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) }
             }
             for (k, v) in pg.first {
                 if reset_all && !(k is "transaction_read_only" | "transaction_isolation") || (reset_guc is .Some(g) && g == k) { if set_local { sess.set_local_guc(k.clone(), v.clone()) } else { sess.set_reportable_guc(k.clone(), v.clone()) } }
@@ -725,7 +734,7 @@ priv fn pg_exec_one_stmt(
             false
         }
         .LocalRows { tag, fields, rows, set_guc, set_local } => {
-            if set_guc is .Some((k, v)) { if set_local { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) } }
+            if set_guc is .Some((k, v)) { if set_local || k == "transaction_read_only" { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) } }
             let adj_fields: Vec<pgwire.FieldDesc> = []
             for i in 0..fields.len() {
                 let f: pgwire.FieldDesc = fields[i].clone()
@@ -1010,7 +1019,7 @@ priv fn pg_handle_begin(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
         sess.handle_error(pgwire.ErrorInfo.error("25006", "this server is read-only"), true, mut pg.tx_buf)
         return
     }
-    let read_only: bool = want ?? (sess.get_guc("default_transaction_read_only") == .Some("on"))
+    let read_only: bool = s.fronts() && s.cfg.max_transactions == 0 || (want ?? (sess.get_guc("default_transaction_read_only") == .Some("on")))
     if sess.tx_status != .Idle {
         pgwire.encode_notice_response(pgwire.ErrorInfo.warning("25001", "there is already a transaction in progress"), mut pg.tx_buf)
         pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
@@ -1025,14 +1034,12 @@ priv fn pg_handle_begin(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
         let begin_res: Result<(), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(), engine.Error> {
             l.bind_caller(pg.caller)
             defer l.clear_caller()
-            try { l.check_caller()?; l.begin(read_only)? }
+            try { l.check_caller()?; l.begin(false)? }
         })
         match begin_res {
             .Ok(_) => {
                 pg.tx_slot = .Some(k)
-                sess.on_begin()
-                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
-                pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
+                pg_note_begin(mut pg, mut sess, read_only)
             }
             .Err(e) => {
                 leave(s, k)
@@ -1042,20 +1049,12 @@ priv fn pg_handle_begin(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
         }
         return
     }
-    if s.cfg.max_transactions > 0 && !read_only {
-        match pg_front_tx_begin(mut c, mut d, s, pg.caller) {
-            .Ok(id) => {
-                pg.tx_id = id
-                sess.on_begin()
-                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
-                pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
-            }
-            .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
+    match pg_front_tx_begin(mut c, mut d, s, pg.caller, read_only) {
+        .Ok(id) => {
+            pg.tx_id = id
+            pg_note_begin(mut pg, mut sess, read_only)
         }
-    } else {
-        sess.on_begin()
-                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
-        pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
+        .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
     }
 }
 
@@ -1146,6 +1145,7 @@ priv fn pg_handle_parse(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
         }
     }
 
+    if pg_is_query(action) { pg.queried = true }
     let described: Result<PgDescribeResult, pgwire.ErrorInfo> = match action {
         .Forbidden { sqlstate, message } => .Err(pgwire.ErrorInfo.error(sqlstate, message)),
         .LocalUtility { tag, .. } => .Ok(PgDescribeResult {

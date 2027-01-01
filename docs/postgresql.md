@@ -35,7 +35,7 @@ Both take the formats `text`, `csv` and `binary`, and the options `DELIMITER`, `
 
 ## Transactions
 
-`BEGIN` holds one of the server's [transactions](protocol.md#transactions), so it needs `--allow-writes`, and `--transactions` and `--transaction-timeout` apply. All isolation levels up to `REPEATABLE READ` read one snapshot; `SERIALIZABLE` is refused. `READ ONLY` is enforced. Savepoints fail with `0A000`.
+`BEGIN` holds one of the server's [transactions](protocol.md#transactions) until the block ends, also with `READ ONLY`, so `--transactions` and `--transaction-timeout` apply. Without `--allow-writes`, all blocks are read-only. All isolation levels up to `REPEATABLE READ` read one snapshot; `SERIALIZABLE` is refused. `READ ONLY` is enforced, and as in PostgreSQL a block can become `READ WRITE` only before its first query. Savepoints fail with `0A000`.
 
 ## Settings
 
