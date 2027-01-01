@@ -154,5 +154,5 @@ It is off by default. On warm TPC-H and ClickBench queries checksums add 3% CPU 
 
 ## Unsupported formats and codecs
 
-- **Parquet**: Pages compressed with LZO and Parquet Modular Encryption are not supported. A map without values is read as a list of its keys. `FLOAT16` is read as `FLOAT`, and a repeated field without a `LIST` or `MAP` annotation as a list. An unknown encoding or codec raises `UnsupportedEncoding` or `UnsupportedCodec` only in queries that read a column using it.
+- **Parquet**: Pages compressed with LZO and Parquet Modular Encryption are not supported. A map without values is read as a list of its keys. `FLOAT16` is read as `FLOAT`, and a repeated field without a `LIST` or `MAP` group around it as a list, whatever its own annotation. `MAP_KEY_VALUE` stands for `MAP` where old writers put it instead. An unknown encoding or codec raises `UnsupportedEncoding` or `UnsupportedCodec` only in queries that read a column using it.
 - **Other file formats**: For JSON/NDJSON files, see [JSON files](json.md). For XML files, see [XML files](xml.md). For CSV files, see [CSV files](csv.md). For Excel workbooks, see [Excel files](xlsx.md).
