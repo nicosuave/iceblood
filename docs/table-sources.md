@@ -210,50 +210,6 @@ Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEM
 
 `at.url` doesn't have to be a directory: a source can take it for the name of a catalog, list schemas and tables from its API in `browse`, and return calls in `locate` whose URL `open` resolves with the API. None of the current sources does this.
 
-## Attached ADBC databases
-
-Any database with an ADBC driver (SQLite, PostgreSQL, DuckDB, Flight SQL, Snowflake, BigQuery, MSSQL, Databricks, MySQL, ClickHouse, Trino, Oracle, and others) can be attached read-only with `TYPE adbc`:
-
-```sql
-CREATE SECRET pg_prod (
-    TYPE adbc,
-    OPTIONS MAP {'uri': getenv('PG_URI')}
-);
-
-ATTACH '' AS pg (
-    TYPE adbc,
-    DRIVER 'postgresql',
-    SECRET pg_prod,
-    DEFAULT_SCHEMA 'public'
-);
-
-SELECT o.id, c.name
-FROM pg.orders o
-JOIN iceberg.sales.customers c ON o.customer_id = c.id
-WHERE o.amount > 100;
-
-SELECT * FROM adbc_query('pg', 'SELECT version()');
-```
-
-| Option | Description |
-|---|---|
-| `TYPE` | `'adbc'` (required) |
-| `DRIVER` | Driver name (`'sqlite'`, `'postgresql'`, `'duckdb'`, `'flightsql'`, …) or path to the shared library (`.so`, `.dylib`, `.dll`) or TOML manifest. A bare name resolves ADBC driver manifests installed by `dbc install` (and standard ADBC manifest search paths) |
-| `ENTRYPOINT` | Optional C entry-point symbol when the library does not export `AdbcDriverInit` (for example `'duckdb_adbc_init'` for `libduckdb`) |
-| `SECRET` | Name of a `CREATE SECRET (... TYPE adbc ...)` entry supplying `DRIVER`, `ENTRYPOINT`, and `OPTIONS` |
-| `OPTIONS` | Driver-specific key/value map (`MAP { 'key': 'value', ... }`, values may use `getenv('VAR')`). Inline `OPTIONS` override keys from `SECRET`. A non-empty `ATTACH` target string sets the driver `uri` option unless `OPTIONS` already sets `uri` |
-| `DEFAULT_SCHEMA` | Default schema for unqualified `catalog.table` lookups (defaults to the driver's default schema or single schema) |
-
-- **Process isolation**: Each ADBC attachment lazily spawns an `iceblood adbc-child` subprocess bound to `127.0.0.1:0`, passing driver options and a per-process bearer token over stdin JSON (never argv). Closing stdin on `DETACH` or session exit terminates the child. If a driver crashes the child, the in-flight query fails and the next query transparently respawns it.
-- **Schema and table naming**: Table catalogs use the driver's `GetObjects` hierarchy: flat databases (SQLite) expose `cat.table` (or `cat.main.table`); one-level schemas (PostgreSQL, DuckDB) expose `cat.schema.table` (or `cat.table` via `DEFAULT_SCHEMA`); two-level databases (Snowflake, BigQuery, Trino, Databricks) expose `cat.remote_catalog.schema.table` via `catalog.schema` namespace names. Table and schema lookups try an exact match first and fall back to a unique case-insensitive match. `SHOW SCHEMAS` lists schemas without enumerating tables, and `SHOW TABLES` lists tables without calling `GetTableSchema`.
-- **What is sent to the driver**: Attached ADBC tables never forward iceblood SQL. Every scan generates a flat `SELECT cols FROM path [WHERE conds] [LIMIT n]` using plain column references (no casts, subqueries, `ORDER BY`, joins, or remote aggregates) formatted by a per-vendor dialect table. Currently SQLite, PostgreSQL, DuckDB, and Flight SQL (iceblood) are tested end-to-end; other known vendors use conservative dialect defaults, and unknown vendors fall back to double-quoted identifiers with no predicate pushdown.
-- **Conservative pushdown and local re-check**: Every predicate and dynamic join-key filter (`IN (...)` or `BETWEEN min AND max`) pushed to an ADBC table is also re-evaluated locally in iceblood. Predicates that could drop matching rows due to dialect semantics are omitted: `NaN`-sensitive float inequalities, SQLite dynamic-affinity text comparisons, SQLite case-insensitive ASCII `LIKE`, Oracle `DATE` with time components, and columns flagged `iceblood:converted` or `iceblood:read`.
-- **Types and schema enforcement**: Column types come from `/v1/adbc/table` (`GetTableSchema`), never from an empty `SELECT`. Every query sends an `Iceblood-Column-Types` header naming a concrete SQL type for every projected column (for `adbc_query`, taken from `/v1/schema`). If a driver's query stream still returns a column whose Arrow type differs from the planned type, execution fails rather than reinterpreting bytes. Fixed-precision decimals (`DECIMAL(p, s)`, `p <= 38`) stay exact; unbounded or `p > 38` numerics widen to `DOUBLE` and carry `iceblood:converted` metadata (suppressing remote filter pushdown).
-- **Special column metadata**:
-  - `iceblood:read`: Columns that a driver returns as raw bytes (such as PostgreSQL `timetz`, `inet`, `xml`, `point`, `money`, `oid`, or `numeric[]`) or changes on the way to Arrow (DuckDB `BIT`, `BIGNUM`, `TIMETZ`, and `UHUGEINT`, also in lists) carry a validated SQL cast target; iceblood selects `CAST("col" AS <type>)` and pushes no predicates or join keys on that column. `adbc_query` and fields of structs get no such cast: write it in the query.
-  - `iceblood:unsupported`: Columns the child cannot decode appear as `Null` in `DESCRIBE` so the rest of the table stays queryable; projecting such a column (including `SELECT *`) fails with the column and source type name and suggests casting it inside `adbc_query`.
-- **Read-only, security, and limits**: Writes and DDL against an ADBC catalog fail before contacting the child. `ATTACH ... (TYPE adbc)` and `CREATE SECRET (... TYPE adbc)` are refused when `enable_external_access` is `false` (`--safe-mode`) and for `iceblood serve` clients; explicit driver paths are checked against `allowed_directories` / `allowed_paths`. Secrets, driver options, and URI passwords are redacted (`***`) from errors, logs, `EXPLAIN`, traces, `duckdb_secrets()`, and `SHOW DATABASES`. On macOS, binaries signed with Hardened Runtime require third-party `.dylib` ADBC drivers to be signed by Apple or the same team unless the host binary carries the `com.apple.security.cs.disable-library-validation` entitlement.
-
 ## Tables
 
 `scan.source_table(location, fields, aliases, partitioned_by)` makes the table.
