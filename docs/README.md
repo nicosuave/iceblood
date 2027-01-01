@@ -8,6 +8,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 |---|---|
 | [Getting started](getting-started.md) | Packages, build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
 | [Storage and catalogs](storage.md) | `init.sql`, `ATTACH`, SQL catalogs in PostgreSQL, examples for Polaris, Lakekeeper, Glue, S3 Tables, R2, Unity Catalog, and BigLake, connection checks, and cloud credentials |
+| [Attached databases (ADBC)](adbc.md) | `ATTACH ... (TYPE adbc)`: PostgreSQL, SQLite, DuckDB and other databases as read-only catalogs, drivers, pushdown, and `adbc_query` |
 
 ## Interfaces
 
