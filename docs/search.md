@@ -165,10 +165,11 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 
 Each query consults every part of an index, so `REINDEX` bounds their number, for text and IVF indexes alike:
 
-- **What is merged**: The largest part with at most twice the rows of all smaller parts and the new files together is merged with all of these. Parts with mostly rows of removed data files are merged whatever their size. Afterwards each part has more than twice the rows of all smaller ones together, so the number of parts grows with the logarithm of the table's rows.
+- **What is merged**: The largest part with at most twice the rows of all smaller parts and the new files together is merged with all of these. Parts with mostly rows of removed data files are merged whatever their size. Afterwards each part has more than twice the rows of all smaller ones together, so the number of parts grows with the logarithm of the table's rows until parts reach the largest size, and from there on with its size.
 - **Write amplification**: A row that is written again lands in a part at least 1.5 times as large as its last, so it is rewritten a logarithmic number of times as the table grows. `REINDEX` on a large table with one small part or a few new rows writes only a small part and leaves the large one alone: rewriting gigabytes would save each query one small part.
 - **No-op**: Without new files, parts are merged only if fewer are left. Otherwise `REINDEX` writes nothing and makes no snapshot, however often it runs.
 - **Largest parts**: Parts of at least half the largest size stay as they are. That is 128 MiB of compressed text, or 1/16 of `--memory` if less, for a text index, and about 32 GB of vectors for an IVF index.
+- **Memory of a text index**: The table gets all parts of a text index in one step. Finished parts wait in memory up to 1/8 of `--memory`, and then in a temporary file under `--temp`, which takes up to as much space as the index.
 - **After inserts**: The automatic update after an `INSERT` merges the same way, but never rewrites an IVF part of more than 100,000 rows, so that the statement doesn't wait for it. A table that grows by large inserts gathers IVF parts until the next `REINDEX` or compaction.
 
 ## Hybrid search
