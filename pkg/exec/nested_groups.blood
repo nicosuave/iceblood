@@ -1,0 +1,647 @@
+/// Per-row-group nested complete-group execution: when a grouping over a clustered scan is grouped again by a subset of its
+/// keys (with only projections and filters in between), complete inner groups whose clustered key has no rivals in other row
+/// groups are fed straight into the worker's outer grouping(s) after each row group and forgotten. Outer HAVING bounds are
+/// applied per row group too, since every resulting outer group is complete. Remaining rival/boundary keys go through the
+/// normal inner merge and outer grouping, and the disjoint results are combined at the end.
+namespace exec
+
+/// Per-worker state for nested per-row-group outer groupings.
+pub struct NestedWorker {
+    /// Buffered finalized rows of the outermost grouping level.
+    priv cols: Vec<Col> = [],
+    priv n: u64 = 0,
+    /// Spilled chunks of finalized outermost rows written to `Context.disk`.
+    priv chunks: Vec<Chunk> = [],
+    /// Reusable per-row-group workers for outer levels `0..cx.nested_levels` (`branch = 1 + lvl`).
+    priv levels: Vec<Worker> = [],
+    /// Total inner groups completed via this path across all row groups handled by the worker.
+    priv done_groups: u64 = 0,
+    /// Last measured memory footprint of `levels` (updated after each row group).
+    priv levels_bytes: u64 = 0,
+}
+
+/// Estimated private bytes held by `nw` (buffered output columns plus reusable outer-level workers).
+pub fn NestedWorker.bytes(nw: NestedWorker) -> u64 { nw.cols_bytes() + nw.levels_bytes }
+
+pub fn NestedWorker.cols_bytes(nw: NestedWorker) -> u64 {
+    let out: u64 = 0
+    for c in nw.cols { out += (c.vals.cap() + c.high.cap() + c.valid.cap()) * 8 }
+    out
+}
+
+/// Active non-nested program count (`cx.progs[0..active_progs]`).
+pub fn Context.active_progs(cx: Context) -> u64 { cx.progs.len() - cx.nested_levels }
+
+/// Takes the table of completed outermost groups produced by nested per-row-group completion, and how many inner groups used it.
+pub fn Context.take_nested_made(mut cx: Context) -> (Option<u64>, u64) {
+    let t: Option<u64> = std.mem.replace<Option<u64>>(mut cx.nested_made, .None)
+    let n: u64 = std.mem.replace<u64>(mut cx.nested_done_groups, 0)
+    (t, n)
+}
+
+/// Appends all rows of in-memory table `src` onto in-memory table `dst` in place when both are non-piece, non-byte tables
+/// with matching column counts and compatible scalar types. Returns false if the caller should fall back to `set_op(.UnionAll)`.
+pub fn Context.append_table(mut cx: Context, dst: u64, src: u64) -> bool {
+    if cx.on_disk(dst) || cx.on_disk(src) || cx.has_pieces(dst) || cx.has_pieces(src) { return false }
+    let d_store: u64 = cx.tables[dst].store
+    let s_store: u64 = cx.tables[src].store
+    if d_store == s_store { return false }
+    let d_cols: u64 = cx.stores[d_store].cols.len()
+    let s_cols: u64 = cx.stores[s_store].cols.len()
+    if d_cols != s_cols { return false }
+    for c in 0..d_cols {
+        let dt: Type = cx.stores[d_store].cols[c].typ
+        let st: Type = cx.stores[s_store].cols[c].typ
+        if dt != st || dt.is_bytes() || dt is .Nested(_) | .Null { return false }
+    }
+    let add_n: u64 = cx.stores[s_store].n
+    if add_n == 0 { return true }
+    let src_cols: Vec<Col> = std.mem.replace<Vec<Col>>(mut cx.stores[s_store].cols, [])
+    for c in 0..d_cols { append_col_range(mut cx.stores[d_store].cols[c], src_cols[c], 0, add_n) }
+    cx.stores[d_store].n += add_n
+    cx.stores[s_store].cols = move src_cols
+    true
+}
+
+/// Whether `p` is an eligible inner or outer grouping program for per-row-group nested completion.
+priv fn nested_prog_ok(p: Prog) -> bool {
+    if !(p.sink is .Group) || p.by.len() > 0 || p.sets_of.len() > 0 || p.codes.len() > 0 || p.grouping.len() > 0 { return false }
+    if p.joins.len() > 0 || p.spreads.len() > 0 || p.ranked is .Some(_) || p.best is .Some(_) { return false }
+    if p.keys.len() == 0 { return false }
+    if p.states.any(|s: StateSpec| -> bool { s.distinct || s.kind is .Distinct | .Sample | .MinText | .MaxText | .Any | .Kept || s.kind.is_by() || s.names != .None }) { return false }
+    if p.outs.any(|r: u32| -> bool {
+        let m: Meta = p.meta[r.to_u64()]
+        m.names != .None || m.typ.is_bytes() || m.typ is .Nested(_)
+    }) { return false }
+    true
+}
+
+/// Compiles `p.nested` outer grouping levels beside `made` (the inner scan grouping) as `cx.progs[1..=nested.len()]`.
+/// Falls back cleanly to `cx.progs = [made]` if any level is ineligible.
+pub fn Context.begin_nested(mut cx: Context, move made: Prog, p: Pipeline) fails { Error } {
+    let inner: Prog = move made
+    let .Some(k0) = p.nested_key else {
+        cx.progs = [move inner]
+        return
+    }
+    if !nested_prog_ok(inner) || k0 >= inner.keys.len() || !(inner.keys[k0] is .Key(_)) {
+        cx.progs = [move inner]
+        return
+    }
+    let progs: Vec<Prog> = [move inner]
+    for lvl in p.nested {
+        let prev: view Prog = progs[progs.len() - 1]
+        let (col_types, _): (Vec<Type>, Vec<Names>) = group_col_meta(cx, prev, .Worker)
+        if col_types.any(|t: Type| -> bool { t.is_bytes() || t is .Nested(_) }) {
+            cx.progs = [std.mem.replace<Prog>(mut progs[0], Prog.empty())]
+            return
+        }
+        let in_ids: Vec<u64> = prev.out_ids.clone()
+        for i in 0..in_ids.len() {
+            for j in 0..lvl.alias_from.len() {
+                if in_ids[i] == lvl.alias_from[j] {
+                    in_ids[i] = lvl.alias_to[j]
+                    break
+                }
+            }
+        }
+        // Dummy on-disk schema table, as in [[Context.begin_beside]]: rows come in chunks per row group.
+        let r = Rows { n: 0, cols: [], chunks: [Chunk { path: "", n: 0, segs: Segs {} }] }
+        for t in col_types {
+            r.cols.push(Col.new(t, 0))
+            r.chunks[0].segs.push(Seg { at: 0, typ: t, base: 0, width: 0, high: true, nulls: true, strings: 0, text: 0, lo: std.i64.MIN, hi: std.i64.MAX })
+        }
+        let table: u64 = cx.add(move r, in_ids)
+        let q = Pipeline { source: .Table { table: table }, steps: lvl.steps.clone(), finish: lvl.finish.clone() }
+        let outer: Prog = compile(mut cx, q, 0, q.steps.len())?
+        if !nested_prog_ok(outer) {
+            cx.progs = [std.mem.replace<Prog>(mut progs[0], Prog.empty())]
+            return
+        }
+        progs.push(move outer)
+    }
+    progs[0].nested_key = .Some(k0)
+    cx.nested_levels = p.nested.len()
+    cx.progs = move progs
+}
+
+/// Completes non-rival inner groups of row group `id` directly into the worker's outer grouping chain.
+pub fn Worker.drop_complete_nested(mut w: Worker, shared: Work, p: Prog, k: u64, id: u64, rivals: Vec<scan.Rival>) fails { Error } {
+    let n: u64 = w.groups.n
+    if !w.whole || w.loose > 0 || (p.counts && w.rows.len() != n) || w.groups.reals != 0 { return }
+    let is_sorted: bool = n == 0 || (w.groups.marks.len() == 0 && w.groups.sorted_key() == .Some(k))
+    if is_sorted && rivals.len() > 0 {
+        let seen: Seen = seen_in(id, w.groups.keys[k])
+        w.seen.push(seen)
+        shared.yard.note_seen(seen)
+    }
+    let asked: Vec<u64> = []
+    for y in w.waiting { for x in y.rivals { asked.push(x.id) } }
+    let seen_waiting: Vec<Seen> = shared.yard.seen_of(asked)
+    w.settle_waiting_nested(shared.cx, shared.halt, is_set(shared.tight), p, k, seen_waiting)?
+    if n == 0 { return }
+    let known: Vec<Seen> = shared.yard.seen_of([x.id for x in rivals])
+    let (done_idx, stay_idx, span): (Vec<u32>, Vec<u32>, Option<(u64, u64)>) = if is_sorted {
+        split_complete_sorted(w.groups.keys[k], n, rivals, known)
+    } else {
+        split_complete_unsorted(w.groups.keys[k], w.groups.marks, k, n, rivals, known)
+    }
+    let done_n: u64 = if span is .Some((a, b)) { b - a } else { done_idx.len() }
+    let unresolved: bool = rivals.any(|r: scan.Rival| -> bool { r.id != scan.WHOLE_FILE && !known.any(|s: Seen| -> bool { s.id == r.id }) })
+    if done_n > 0 && (done_n * 2 >= n || (!unresolved && done_n >= LEAST_PART)) {
+        let part: Part = take_nested_groups(mut w)
+        w.emit_nested_part(shared.cx, shared.halt, is_set(shared.tight), p, move part, done_idx, stay_idx, span)?
+        return
+    }
+    let x = Waiting { part: take_nested_groups(mut w), rivals: rivals.clone(), sorted: is_sorted }
+    if w.waiting.len() < MOST_WAITING && unresolved {
+        w.waiting.push(move x)
+        return
+    }
+    let Waiting { part, sorted, .. } = move x
+    w.put_away_nested(k, sorted, move part)
+}
+
+/// Splits sorted non-null keys `0..n` into complete vs rival indices in O(rivals * log n) without scanning `0..n` when
+/// rivals only touch the ends of the sorted range, returning `.Some((from, to))` when complete indices form one span.
+priv fn split_complete_sorted(keys: Vec<i64>, n: u64, rivals: Vec<scan.Rival>, known: Vec<Seen>) -> (Vec<u32>, Vec<u32>, Option<(u64, u64)>) {
+    if rivals.len() == 0 { return ([], [], .Some((0, n))) }
+    let spans: Vec<(u64, u64)> = []
+    for r in rivals {
+        let ranges: Vec<(i64, i64)> = [(r.lo, r.hi)]
+        for s in known { if s.id == r.id { ranges = [(s.first, s.before), (s.after, s.last)] } }
+        for (lo, hi) in ranges {
+            if lo > hi { continue }
+            let a: u64 = first_from(keys, lo)
+            if a >= n || keys[a] > hi { continue }
+            let b: u64 = if hi == std.i64.MAX { n } else { first_from(keys, hi + 1) }
+            if a < b { spans.push((a, b)) }
+        }
+    }
+    if spans.len() == 0 { return ([], [], .Some((0, n))) }
+    if spans.len() > 1 { spans.sort_by { (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0) } }
+    // Merge overlapping or adjacent rival index spans.
+    let merged: Vec<(u64, u64)> = []
+    for (a, b) in spans {
+        if merged.len() > 0 && a <= merged[merged.len() - 1].1 {
+            if b > merged[merged.len() - 1].1 { merged[merged.len() - 1].1 = b }
+        } else {
+            merged.push((a, b))
+        }
+    }
+    let stay_count: u64 = 0
+    for (a, b) in merged { stay_count += b - a }
+    let stay: Vec<u32> = Vec.with_capacity<u32>(stay_count)
+    for (a, b) in merged { for g in a..b { stay.push(g.to_u32()) } }
+    let done_count: u64 = n - stay_count
+    if done_count == 0 { return ([], move stay, .None) }
+    // Fast path: all rivals are at the start and/or end, leaving one contiguous complete span `[done_from, done_to)`.
+    let m: u64 = merged.len()
+    if m == 1 {
+        let (a, b): (u64, u64) = merged[0]
+        if a == 0 { return ([], move stay, .Some((b, n))) }
+        if b == n { return ([], move stay, .Some((0, a))) }
+    } else if m == 2 && merged[0].0 == 0 && merged[1].1 == n {
+        return ([], move stay, .Some((merged[0].1, merged[1].0)))
+    }
+    let done: Vec<u32> = Vec.with_capacity<u32>(done_count)
+    let cur: u64 = 0
+    for (a, b) in merged {
+        for g in cur..a { done.push(g.to_u32()) }
+        cur = b
+    }
+    for g in cur..n { done.push(g.to_u32()) }
+    (move done, move stay, .None)
+}
+
+/// Splits unsorted (and possibly nullable) keys `0..n` into complete vs rival indices.
+/// Groups whose complete key `k` is NULL always go to `stay`.
+priv fn split_complete_unsorted(keys: Vec<i64>, marks: Vec<u64>, k: u64, n: u64, rivals: Vec<scan.Rival>, known: Vec<Seen>) -> (Vec<u32>, Vec<u32>, Option<(u64, u64)>) {
+    let ranges: Vec<(i64, i64)> = []
+    for r in rivals {
+        let found: bool = for s in known {
+            if s.id == r.id {
+                if s.first <= s.before { ranges.push((s.first, s.before)) }
+                if s.after <= s.last { ranges.push((s.after, s.last)) }
+                break true
+            }
+        } else { false }
+        if !found { ranges.push((r.lo, r.hi)) }
+    }
+    let has_marks: bool = marks.len() > 0
+    if ranges.len() == 0 && !has_marks { return ([], [], .Some((0, n))) }
+    let (done, stay): (Vec<u32>, Vec<u32>) = ([], [])
+    for g in 0..n {
+        if has_marks && ((marks[g] >> k) & 1) != 0 {
+            stay.push(g.to_u32())
+            continue
+        }
+        let v: i64 = keys[g]
+        let rival: bool = for (lo, hi) in ranges {
+            if v >= lo && v <= hi { break true }
+        } else { false }
+        if rival { stay.push(g.to_u32()) } else { done.push(g.to_u32()) }
+    }
+    (move done, move stay, .None)
+}
+
+/// Settles waiting parts whose rivals are all in `known`, feeding complete keys into the outer grouping chain.
+priv fn Worker.settle_waiting_nested(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: bool, p: Prog, k: u64, known: Vec<Seen>) fails { Error } {
+    let all: Vec<Waiting> = std.mem.replace<Vec<Waiting>>(mut w.waiting, [])
+    for given in move all {
+        let x: Waiting = move given
+        if x.rivals.any(|r: scan.Rival| -> bool { r.id != scan.WHOLE_FILE && !known.any(|s: Seen| -> bool { s.id == r.id }) }) {
+            w.waiting.push(move x)
+            continue
+        }
+        let (done_idx, stay_idx, span): (Vec<u32>, Vec<u32>, Option<(u64, u64)>) = if x.sorted {
+            split_complete_sorted(x.part.keys[k], x.part.n, x.rivals, known)
+        } else {
+            split_complete_unsorted(x.part.keys[k], x.part.marks, k, x.part.n, x.rivals, known)
+        }
+        let done_n: u64 = if span is .Some((a, b)) { b - a } else { done_idx.len() }
+        let Waiting { part, sorted, .. } = move x
+        if done_n > 0 && (done_n * 2 >= part.n || done_n >= LEAST_PART) {
+            w.emit_nested_part(cx, halt, tight, p, move part, done_idx, stay_idx, span)?
+        } else {
+            w.put_away_nested(k, sorted, move part)
+        }
+    }
+}
+
+/// Stores a non-completed part safely, respecting `marks` (which [[Worker.set_rest]] does not merge).
+priv fn Worker.put_away_nested(mut w: Worker, k: u64, sorted: bool, move x: Part) {
+    if x.n == 0 { return }
+    if x.marks.len() == 0 && x.n < LEAST_PART { return w.set_rest(move x) }
+    if sorted { x.sorted = .Some(k) }
+    w.parted += x.bytes()
+    w.parts.push(move x)
+}
+
+/// Takes all groups of `w`, preserving `marks` and `active`, and prepares `w` for the next row group using recycled buffers.
+priv fn take_nested_groups(mut w: Worker) -> Part {
+    let x = Part {
+        n: w.groups.n,
+        keys: std.mem.replace<Vec<Vec<i64>>>(mut w.groups.keys, []),
+        marks: std.mem.replace<Vec<u64>>(mut w.groups.marks, []),
+        rows: std.mem.replace<Vec<i64>>(mut w.rows, []),
+        states: std.mem.replace<Vec<State>>(mut w.states, []),
+        active: w.groups.active,
+    }
+    for s in mut x.states { s.end() }
+    let room: u64 = x.n + BATCH
+    let rooms: Vec<Vec<i64>> = std.mem.take(mut w.emptied)
+    for s in x.states { w.states.push(s.like(room, mut rooms)) }
+    if x.rows.len() > 0 { w.rows = room_for(room, mut rooms) }
+    for _ in x.keys { w.groups.keys.push(room_for(room, mut rooms)) }
+    w.groups.clear(room)
+    w.groups.rising = w.groups.nk > 0
+    w.groups.serial = w.groups.nk == 1
+    w.fed = 0
+    w.half = 0
+    w.all_single = true
+    x
+}
+
+/// Recycles `Vec<i64>` buffers from consumed scalar columns into `w.emptied` to avoid reallocations on the next row group.
+priv fn recycle_cols(mut w: Worker, move cols: Vec<Col>) {
+    for c in mut cols {
+        give_room(mut c.vals, mut w.emptied)
+        if c.high.cap() > 0 { give_room(mut c.high, mut w.emptied) }
+    }
+}
+
+/// Single-pass `wanted` + `matched` filter over `x` (without rivals). Returns `.Some(keep)` if any groups are dropped.
+priv fn filter_part_picks(p: Prog, x: Part) -> Option<Vec<u32>> fails { Error } {
+    if x.n == 0 || !p.aggs.any(|a: AggOut| -> bool { a.picks() }) { return .None }
+    if !x.states.all(|s: State| -> bool { s.sure(p.aggs) }) { return .None }
+    let misses: Vec<u8> = Vec.filled<u8>(x.n, 0)
+    let dropped: bool = false
+    for a in p.aggs {
+        let .Some(at) = x.wanted(a, 0, x.n)? else { continue }
+        dropped = true
+        let next: u64 = 0
+        for g in 0..x.n { if next < at.len() && at[next].to_u64() == g { next += 1 } else { misses[g] = 1 } }
+    }
+    if x.matched(p, 0, x.n) is .Some(at) {
+        dropped = true
+        let next: u64 = 0
+        for g in 0..x.n { if next < at.len() && at[next].to_u64() == g { next += 1 } else { misses[g] = 1 } }
+    }
+    if !dropped { return .None }
+    .Some([g.to_u32() for g in 0..x.n if misses[g] == 0])
+}
+
+/// Feeds the complete inner groups of `part` through every outer level `1..=cx.nested_levels`, applies outer HAVING bounds
+/// per row group, appends surviving outermost rows into `w.nested`, and keeps rival groups (`stay_idx`) in `w.rest`/`w.parts`.
+priv fn Worker.emit_nested_part(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: bool, p0: Prog, move part: Part, done_idx: Vec<u32>, stay_idx: Vec<u32>, span: Option<(u64, u64)>) fails { Error } {
+    let p_part: Part = move part
+    if stay_idx.len() > 0 {
+        let stay_part: Part = p_part.choose(stay_idx)
+        if stay_part.marks.len() > 0 {
+            w.parted += stay_part.bytes()
+            w.parts.push(move stay_part)
+        } else {
+            w.set_rest(move stay_part)
+        }
+    }
+    let has_picks0: bool = p0.aggs.any(|a: AggOut| -> bool { a.picks() })
+    // Zero-copy fast path: when complete rows form a contiguous span `[a, b)`, inner has no HAVING `picks()`, and every
+    // inner state finishes safely without error, materialize `p_part` in place and feed slice `[a, b)` directly to level 1.
+    let direct_slice: bool = stay_idx.len() > 0 && !has_picks0 && span is .Some(_) && p_part.states.all(|s: State| -> bool { s.sure(p0.aggs) })
+    let (done_part, run_from, run_to, reuse_w): (Part, u64, u64, bool) = if stay_idx.len() == 0 {
+        let full_n: u64 = p_part.n
+        (move p_part, 0, full_n, true)
+    } else if direct_slice {
+        let .Some((a, b)) = span else { fail wrong("missing span") }
+        (move p_part, a, b, true)
+    } else if span is .Some((a, b)) {
+        let chosen: Part = p_part.slice(a, b)
+        w.reuse(move p_part)
+        let cn: u64 = chosen.n
+        (move chosen, 0, cn, false)
+    } else {
+        let chosen: Part = p_part.choose(done_idx)
+        w.reuse(move p_part)
+        let cn: u64 = chosen.n
+        (move chosen, 0, cn, false)
+    }
+    if run_to <= run_from {
+        if reuse_w { w.reuse(move done_part) }
+        return
+    }
+    w.nested.done_groups += run_to - run_from
+    if has_picks0 {
+        if filter_part_picks(p0, done_part)? is .Some(keep) {
+            let filtered: Part = done_part.choose(keep)
+            if reuse_w { w.reuse(move done_part) }
+            done_part = move filtered
+            reuse_w = false
+            run_from = 0
+            run_to = done_part.n
+        }
+    }
+    if run_to <= run_from { return }
+    let cols: Vec<Col> = cx.group_columns(p0, mut done_part, .None, .None, [])?
+    let n: u64 = done_part.n
+    if reuse_w { w.reuse(move done_part) }
+    if !direct_slice {
+        run_from = 0
+        run_to = n
+    }
+    if run_to <= run_from {
+        if reuse_w { recycle_cols(mut w, move cols) }
+        return
+    }
+    let none_batch: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    while w.nested.levels.len() < cx.nested_levels {
+        let branch: u64 = w.nested.levels.len() + 1
+        let lw: Worker = Worker.new(cx, branch)
+        lw.limit = std.u64.MAX
+        lw.groups.slides = false
+        lw.groups.rising = lw.groups.nk > 0
+        lw.groups.serial = lw.groups.nk == 1
+        lw.bare_checked = true
+        w.nested.levels.push(move lw)
+    }
+    let levels_mem: u64 = 0
+    for lvl in 0..cx.nested_levels {
+        let branch: u64 = lvl + 1
+        let (next_cols, next_n, lw_mem, spent_cols): (Vec<Col>, u64, u64, Vec<Col>) = run_nested_level(mut w.nested.levels[lvl], cx, halt, branch, none_batch, move cols, n, run_from, run_to)?
+        if lvl == 0 && reuse_w { recycle_cols(mut w, move spent_cols) }
+        cols = move next_cols
+        n = next_n
+        run_from = 0
+        run_to = n
+        levels_mem += lw_mem
+        if n == 0 {
+            w.nested.levels_bytes = levels_mem
+            return
+        }
+    }
+    w.nested.levels_bytes = levels_mem
+    w.append_nested_out(move cols, n)
+    w.maybe_spill_nested(cx, tight)
+}
+
+/// Runs one outer grouping level (`branch`) over rows `from..to` of `cols` (total length `n`), applying its `picks()`
+/// HAVING bounds per row group, recycling its internal buffers, and returning consumed `cols` for upstream buffer reuse.
+priv fn run_nested_level(mut lw: Worker, cx: Context, halt: std.sync.Atomic<bool>, branch: u64, none_batch: scan.Batch, move cols: Vec<Col>, n: u64, from: u64, to: u64) -> (Vec<Col>, u64, u64, Vec<Col>) fails { Error } {
+    let pl: view Prog = cx.progs[branch]
+    lw.limit = std.u64.MAX
+    lw.groups.slides = false
+    lw.bare_checked = true
+    lw.chunk = Rows { n: n, cols: move cols }
+    lw.renumbered(cx)
+    let at: u64 = pl.rows.to_u64()
+    let base: u64 = from
+    while base < to && lw.error is .None {
+        let m: u64 = std.num.min(BATCH, to - base)
+        lw.regs[at].reset()
+        for r in 0..m { lw.regs[at].vals[r] = (base + r).to_i64() }
+        lw.next_texts(cx)
+        lw.batch_fed = 0
+        lw.reported_fed = 0
+        lw.spread_rows = 0
+        let _ = lw.exec(cx, halt, none_batch, [], 0, pl.ins.len(), m, .None, .None)
+        base += m
+    }
+    let spent_cols: Vec<Col> = std.mem.replace<Vec<Col>>(mut lw.chunk.cols, [])
+    lw.chunk.n = 0
+    if lw.error is .Some(e) {
+        let err: Error = e.clone()
+        lw.error = .None
+        fail err
+    }
+    let part_l: Part = if lw.parts.len() == 0 && lw.loose == 0 && lw.groups.frozen == 0 {
+        take_nested_groups(mut lw)
+    } else {
+        lw.finish_part_with(pl, cx, .Last)
+        let parts_l: Vec<Part> = std.mem.replace<Vec<Part>>(mut lw.parts, [])
+        lw.parted = 0
+        lw.loose = 0
+        lw.groups.clear(0)
+        lw.groups.rising = lw.groups.nk > 0
+        lw.groups.serial = lw.groups.nk == 1
+        merge_parts(parts_l, 0, pl.states, pl.outs.len(), -1, .None, [], cx.dicts, false, 0, 1, false, .None, .None, 0)
+    }
+    if lw.own.len() > 0 { lw.forget(cx, 0) }
+    let recycled: bool = false
+    if part_l.n > 0 {
+        if filter_part_picks(pl, part_l)? is .Some(keep) {
+            let filtered: Part = part_l.choose(keep)
+            lw.reuse(move part_l)
+            recycled = true
+            part_l = move filtered
+        }
+    }
+    if part_l.n == 0 {
+        if !recycled { lw.reuse(move part_l) }
+        return ([], 0, lw.gathered(pl), move spent_cols)
+    }
+    let out_cols: Vec<Col> = cx.group_columns(pl, mut part_l, .None, .None, [])?
+    let out_n: u64 = part_l.n
+    if !recycled { lw.reuse(move part_l) }
+    (move out_cols, out_n, lw.gathered(pl), move spent_cols)
+}
+
+/// Appends `n` finalized outermost rows (`cols`) onto `w.nested.cols`.
+priv fn Worker.append_nested_out(mut w: Worker, move cols: Vec<Col>, n: u64) {
+    if n == 0 { return }
+    if w.nested.cols.len() == 0 {
+        w.nested.cols = move cols
+        w.nested.n = n
+        return
+    }
+    for c in 0..w.nested.cols.len() { append_col_range(mut w.nested.cols[c], cols[c], 0, n) }
+    w.nested.n += n
+}
+
+/// Minimum buffered outermost bytes before an early spill under a memory limit.
+priv const MIN_NESTED_FLUSH: u64 = 1_048_576
+
+/// Flushes buffered outermost rows to `w.outbox` when memory is tight or past a worker's share.
+priv fn Worker.maybe_spill_nested(mut w: Worker, cx: Context, tight: bool) {
+    if cx.disk.memory == std.u64.MAX { return }
+    let budget: u64 = cx.budget(cx.progs[0])
+    let share: u64 = std.num.max(budget / std.num.max(cx.workers * 4, 4), MIN_NESTED_FLUSH)
+    let pressure: bool = tight || cx.spilling.load(.Relaxed) || cx.gathered.load(.Relaxed) >= budget / 2
+    if pressure || w.nested.cols_bytes() >= share {
+        if w.nested.n > 0 { w.flush_nested_to_outbox(cx) }
+        w.emptied = []
+    }
+    if pressure && w.nested.levels_bytes > 0 {
+        w.nested.levels = []
+        w.nested.levels_bytes = 0
+    }
+}
+
+/// Encodes `w.nested.cols` into temporary spill chunks and queues the file write on `w.outbox`.
+pub fn Worker.flush_nested_to_outbox(mut w: Worker, cx: Context) {
+    if w.nested.n == 0 { return }
+    let n: u64 = w.nested.n
+    let cols: Vec<Col> = std.mem.replace<Vec<Col>>(mut w.nested.cols, [])
+    w.nested.n = 0
+    let names: Vec<Names> = [.None for _ in cols]
+    let path: str = cx.new_path()
+    let bytes: Vec<u8> = []
+    let place: Vec<i64> = []
+    let chunks: Vec<Chunk> = encode_rows(Rows { n: n, cols: move cols }, names, [], cx.dicts, path, mut place, mut bytes)
+    for k in move chunks { w.nested.chunks.push(move k) }
+    let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
+    w.outbox.push(scan.Write { path: move path, bytes: move bytes })
+}
+
+/// Finishes per-row-group nested completion across all workers before `finish_groups` or `finish_disk`.
+/// Settles remaining waiting parts, assembles `cx.nested_made` (in memory or on disk), and trims `cx.progs` back to `[p0]`.
+pub fn Context.finish_nested(mut cx: Context, mut ws: Vec<Worker>, spilled: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if cx.nested_levels == 0 { return }
+    let nw: u64 = ws.len()
+    if !spilled {
+        if nw <= 1 || finished_alone(cx.progs[0], ws) {
+            for w in mut ws { w.finish_part(cx, true) }
+        } else {
+            let c: view Context = cx
+            std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, nw), 1, |_: u64, mut some: [Worker]| { some[0].finish_part(c, true) })
+        }
+        if ws.any(|w: Worker| -> bool { w.waiting.len() > 0 || w.rest is .Some(_) || w.emptied.len() > 0 }) {
+            let known: Vec<Seen> = []
+            for w in ws { for s in w.seen { known.push(s) } }
+            known.sort_by { (a: Seen, b: Seen) -> Ordering => a.id.cmp(b.id) }
+            let p0: view Prog = cx.progs[0]
+            if p0.nested_key is .Some(i) { if p0.keys[i] is .Key(k) {
+                let c: view Context = cx
+                let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+                if nw <= 1 {
+                    for w in mut ws { finish_worker_waiting(mut w, c, never, p0, k, known) }
+                } else {
+                    std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, nw), 1, |_: u64, mut some: [Worker]| {
+                        finish_worker_waiting(mut some[0], c, never, p0, k, known)
+                    })
+                }
+                check_all(ws)?
+            } }
+        }
+    }
+    for w in mut ws {
+        w.nested.levels = []
+        w.nested.levels_bytes = 0
+    }
+    let any_chunks: bool = spilled || ws.any(|w: Worker| -> bool { w.nested.chunks.len() > 0 })
+    if any_chunks {
+        let c: view Context = cx
+        if nw <= 1 {
+            for w in mut ws {
+                if w.nested.n > 0 { w.flush_nested_to_outbox(c) }
+                w.write_out(c)
+            }
+        } else {
+            std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, nw), 1, |_: u64, mut some: [Worker]| {
+                if some[0].nested.n > 0 { some[0].flush_nested_to_outbox(c) }
+                some[0].write_out(c)
+            })
+        }
+        check_all(ws)?
+    }
+    let done_groups: u64 = 0
+    for w in ws { done_groups += w.nested.done_groups }
+    cx.nested_done_groups = done_groups
+    let top_prog: view Prog = cx.progs[cx.nested_levels]
+    let top_ids: Vec<u64> = top_prog.out_ids.clone()
+    let (top_types, _): (Vec<Type>, Vec<Names>) = group_col_meta(cx, top_prog, .Worker)
+    if any_chunks {
+        let all_chunks: Vec<Chunk> = []
+        let total_n: u64 = 0
+        for w in mut ws {
+            let mine: Vec<Chunk> = std.mem.replace<Vec<Chunk>>(mut w.nested.chunks, [])
+            for ch in move mine {
+                total_n += ch.n
+                all_chunks.push(move ch)
+            }
+        }
+        if total_n > 0 {
+            let empty_cols: Vec<Col> = [Col.new(t, 0) for t in top_types]
+            cx.nested_made = .Some(cx.add(Rows { n: total_n, cols: move empty_cols, chunks: move all_chunks }, top_ids))
+        }
+    } else {
+        let all_cols: Vec<Vec<Col>> = []
+        let total_n: u64 = 0
+        for w in mut ws {
+            if w.nested.n > 0 {
+                total_n += w.nested.n
+                w.nested.n = 0
+                all_cols.push(std.mem.replace<Vec<Col>>(mut w.nested.cols, []))
+            }
+        }
+        if total_n > 0 {
+            let out_cols: Vec<Col> = if all_cols.len() == 1 { std.mem.replace<Vec<Col>>(mut all_cols[0], []) } else { concat(move all_cols, top_ids.len()) }
+            cx.nested_made = .Some(cx.add(Rows { n: total_n, cols: move out_cols }, top_ids))
+        }
+    }
+    cx.progs.truncate(1)
+    cx.nested_levels = 0
+}
+
+priv fn finish_worker_waiting(mut w: Worker, cx: Context, never: std.sync.Atomic<bool>, p0: Prog, k: u64, known: Vec<Seen>) {
+    let all: Vec<Waiting> = std.mem.replace<Vec<Waiting>>(mut w.waiting, [])
+    for given in move all {
+        if w.error is .Some(_) { break }
+        let x: Waiting = move given
+        let some: Vec<Seen> = []
+        for r in x.rivals { if find_seen(known, r.id) is .Some(s) { some.push(s) } }
+        let (done_idx, stay_idx, span): (Vec<u32>, Vec<u32>, Option<(u64, u64)>) = if x.sorted {
+            split_complete_sorted(x.part.keys[k], x.part.n, x.rivals, some)
+        } else {
+            split_complete_unsorted(x.part.keys[k], x.part.marks, k, x.part.n, x.rivals, some)
+        }
+        let done_n: u64 = if span is .Some((a, b)) { b - a } else { done_idx.len() }
+        let Waiting { part, sorted, .. } = move x
+        if done_n > 0 && (done_n * 2 >= part.n || done_n >= LEAST_PART) {
+            w.emit_nested_part(cx, never, false, p0, move part, done_idx, stay_idx, span) catch { e => w.stop(e.clone()) }
+        } else {
+            w.put_away_nested(k, sorted, move part)
+        }
+    }
+    w.end_rest()
+    w.emptied = []
+}

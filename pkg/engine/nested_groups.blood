@@ -1,0 +1,374 @@
+/// Lowers nested groupings (`Outer GROUP BY K_out` over `[Filter/Project]*` over `Inner GROUP BY K_in`, up to any depth)
+/// onto per-row-group complete-group execution when `K_out ⊆ K_in` contains a scan-clustered key.
+namespace engine
+
+/// Whether a comparison between aggregate column type `c` and constant type `v` can populate [[exec.Agg.keep]].
+priv fn same_keep_type(c: exec.Type, v: exec.Type) -> bool {
+    if c == v { return true }
+    let c_signed: bool = c == .Int || c is .Whole(.I8 | .I16 | .I32 | .I128) || c is .Decimal { .. }
+    let v_signed: bool = v == .Int || v is .Whole(.I8 | .I16 | .I32 | .I128) || v is .Decimal { .. }
+    c_signed && v_signed && c.scale() == v.scale()
+}
+
+/// One peeled outer grouping level and the filter/compute steps immediately below it.
+priv struct NestedStage {
+    priv steps: Vec<exec.Step>,
+    priv agg: AggInfo,
+}
+
+/// Whether `agg` is eligible as a level in per-row-group nested complete-group execution.
+priv fn nested_agg_ok(r: Runner, agg: AggInfo) -> bool {
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.keys.len() == 0 { return false }
+    for (id, e) in agg.keys {
+        if id >= r.columns.len() { return false }
+        let t: exec.Type = r.columns[id].typ
+        if t.is_bytes() || t is .Nested(_) | .Double | .Single | .Null { return false }
+        if e.draws() || e.counts() { return false }
+    }
+    for a in agg.aggs {
+        if a.distinct || a.kind is .Any | .First | .AboutDistinct | .Near(_) | .Quantile(_) || a.kind.is_by() { return false }
+        if a.id >= r.columns.len() { return false }
+        let t: exec.Type = r.columns[a.id].typ
+        if t.is_bytes() || t is .Nested(_) { return false }
+        for e in a.arg { if e.draws() || e.counts() { return false } }
+        for e in a.filter { if e.draws() || e.counts() { return false } }
+    }
+    true
+}
+
+/// Whether every expression in `steps` is deterministic and free of nested-list builders.
+priv fn nested_steps_ok(steps: Vec<exec.Step>) -> bool {
+    for s in steps {
+        match s {
+            .Filter { all } => { for e in all { if e.draws() || e.counts() { return false } } }
+            .Compute { items } => { for (_, e) in items { if e.draws() || e.counts() { return false } } }
+            _ => { return false }
+        }
+    }
+    true
+}
+
+/// Whether `p` is a chain of `.Filter` and `.Project` directly over a single `.Scan` (no joins, unions, windows, or tables).
+priv fn is_scan_only(p: Plan) -> bool {
+    match p {
+        .Scan { .. } => true,
+        .Filter { input, .. } => is_scan_only(input),
+        .Project { input, .. } => !has_lists(input) && is_scan_only(input),
+        _ => false,
+    }
+}
+
+/// Traces column `id` backwards through bottom-to-top `steps` (only plain `.Col` copies in `.Compute`).
+priv fn trace_col_back(steps: Vec<exec.Step>, id: u64) -> Option<u64> {
+    let cur: u64 = id
+    let k: u64 = steps.len()
+    while k > 0 {
+        k -= 1
+        if steps[k] is .Compute { items } {
+            for (to, e) in items {
+                if to != cur { continue }
+                if e.op != .Col { return .None }
+                cur = e.v.to_u64()
+                break
+            }
+        }
+    }
+    .Some(cur)
+}
+
+/// Verifies that every key of `outer` traces by plain column reference through `steps` to a key of `inner`.
+priv fn outer_keys_subset(outer: AggInfo, steps: Vec<exec.Step>, inner: AggInfo) -> bool {
+    let inner_ids: Vec<u64> = [id for (id, _) in inner.keys]
+    for (_, e) in outer.keys {
+        if e.op != .Col { return false }
+        let .Some(src) = trace_col_back(steps, e.v.to_u64()) else { return false }
+        if !inner_ids.contains(src) { return false }
+    }
+    true
+}
+
+/// Peels `[Filter/Project]*` steps above an inner `.Aggregate`, returning `(steps_bottom_up, inner_input, inner_agg)` if found.
+priv fn peel_to_agg(p: Plan) -> Option<(Vec<exec.Step>, Plan, AggInfo)> {
+    let rev: Vec<exec.Step> = []
+    let cur: Plan = p.clone()
+    loop {
+        match cur {
+            .Filter { input, all } => {
+                rev.push(.Filter { all: all.clone() })
+                cur = input.clone()
+            }
+            .Project { input, items } => {
+                if has_lists(input) { return .None }
+                rev.push(.Compute { items: items.clone() })
+                cur = input.clone()
+            }
+            .Aggregate { input, agg } => {
+                let steps: Vec<exec.Step> = []
+                let i: u64 = rev.len()
+                while i > 0 {
+                    i -= 1
+                    steps.push(rev[i].clone())
+                }
+                let inner_agg: AggInfo = if steps.len() > 0 {
+                    if steps[0] is .Filter { all } { keeping(agg, all) } else { agg.clone() }
+                } else { agg.clone() }
+                return .Some((move steps, input.clone(), move inner_agg))
+            }
+            _ => { return .None }
+        }
+    }
+}
+
+/// Finds the scan column index in `p` (when `p.source is .Scan(d)`) that column `id` comes from without computation,
+/// if it is a plain 64-bit integer/date/decimal column eligible for `ScanSpec.parted`.
+priv fn scan_parted_col(p: Pipe, id: u64) -> Option<u64> {
+    let .Scan(d) = p.source else { return .None }
+    let cur: u64 = id
+    let k: u64 = p.steps.len()
+    while k > 0 {
+        k -= 1
+        if p.steps[k] is .Compute { items } {
+            for (to, e) in items {
+                if to != cur { continue }
+                if e.op != .Col { return .None }
+                cur = e.v.to_u64()
+                break
+            }
+        }
+    }
+    for c in 0..d.ids.len() {
+        if d.spec.columns[c].output && d.ids[c] == cur {
+            let col: view scan.Column = d.spec.columns[c]
+            if col.kind == .Int && !col.wide && !d.spec.is_made(c) && col.nested.len() == 0 && col.part is .None {
+                return .Some(c)
+            }
+        }
+    }
+    .None
+}
+
+/// Prepares `from`, `ids`, and `new` (computed keys, e.g. duplicate key references) for an outer grouping stage,
+/// matching [[last_step]].
+priv fn stage_keys(agg: AggInfo) -> (Vec<u64>, Vec<u64>, Vec<(u64, exec.Ex)>) {
+    let ids: Vec<u64> = []
+    let from: Vec<u64> = []
+    let new: Vec<(u64, exec.Ex)> = []
+    for (id, e) in agg.keys {
+        ids.push(id)
+        if e.op == .Col && !from.contains(e.v.to_u64()) { from.push(e.v.to_u64()) } else {
+            from.push(id)
+            new.push((id, e.clone()))
+        }
+    }
+    (move from, move ids, move new)
+}
+
+/// Pushes runtime join keys `ks` backwards through bottom-to-top `steps`.
+priv fn keys_back_steps(r: Runner, ks: Vec<Keys>, steps: Vec<exec.Step>) -> Vec<Keys> {
+    let cur: Vec<Keys> = ks.clone()
+    let k: u64 = steps.len()
+    while k > 0 && cur.len() > 0 {
+        k -= 1
+        if steps[k] is .Compute { items } {
+            cur = keys_through(r, cur, [id for (id, _) in items], [e.clone() for (_, e) in items])
+        }
+    }
+    cur
+}
+
+/// Attempts to lower a nested grouping (`outer_agg` over `[Filter/Project]*` over one or more inner `Aggregate`s over a
+/// `Scan`) using per-row-group complete-group execution. Returns `.None` if the shape is ineligible so the caller runs the
+/// ordinary path unchanged.
+priv fn nested_complete(mut r: Runner, below: Plan, outer_agg: AggInfo, ks: Vec<Keys>, pieces: bool, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !nested_agg_ok(r, outer_agg) { return .None }
+    // Peel nested aggregates from outermost down to innermost.
+    let top_down: Vec<NestedStage> = []
+    let cur_agg: AggInfo = outer_agg.clone()
+    let cur_in: Plan = below.clone()
+    loop {
+        let .Some((steps, next_in, inner_agg)) = peel_to_agg(cur_in) else { break }
+        if !nested_steps_ok(steps) || !nested_agg_ok(r, inner_agg) || !outer_keys_subset(cur_agg, steps, inner_agg) { break }
+        top_down.push(NestedStage { steps: move steps, agg: move cur_agg })
+        cur_agg = move inner_agg
+        cur_in = move next_in
+    }
+    if top_down.len() == 0 || !is_scan_only(cur_in) { return .None }
+    // Reverse `top_down` into innermost-outer .. outermost order (`stages[0]` is L_1, `stages[m-1]` is L_m).
+    let stages: Vec<NestedStage> = []
+    let si: u64 = top_down.len()
+    while si > 0 {
+        si -= 1
+        stages.push(top_down[si].clone())
+    }
+    let inner_agg: AggInfo = move cur_agg
+    // Find every key in the outermost level that traces down to a key index in `inner_agg`.
+    let cand_k0: Vec<u64> = []
+    let outer_last: view AggInfo = stages[stages.len() - 1].agg
+    for (_, ke) in outer_last.keys {
+        if ke.op != .Col { continue }
+        let cur_id: Option<u64> = .Some(ke.v.to_u64())
+        let j: u64 = stages.len()
+        while j > 0 && cur_id is .Some(cid) {
+            j -= 1
+            let .Some(after_steps) = trace_col_back(stages[j].steps, cid) else {
+                cur_id = .None
+                break
+            }
+            if j == 0 {
+                cur_id = .Some(after_steps)
+            } else {
+                // Find the key in `stages[j - 1].agg` producing `after_steps`.
+                let next_id: Option<u64> = .None
+                for (kid, kex) in stages[j - 1].agg.keys {
+                    if kid == after_steps && kex.op == .Col { next_id = .Some(kex.v.to_u64()); break }
+                }
+                cur_id = next_id
+            }
+        }
+        let .Some(id_in_inner) = cur_id else { continue }
+        for k0 in 0..inner_agg.keys.len() {
+            if inner_agg.keys[k0].0 == id_in_inner && inner_agg.keys[k0].1.op == .Col && !cand_k0.contains(k0) {
+                cand_k0.push(k0)
+                break
+            }
+        }
+    }
+    if cand_k0.len() == 0 { return .None }
+    // Push external join keys `ks` down through all outer stages to the innermost scan.
+    let ks_down: Vec<Keys> = ks.clone()
+    let j: u64 = stages.len()
+    while j > 0 && ks_down.len() > 0 {
+        j -= 1
+        let st: view NestedStage = stages[j]
+        ks_down = keys_through(r, ks_down, [id for (id, _) in st.agg.keys], [e.clone() for (_, e) in st.agg.keys])
+        ks_down = keys_back_steps(r, ks_down, st.steps)
+    }
+    // Lower the innermost scan pipeline.
+    let g0: Unended = last_step(mut r, cur_in, inner_agg, ks_down, .None, .None, pool, false)?
+    let valid_cands: Vec<(u64, u64)> = []
+    if g0.from.source is .Scan(_) && g0.from.steps.all(|s: exec.Step| -> bool { s is .Filter { .. } | .Compute { .. } }) {
+        for k0 in cand_k0 {
+            if k0 < g0.made.len() {
+                if scan_parted_col(g0.from, g0.made[k0]) is .Some(sc) { valid_cands.push((k0, sc)) }
+            }
+        }
+    }
+    // Pick the clustered key among candidates (if >1 candidates on local Parquet, inspect cached footers via `best_parted`).
+    let chosen_k0: Option<u64> = if valid_cands.len() == 1 {
+        .Some(valid_cands[0].0)
+    } else if valid_cands.len() > 1 {
+        if g0.from.source is .Scan(d) {
+            let best_c: Option<u64> = scan.best_parted(r.stats[d.table].files, d.spec, [c.1 for c in valid_cands], pool) catch { e => fail .Scan { error: e } }
+            match best_c {
+                .Some(bc) => {
+                    let found: Option<u64> = .None
+                    for (k0, sc) in valid_cands { if sc == bc { found = .Some(k0); break } }
+                    found
+                }
+                .None => .None,
+            }
+        } else { .None }
+    } else { .None }
+    // Prepare stage execution descriptors for both fused per-RG execution and boundary fallback.
+    let nested_levels: Vec<exec.NestedLevel> = []
+    let stage_froms: Vec<Vec<u64>> = []
+    let stage_ids: Vec<Vec<u64>> = []
+    let stage_steps: Vec<Vec<exec.Step>> = []
+    let stage_ends: Vec<exec.Finish> = []
+    let prev_from: Vec<u64> = g0.made.clone()
+    let prev_ids: Vec<u64> = g0.ids.clone()
+    for st in stages {
+        let (from_j, ids_j, new_j) = stage_keys(st.agg)
+        let steps_j: Vec<exec.Step> = st.steps.clone()
+        if new_j.len() > 0 { steps_j.push(.Compute { items: move new_j }) }
+        let end_j: exec.Finish = .Aggregate { keys: from_j.clone(), aggs: st.agg.aggs.clone(), sets: [], grouping: [] }
+        nested_levels.push(exec.NestedLevel {
+            alias_from: prev_from.clone(),
+            alias_to: prev_ids.clone(),
+            steps: steps_j.clone(),
+            finish: end_j.clone(),
+        })
+        stage_froms.push(from_j.clone())
+        stage_ids.push(ids_j.clone())
+        stage_steps.push(move steps_j)
+        stage_ends.push(move end_j)
+        prev_from = move from_j
+        prev_ids = move ids_j
+    }
+    if chosen_k0 is .Some(k0) {
+        g0.from.nested = move nested_levels
+        g0.from.nested_key = .Some(k0)
+    }
+    // Keep pieces enabled for the inner grouping so unclustered tables stay on the fast `pieces` path.
+    r.ctx.in_pieces = r.opt.takes(.Pieces) && !(g0.from.source is .Union { .. })
+    g0.from.last = g0.from.own
+    let t_stay_0: u64 = finish_own(mut r, mut g0.from, g0.end, pool)?
+    r.ctx.in_pieces = false
+    if g0.guess is .Some(n) { expect_end(mut r, n) }
+    let (nested_done, done_groups) = r.ctx.take_nested_made()
+    if done_groups > 0 {
+        let msg: str = "nested complete groups: $done_groups inner groups regrouped per row group"
+        r.trace.push(msg.clone())
+        if r.ctx.measure { r.notes.push(move msg) }
+    }
+    let last_idx: u64 = stages.len() - 1
+    let final_t: u64 = if r.ctx.rows(t_stay_0) == 0 {
+        r.ctx.forget(t_stay_0)
+        match nested_done {
+            .Some(t_done) => t_done,
+            .None => {
+                let empty_ids: Vec<u64> = stage_ids[last_idx].clone()
+                for a in stages[last_idx].agg.aggs { empty_ids.push(a.id) }
+                let t: u64 = empty_table(mut r, empty_ids)
+                let out: Pipe = table_pipe(t)
+                out.own = is_unnamed(r, t)
+                return .Some(move out)
+            }
+        }
+    } else {
+        let cur_t: u64 = called_right(mut r, g0, t_stay_0)
+        if cur_t != t_stay_0 { r.ctx.forget(t_stay_0) }
+        for j in 0..stages.len() {
+            let p_j = Pipe { source: .Table(cur_t), steps: stage_steps[j].clone(), own: true, last: true }
+            r.ctx.in_pieces = (j < last_idx && r.opt.takes(.Pieces)) || (j == last_idx && pieces && nested_done is .None)
+            let next_t: u64 = finish_own(mut r, mut p_j, stage_ends[j].clone(), pool)?
+            r.ctx.in_pieces = false
+            r.ctx.forget(cur_t)
+            if j < last_idx {
+                let aliased: u64 = if stage_froms[j] == stage_ids[j] { next_t } else { r.ctx.alias(next_t, stage_froms[j], stage_ids[j]) }
+                if aliased != next_t { r.ctx.forget(next_t) }
+                cur_t = aliased
+            } else {
+                cur_t = next_t
+            }
+        }
+        let t_stay_m: u64 = cur_t
+        match nested_done {
+            .None => t_stay_m,
+            .Some(t_done) => {
+                if r.ctx.rows(t_stay_m) == 0 {
+                    r.ctx.forget(t_stay_m)
+                    t_done
+                } else if r.ctx.append_table(t_done, t_stay_m) {
+                    r.ctx.forget(t_stay_m)
+                    t_done
+                } else {
+                    let both: u64 = exec.set_op(mut r.ctx, .UnionAll, t_done, t_stay_m)?
+                    r.ctx.forget(t_done)
+                    r.ctx.forget(t_stay_m)
+                    both
+                }
+            }
+        }
+    }
+    if stage_ends[last_idx] is .Aggregate { keys, sets, .. } && keys.len() == 1 && sets.len() == 0 {
+        r.ctx.note_grouped(final_t, keys[0])
+    }
+    let named: u64 = if stage_froms[last_idx] == stage_ids[last_idx] { final_t } else { r.ctx.alias(final_t, stage_froms[last_idx], stage_ids[last_idx]) }
+    if named != final_t { r.ctx.forget(final_t) }
+    let out: Pipe = table_pipe(named)
+    out.own = is_unnamed(r, named)
+    .Some(move out)
+}
