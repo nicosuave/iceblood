@@ -21,6 +21,8 @@ The iceblood driver can be installed with [dbc](https://docs.columnar.tech/dbc):
 dbc install iceblood
 ```
 
+On Linux, the driver needs glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 and RHEL 9.
+
 ## Connecting
 
 To query a folder of Iceberg tables, name it in the option `adbc.iceblood.folder`:
@@ -58,6 +60,10 @@ The [driver's documentation](https://github.com/nicosuave/iceblood/blob/main/pkg
 {{ features|safe }}
 
 Not supported: statistics (`GetStatistics`), partitioned results, binding parameters by name, and foreign keys in `GetObjects`, since iceblood's SQL has none. Of the XDBC fields, `GetObjects` fills in the type's name and whether a column takes nulls. Maps, durations, unions and 256-bit decimals can't be bound or ingested.
+
+Result columns don't carry the SQL type's name in their metadata.
+
+Of the types for times, only `TIMESTAMP` takes a precision: `TIME(3)` and `TIMESTAMP(3) WITH TIME ZONE` are refused. Literals of the form `TIMESTAMP '...'` keep microseconds and drop further digits. For nanoseconds, use `TIME_NS`, `TIMESTAMP_NS` and `TIMESTAMPTZ_NS`.
 
 ### Types
 

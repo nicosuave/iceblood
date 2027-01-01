@@ -1,6 +1,6 @@
 """Runs the validation suite of the ADBC Driver Foundry on the driver, and writes the driver's page for their site, iceblood.md, into FOLDER.
 
-    blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
+    packaging/driver.sh libadbc_driver_iceblood.so
     blood build iceblood.main -o iceblood
     pip install -r tests/adbc/validation/requirements.txt
     python tests/adbc/validation/run.py [--driver FILE] [--iceblood FILE] [--pages FOLDER] [pytest's arguments]
