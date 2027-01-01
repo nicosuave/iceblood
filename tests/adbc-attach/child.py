@@ -975,6 +975,16 @@ def test_postgres(binary: str, drv_path: str) -> None:
             assert not completed_sleep, f"cancel race iteration {r_idx} ran pg_sleep to completion!"
         print(f"  [postgres] 50x random 0..5ms cancel race completed in {time.monotonic() - t_race_start:.2f} s OK")
 
+        # An error after the first rows keeps the database's SQLSTATE, which the C stream itself doesn't carry.
+        try:
+            child.query_table("SELECT 1 / (900000 - g) AS x FROM generate_series(1, 1000000) g", headers={"Iceblood-Query-Id": "late_error"})
+            raise AssertionError("division by zero passed")
+        except RuntimeError:
+            pass
+        _, _, b_late = child.request("GET", "/v1/query/late_error")
+        assert json.loads(b_late)["error"]["sqlstate"] == "22012", b_late
+        print("  [postgres] SQLSTATE of an error in mid-stream OK")
+
         # Review #1: broken connections evicted after pg_terminate_backend (at most one error, then works)
         t_pre, _ = child.query_table("SELECT 77 AS pre")
         assert t_pre.column(0)[0].as_py() == 77
