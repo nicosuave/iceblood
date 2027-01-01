@@ -7,7 +7,7 @@ managers of C, C++, Go, Rust, R and others. Results are Arrow data from the engi
 Release archives and Linux packages [contain it](../../docs/server.md#adbc-driver) from 0.5.0 on. From source:
 
 ```sh
-blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so
+packaging/driver.sh libadbc_driver_iceblood.so --release
 ```
 
 Without `uri`, queries run in the client's process. The library is all it takes:

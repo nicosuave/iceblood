@@ -1,7 +1,7 @@
 """Runs every check of the ADBC driver. Each part's servers are started and stopped here.
 
     blood build iceblood.main -o iceblood
-    blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
+    packaging/driver.sh libadbc_driver_iceblood.so
     pip install -r tests/adbc/requirements.txt
     python tests/adbc/run.py [--driver FILE] [--iceblood FILE] [--damaged SECONDS]
 

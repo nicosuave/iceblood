@@ -7,13 +7,29 @@ The files listed here are vendored or closely adapted from other projects, whose
 Other files name an engine or library because they reproduce its observable behavior, file format or published algorithm.
 As far as is known they translate no upstream code, and they are not listed.
 
-## Blood packages
+## Blood
 
-Vendored from Blood v0.0.19 (<https://github.com/anomalyco/blood>) and modified: `pkg/arrow`, `pkg/bitmap`, `pkg/lz4`,
-`pkg/parquet`, `pkg/time`, `pkg/tls`, and `pkg/zstd` from its `std.compress.zstd`. Copyright (c) 2026
-Anomaly. [MIT License](#mit-license); each directory has its `LICENSE`.
+<https://github.com/anomalyco/blood>. Copyright (c) 2026 Anomaly. [MIT License](#mit-license).
 
-The notebook window is also linked with `pkg/ui`, `pkg/md`, `pkg/ansi` and `pkg/abi` of the same version, which are fetched, not vendored. So is `pkg/brotli`, which every build is linked with.
+Vendored from v0.0.19 and modified: `pkg/arrow`, `pkg/bitmap`, `pkg/lz4`, `pkg/parquet`, `pkg/time`, `pkg/tls`, and `pkg/zstd` from its
+`std.compress.zstd`. Each directory has its `LICENSE`.
+
+Every build is linked with Blood's runtime and standard library (`std`) and with its packages `brotli`, `jsonrpc`, `proto` and `xml`, the
+notebook also with `abi`, `ansi`, `color`, `gpu`, `html`, `md`, `motion` and `ui`. They are fetched, not vendored, in the version that
+[`workspace.blood`](workspace.blood) names, v0.0.25. These parts of them derive from other projects, as Blood's
+[own notices](https://github.com/anomalyco/blood/blob/v0.0.25/THIRD-PARTY-NOTICES.md) say:
+
+| In Blood | Derived from | Copyright | License |
+| --- | --- | --- | --- |
+| `std/compress/deflate/encode/dp.blood`, `dispatch.blood` | [Zstandard](https://github.com/facebook/zstd)'s optimal parser | Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. | [BSD 3-Clause](#zstandard-license) |
+| `std/compress/deflate/encode/mid.blood` | [libdeflate](https://github.com/ebiggers/libdeflate)'s lazy match search | Copyright 2016 Eric Biggers. Copyright 2024 Google LLC | [MIT](#mit-license) |
+| `std/text/f32.blood`, `f64.blood` | [Żmij](https://github.com/vitaut/zmij) | Copyright (c) 2025 Victor Zverovich | [MIT](#mit-license) |
+| `std/text/f32.blood`, `f64.blood` | [Dragonbox](https://github.com/jk-jeon/dragonbox) | Copyright 2020-2025 Junekey Jeon | [Boost 1.0](#boost-software-license) |
+| `std/math/special.blood`, `exp.blood` | [FDLIBM](https://www.netlib.org/fdlibm/) | Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. | [FDLIBM](#fdlibm-license) |
+| `std/unicode.blood`, `std/url/idna/data.blood` | Unicode Character Database | Copyright © 1991-2026 Unicode, Inc. | [Unicode V3](#unicode-license-v3) |
+| `pkg/brotli` | [Brotli](https://github.com/google/brotli)'s static dictionary | Copyright (c) the Brotli Authors | [MIT](#mit-license) |
+| `compiler/llvm/runtime/wasm_math.blood`, only in WebAssembly | [musl](https://musl.libc.org/)'s `fmaf.c`, `fmod.c` | Copyright © 2005-2020 Rich Felker, et al. | [MIT](#mit-license) |
+| `pkg/ui/tokens/kitty.blood`, only in the notebook | [Ghostty](https://github.com/ghostty-org/ghostty) | Copyright (c) Mitchell Hashimoto and Ghostty contributors | [MIT](#mit-license) |
 
 ## DuckDB
 
@@ -156,6 +172,79 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### Zstandard license
+
+```
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Boost Software License
+
+```
+Boost Software License - Version 1.0 - August 17th, 2003
+
+Permission is hereby granted, free of charge, to any person or organization
+obtaining a copy of the software and accompanying documentation covered by
+this license (the "Software") to use, reproduce, display, distribute,
+execute, and transmit the Software, and to prepare derivative works of the
+Software, and to permit third-parties to whom the Software is furnished to
+do so, all subject to the following:
+
+The copyright notices in the Software and this entire statement, including
+the above license grant, this restriction and the following disclaimer,
+must be included in all copies of the Software, in whole or in part, and
+all derivative works of the Software, unless such copies or derivative
+works are solely in the form of machine-executable object code generated by
+a source language processor.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
+SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
+FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+### FDLIBM license
+
+```
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this software
+is freely granted, provided that this notice is preserved.
 ```
 
 ### RE2 license

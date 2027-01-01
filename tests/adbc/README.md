@@ -5,7 +5,7 @@ Python is for these tests only.
 
 ```sh
 blood build iceblood.main -o iceblood
-blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
+packaging/driver.sh libadbc_driver_iceblood.so
 pip install -r tests/adbc/requirements.txt
 python tests/adbc/run.py
 ```
