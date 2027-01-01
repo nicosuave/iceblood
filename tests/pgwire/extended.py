@@ -328,6 +328,37 @@ def run(binary: str):
             assert tags_of(msgs) == [b"Z"] and msgs[0][1] == b"I", f"expected clean ReadyForQuery('I') after Sync, got {msgs}"
             print("[OK] Extended: Flush delivers ErrorResponse before Sync during error skip")
 
+            # 14. The rows of a prepared statement have the columns that it was described with, or don't come. Drivers don't ask again.
+            c.query("CREATE OR REPLACE TABLE t_alt (id INT, old INT, new INT)")
+            c.query("INSERT INTO t_alt VALUES (1, 10, 100)")
+            changes = [
+                ["RENAME COLUMN old TO x", "RENAME COLUMN new TO old", "RENAME COLUMN x TO new"],
+                ["ADD COLUMN more INT"],
+                ["DROP COLUMN more"],
+                ["ALTER COLUMN new TYPE BIGINT"],
+            ]
+            for n, steps in enumerate(changes):
+                c.sendall(make_parse(f"alt_{n}", "SELECT * FROM t_alt") + make_describe(b"S", f"alt_{n}") + make_sync())
+                assert errors_of(c.read_until_rfq()) == []
+                again = make_bind("", f"alt_{n}") + make_execute("", 0) + make_sync()
+                c.sendall(again)
+                assert tags_of(c.read_until_rfq()) == [b"2", b"D", b"C", b"Z"]
+                for step in steps:
+                    assert errors_of(c.query(f"ALTER TABLE t_alt {step}")) == []
+                c.sendall(again)
+                msgs = c.read_until_rfq()
+                assert tags_of(msgs) == [b"2", b"E", b"Z"], f"{steps}: {msgs}"
+                # asyncpg looks for the message and pgjdbc for the routine before they prepare it again.
+                e = errors_of(msgs)[0]
+                assert (e["C"], e["M"], e.get("R")) == ("0A000", "cached plan must not change result type", "RevalidateCachedQuery")
+            # A change that returns rows isn't called failed after it was done.
+            c.sendall(make_parse("alt_ins", "INSERT INTO t_alt (id) VALUES (2) RETURNING *") + make_describe(b"S", "alt_ins") + make_sync())
+            assert errors_of(c.read_until_rfq()) == []
+            c.query("ALTER TABLE t_alt ADD COLUMN more INT")
+            c.sendall(make_bind("", "alt_ins") + make_execute("", 0) + make_sync())
+            assert tags_of(c.read_until_rfq()) == [b"2", b"D", b"C", b"Z"]
+            print("[OK] Extended: a prepared SELECT whose columns an ALTER TABLE changed fails with 0A000")
+
     print("extended.py: ALL PASSED")
 
 
