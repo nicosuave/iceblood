@@ -57,6 +57,13 @@ def serve(*options, port=PORT, **env):
 def files(table): return {f for _, _, fs in os.walk(f'{folder}/{table}/data') for f in fs}
 
 
+def start_part(turn, body, sent):
+    """Sends the head of an upload's first part and the first `sent` bytes of its body."""
+    c = socket.create_connection(('127.0.0.1', PORT), timeout=100)
+    c.sendall(f'POST /v1/upload/late/0 HTTP/1.1\r\nHost: 127.0.0.1\r\nIceblood-Transaction: {turn}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body[:sent])
+    return c
+
+
 def say(what): print('ok', what, flush=True)
 
 
@@ -208,6 +215,14 @@ try:
     # Idle ones keep nobody's query waiting, and make way for others after a minute.
     old = [begin() for _ in range(4)]
     idle = time.time()
+    # A part of 4 MB may take 90 seconds to arrive. The one whose client hangs up is over.
+    table = pa.table({'a': pa.array(range(500_000), pa.int64())})
+    stream = pa.BufferOutputStream()
+    with pa.ipc.new_stream(stream, table.schema) as w: w.write_table(table)
+    part = stream.getvalue().to_pybytes()
+    late = start_part(old[1], part, len(part) // 2)
+    start_part(old[3], part, len(part) // 2).close()
+    time.sleep(.5)
     sql("insert into t values (8, 'h')", old[0])
     got = []
     ts = [threading.Thread(target=lambda: got.append(sql('select count(*) from t'))) for _ in range(12)]
@@ -221,11 +236,15 @@ try:
     sql('select 1', old[2])
     x = begin()
     gone = [k for k in range(4) if ask('POST', '/v1/query', b'select 1', old[k])[0] == 409]
-    assert gone == [1], gone
-    assert sql('select 1', old[1], 409) == state(commit(old[1])) == (409, '25P03') and rollback(old[1])[0] == 200
-    for k in (0, 2, 3): assert rollback(old[k])[0] == 200
+    assert gone == [3], gone
+    assert sql('select 1', old[3], 409) == state(commit(old[3])) == (409, '25P03') and rollback(old[3])[0] == 200
+    late.sendall(part[len(part) // 2:])
+    assert late.makefile('rb').readline().split()[1] == b'200'
+    late.close()
+    assert sql("select count(*) from iceblood_upload('late')", old[1]) == [(500_000,)]
+    for k in (0, 1, 2): assert rollback(old[k])[0] == 200
     assert rollback(x)[0] == 200
-    say('the one that was idle longest makes way')
+    say('the one that was idle longest makes way, and not the one whose upload was arriving')
 
     # Many at once. Each adds three rows or none.
     sql('create table u (c bigint, i bigint)')

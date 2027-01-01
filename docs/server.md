@@ -49,7 +49,7 @@ The [ADBC driver](../pkg/adbc/README.md) is a native shared library. It contains
 To keep the engine out of the client's process, set `adbc.iceblood.process` to `true`: the driver then starts the `iceblood` on the `PATH`, or the one that `ICEBLOOD_BINARY` or `adbc.iceblood.engine` names. [What a crash in the engine means for the client](../pkg/adbc/README.md#limits). To build the driver from source:
 
 ```sh
-blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
+packaging/driver.sh libadbc_driver_iceblood.so --release   # .dylib on macOS, .dll on Windows
 ```
 
 From Python, it needs `pip install adbc_driver_manager pyarrow`:
@@ -87,6 +87,8 @@ with adbc.connect(driver=driver, db_kwargs=options) as conn:
 
 > [!NOTE]
 > Reads also open a transaction, which occupies one of the server's `--transactions` slots until it ends. Use `autocommit=True` for read-only connections.
+
+If the answer to a commit is lost, or with autocommit on the answer to a statement that may change something, the call fails with SQLSTATE `08007`: the change may have been made, so check the tables before running it again.
 
 ### HTTP
 

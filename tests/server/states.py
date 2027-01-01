@@ -569,17 +569,20 @@ def again(turn, before, state):
     """Whether a DROP TRIGGER made this commit, which changes nothing, as another client dropped that trigger or replaced its table while it ran. A catalog
     takes the removal of a property that is gone, and Iceberg has no requirement that a property is there, so both are told that it's done."""
     m = re.fullmatch(r'drop trigger (\w+) on \{(\w)\}', turn[0].text)
-    if not m or len(turn) > 1 or state.what[1:] != ['remove-properties'] or state.changed != {m[2]} or not state.tables[m[2]] or not before.tables[m[2]]: return False
+    if not m or turn.how not in ('ok', 'unknown') or len(turn) > 1 or state.what[1:] != ['remove-properties'] or state.changed != {m[2]} or not state.tables[m[2]] or not before.tables[m[2]]: return False
     return whole(state.tables[m[2]]) == whole(before.tables[m[2]]) and any(n and m[1] in fires[n] for n in moments(m[2], turn[0].start, state.sure))
 
 
 def too_late(turn, before, state):
     """Whether a default was set or dropped here for a column that another client dropped meanwhile. In format 2 it is a property under the column's
-    number, which needs no schema to be the current one, so the commit may follow the one that dropped the column, and changes nothing."""
+    number, which needs no schema to be the current one, so the commit may follow the one that dropped the column, and changes nothing. A statement that
+    failed has no commit: one that changes nothing beside it is another's, such as a compaction's."""
     m = re.fullmatch(r'alter table \{(\w)\} alter column (\w+) (?:set default \d+|drop default)', turn[0].text)
-    if not m or len(turn) > 1 or state.changed != {m[1]} or not state.tables[m[1]] or not before.tables[m[1]]: return False
+    if not m or turn.how not in ('ok', 'unknown') or len(turn) > 1 or state.changed != {m[1]} or not state.tables[m[1]] or not before.tables[m[1]]: return False
     if state.what[1:] not in ([], ['set-properties'], ['remove-properties']) or whole(state.tables[m[1]]) != whole(before.tables[m[1]]): return False
-    return m[2] not in whole(state.tables[m[1]])[0][0] and any(n and m[2] in whole(n)[0][0] for n in moments(m[1], turn[0].start, state.sure))
+    if m[2] in whole(state.tables[m[1]])[0][0] or not any(n and m[2] in whole(n)[0][0] for n in moments(m[1], turn[0].start, state.sure)): return False
+    # Another statement made this one if there is a commit that did set or drop the default.
+    return not any(turn.start <= y.sure and y.first <= turn.end and makes(turn, x, y) for x, y in zip(states, states[1:]))
 
 
 def once_more(turn, before, state):

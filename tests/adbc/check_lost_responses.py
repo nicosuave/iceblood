@@ -78,12 +78,23 @@ RUNNING = (503, b'{"error":{"message":"the commit is still running","sqlstate":"
 COMMITTED = (409, b'{"error":{"message":"transaction already committed","sqlstate":"25P01"}}')
 query(conn, "insert into t values (1)")
 ends[:] = [RUNNING] * 3
-refuse("commit still in progress", conn.commit, "55006")
+refuse("commit still in progress", conn.commit, "08007")
 refuse("a second commit whose outcome is forgotten", conn.commit, "08007")
 query(conn, "insert into t values (1)")
 ends[:] = [RUNNING] * 3 + [COMMITTED]
-refuse("commit still in progress", conn.commit, "55006")
+refuse("commit still in progress", conn.commit, "08007")
 refuse("a rollback after the commit was made", conn.rollback, "25P01")
+# Answers that say nothing about an earlier request.
+for status, state in ((401, "28000"), (403, "42501"), (429, "53300"), (409, "55006")):
+    refusal = (status, json.dumps({"error": {"message": "refused", "sqlstate": state}}).encode())
+    query(conn, "insert into t values (1)")
+    ends[:] = [refusal]
+    refuse(f"a commit refused with {status}", conn.commit, state)
+    conn.rollback()
+    query(conn, "insert into t values (1)")
+    drops, ends[:] = 2, [refusal]
+    refuse(f"a commit refused with {status} after its response was lost", conn.commit, "08007")
+    conn.rollback()
 query(conn, "insert into t values (1)")
 drops, commits, rollbacks = 1, 0, 0
 refuse("an INSERT whose response is lost", lambda: query(conn, "insert into t values (2)"), "was lost")
@@ -103,7 +114,7 @@ for sql, times in (("select 1", 2), ("insert into t values (1)", 1), ("with a as
     if times == 2:
         check(f"retried: {sql}", lambda: query(conn, sql))
     else:
-        refuse(f"not retried: {sql}", lambda: query(conn, sql), "was lost")
+        refuse(f"not retried: {sql}", lambda: query(conn, sql), "08007", "was lost")
     check(f"received {times} times", lambda: runs == [sql] * times or [][0])
 conn.close()
 server.shutdown()
