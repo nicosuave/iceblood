@@ -288,6 +288,7 @@ export class Canvas {
         return 1n
       },
       blood_ui_measure_text: (_host, at, n, size, face) => this.measure(decoder.decode(new Uint8Array(this.memory(), at, n)), Number(face), size),
+      blood_ui_field_offsets: no, // the package then places the caret with blood_ui_measure_text
       blood_ui_font_metrics: (_host, size, face, at, n) => {
         if (n < 4) return 0n
         this.probe.font = font(Number(face), size)
