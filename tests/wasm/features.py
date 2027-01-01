@@ -80,6 +80,11 @@ with sync_playwright() as pw:
         check('rows as text',page.evaluate("(q) => db.show(q, 2).then(({ names, types, rows, stats }) => [names, types, rows, stats.rows])","select i as a, 'x\"' as b, null::int as c from range(5) t(i) order by i"),[['a','b','c'],['BIGINT','VARCHAR','INTEGER'],[['0','x"',None],['1','x"',None]],5])
         check('INSERT',ask('insert into nation select * from nation'),lambda r: r.get('state')=='25006' and 'WebAssembly' in r['error'])
         check('CREATE TABLE',ask('create table t (a int)'),lambda r: r.get('state')=='25006')
+        # Without a second thread the rows are written after the query, not beside it.
+        ask('create temp table held as select range as a, range % 3 as b from range(300000)')
+        check('a temporary table',ask('select count(*), sum(a)::bigint from held'),[(300000,44999850000)])
+        check('INSERT into it',ask('insert into held values (1, 2)'),lambda r: r.get('state')=='25006')
+        check('DROP TABLE of it',ask('drop table held'),[])
         many=page.evaluate("(qs) => Promise.all(qs.map(ask))",[f'select {i}::int as a' for i in range(20)])
         check('statements sent together',[pa.ipc.open_stream(base64.b64decode(r['rows'])).read_all()[0][0].as_py() for r in many],list(range(20)))
         serve.refusals[:]=[503,503]; check('a server that is busy at first',ask(f"select count(*) from '{here}/plain/{name}/region.parquet'"),[(5,)]); serve.refusals.clear()
