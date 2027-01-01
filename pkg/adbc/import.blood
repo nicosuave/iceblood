@@ -1,6 +1,7 @@
 /// From the C data interface to Blood: the values that a client binds to a query's parameters, and the rows that it loads into a table.
 ///
-/// What is needed is copied. What the client's pointers lead to is trusted, as the interface demands: it carries no buffer lengths to check.
+/// Column decoding is delegated to `pkg/arrow_c`; this file handles statement binding, row-by-row parameter
+/// extraction, bulk table ingestion streams, and client-side release callbacks via `Foreign`.
 namespace adbc
 
 /// Calls to functions that came with a client's structs.
@@ -24,13 +25,46 @@ pub struct Bound {
 }
 
 /// A schema and an array of the C data interface, one after the other.
-priv const BATCH_ROOM: u64 = 72 + 80
+priv const BATCH_ROOM: u64 = arrow_c.SCHEMA_BYTES + arrow_c.ARRAY_BYTES
+
+/// Options matching `pkg/adbc`'s historical import semantics.
+priv const IMPORT_OPTIONS: arrow_c.Options = arrow_c.Options {
+    reject_date64_time_of_day: true,
+    allow_decimal256: false,
+    allow_intervals_and_durations: false,
+    allow_extended_types: false,
+    strict_utf8_schema: true,
+    strict_timestamp_colon: false,
+    preserve_dict_ordered: false,
+    materialize_complex_dicts: false,
+    bounded_metadata: false,
+    max_depth: 0,
+    strict_bounds: false,
+    validate_dict_keys: false,
+}
+
+priv fn map_import_error(what: str, e: arrow_c.Error) -> client.Error {
+    match e {
+        .NullFormat => client.Error.new(.Invalid, "a type is NULL")
+        .InvalidUtf8 => client.Error.new(.Invalid, "the text isn't UTF-8")
+        .UnsupportedType { format } => unsupported("$what has a type that iceblood can't take: Arrow format $format")
+        .BadDictionary { detail, .. } => if detail.len() == 0 { wrong("$what has a bad dictionary") } else { wrong("$what has a bad dictionary: $detail") }
+        .DictIndexOutOfBounds { .. } | .DictIndexOutOfBoundsU64 { .. } => wrong("$what has a bad dictionary")
+        .Date64TimeOfDay => client.Error { kind: .Data, message: "$what has a date with a time of day", sqlstate: "22003" }
+        .Date64OutOfRange => client.Error { kind: .Data, message: "$what has a date that is out of range", sqlstate: "22008" }
+        .DecimalOverflow { .. } => client.Error { kind: .Data, message: "$what has a number of more than 38 digits", sqlstate: "22003" }
+        .DurationOverflow => client.Error { kind: .Data, message: "$what duration overflows nanoseconds", sqlstate: "22003" }
+        .NestingTooDeep => wrong("$what can't be read: exceeds nesting depth")
+        .InvalidArray { detail } => wrong("$what can't be read: $detail")
+        .Arrow { error } => wrong("$what can't be read: $error")
+    }
+}
 
 /// Takes the values in the record batch at `array` as those of statement `h`, and releases it. After a
 /// failure the batch is still the client's.
 priv fn bind_batch(h: u64, array: u64, schema: u64) needs { std.sys.Clock, C, Foreign, std.Unsafe } fails { client.Error } {
     if array == 0 || schema == 0 { fail wrong("the values are NULL") }
-    let a: ArrowArray = at<ArrowArray>(array).read()
+    let a: arrow_c.ArrowArray = arrow_c.ArrowArray.read(array)
     let b = Bound {}
     if loads_table(h)? {
         b.batches = [read_batch(a, schema)?]
@@ -46,29 +80,29 @@ priv fn release_foreign(call: u64, it: u64) needs { Foreign } { if call != 0 { F
 /// Takes the values from a stream. One for a table is read when the statement runs, and until then it is the driver's.
 priv fn bind_stream(h: u64, stream: u64) needs { std.sys.Clock, C, Foreign, std.Unsafe } fails { client.Error } {
     if stream == 0 { fail wrong("the values are NULL") }
-    let s: ArrowArrayStream = at<ArrowArrayStream>(stream).read()
+    let s: arrow_c.ArrowArrayStream = at<arrow_c.ArrowArrayStream>(stream).read()
     if loads_table(h)? {
-        let own: u64 = allocate(40)?
-        at<ArrowArrayStream>(own).write(s)
+        let own: u64 = allocate(arrow_c.STREAM_BYTES)?
+        at<arrow_c.ArrowArrayStream>(own).write(s)
         // The client has it until it is kept.
         keep_bound(h, Bound { stream: own }) catch { e => {
             release_memory(own)
             fail e
         } }
-        return at<ArrowArrayStream>(stream).write(ArrowArrayStream {})
+        return at<arrow_c.ArrowArrayStream>(stream).write(arrow_c.ArrowArrayStream {})
     }
     let b = Bound {}
     let room: u64 = open_stream(stream)?
     let r: Result<(), client.Error> = try {
         while next_batch(stream, room)? {
-            let got: Result<(), client.Error> = try { read_rows(at<ArrowArray>(room + 72).read(), room, mut b)? }
+            let got: Result<(), client.Error> = try { read_rows(arrow_c.ArrowArray.read(room + 72), room, mut b)? }
             release_batch(room)
             got?
         }
         // An empty table comes as a stream without batches.
         if b.rows.len() == 0 {
-            let kind: ArrowSchema = at<ArrowSchema>(room).read()
-            b.blank = read_row(ArrowArray { n_children: kind.n_children }, kind, .None)?
+            let kind: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(room)
+            b.blank = read_row(arrow_c.ArrowArray { n_children: kind.n_children }, kind, .None)?
         }
     }
     close_room(room)
@@ -80,9 +114,9 @@ priv fn bind_stream(h: u64, stream: u64) needs { std.sys.Clock, C, Foreign, std.
 /// Memory with the schema of the stream at `stream`, and place for its batches. [[close_room]] lets go of it.
 priv fn open_stream(stream: u64) -> u64 needs { C, Foreign, std.Unsafe } fails { client.Error } {
     let room: u64 = allocate(BATCH_ROOM)?
-    at<ArrowSchema>(room).write(ArrowSchema {})
-    at<ArrowArray>(room + 72).write(ArrowArray {})
-    let s: ArrowArrayStream = at<ArrowArrayStream>(stream).read()
+    arrow_c.ArrowSchema.zero(room)
+    arrow_c.ArrowArray.zero(room + 72)
+    let s: arrow_c.ArrowArrayStream = at<arrow_c.ArrowArrayStream>(stream).read()
     if Foreign.get(s.get_schema, stream, room) != 0 {
         let e: Result<client.Error, client.Error> = try stream_failure(s, stream)
         close_room(room)
@@ -98,17 +132,17 @@ priv fn close_room(room: u64) needs { C, Foreign, std.Unsafe } {
 
 /// Puts the stream's next batch into `room`. Returns whether there was one, which [[release_batch]] lets go of.
 priv fn next_batch(stream: u64, room: u64) -> bool needs { C, Foreign, std.Unsafe } fails { client.Error } {
-    let s: ArrowArrayStream = at<ArrowArrayStream>(stream).read()
+    let s: arrow_c.ArrowArrayStream = at<arrow_c.ArrowArrayStream>(stream).read()
     if Foreign.get(s.get_next, stream, room + 72) != 0 { fail stream_failure(s, stream)? }
     at<u64>(room + 72 + 64).read() != 0
 }
 
 priv fn release_batch(room: u64) needs { Foreign, std.Unsafe } {
     release_foreign(at<u64>(room + 72 + 64).read(), room + 72)
-    at<ArrowArray>(room + 72).write(ArrowArray {})
+    arrow_c.ArrowArray.zero(room + 72)
 }
 
-priv fn stream_failure(s: ArrowArrayStream, stream: u64) -> client.Error needs { C, Foreign, std.Unsafe } fails { client.Error } {
+priv fn stream_failure(s: arrow_c.ArrowArrayStream, stream: u64) -> client.Error needs { C, Foreign, std.Unsafe } fails { client.Error } {
     let why: str = read_text(Foreign.last_error(s.get_last_error, stream))? ?? "no reason given"
     wrong("the stream of values failed: $why")
 }
@@ -138,28 +172,28 @@ priv fn release_bound(b: Bound) needs { C, Foreign, std.Unsafe } {
 }
 
 /// Checks that `a` is a record batch of the schema at `schema`, and returns the schema.
-priv fn batch_schema(a: ArrowArray, schema: u64) -> ArrowSchema needs { C, std.Unsafe } fails { client.Error } {
-    let s: ArrowSchema = at<ArrowSchema>(schema).read()
+priv fn batch_schema(a: arrow_c.ArrowArray, schema: u64) -> arrow_c.ArrowSchema needs { C, std.Unsafe } fails { client.Error } {
+    let s: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(schema)
     if read_text(s.format)? != .Some("+s") || s.n_children != a.n_children || a.length < 0 { fail wrong("the values aren't a record batch") }
     s
 }
 
 /// Adds each row of a struct array to `b`.
-priv fn read_rows(a: ArrowArray, schema: u64, mut b: Bound) needs { C, std.Unsafe } fails { client.Error } {
-    let s: ArrowSchema = batch_schema(a, schema)?
+priv fn read_rows(a: arrow_c.ArrowArray, schema: u64, mut b: Bound) needs { C, std.Unsafe } fails { client.Error } {
+    let s: arrow_c.ArrowSchema = batch_schema(a, schema)?
     for r in 0..a.length.to_u64() { b.rows.push(read_row(a, s, .Some(r))?) }
     if b.rows.len() == 0 && b.blank.len() == 0 { b.blank = read_row(a, s, .None)? }
 }
 
 /// Row `row` of a struct array as an Arrow stream, or a row of nulls.
-priv fn read_row(a: ArrowArray, s: ArrowSchema, row: Option<u64>) -> Vec<u8> needs { C, std.Unsafe } fails { client.Error } {
+priv fn read_row(a: arrow_c.ArrowArray, s: arrow_c.ArrowSchema, row: Option<u64>) -> Vec<u8> needs { C, std.Unsafe } fails { client.Error } {
     // Without columns there is nothing to send.
     if a.n_children == 0 { return [] }
     let fields: Vec<arrow.Field> = []
     let columns: Vec<arrow.Array> = []
     for i in 0..a.n_children.to_u64() {
         let kind: u64 = at<u64>(s.children + i * 8).read()
-        let kid: ArrowArray = if row is .Some(_) { at<ArrowArray>(at<u64>(a.children + i * 8).read()).read() } else { ArrowArray {} }
+        let kid: arrow_c.ArrowArray = if row is .Some(_) { arrow_c.ArrowArray.read(at<u64>(a.children + i * 8).read()) } else { arrow_c.ArrowArray {} }
         let v: arrow.Array = read_value(kid, kind, if row is .Some(r) { .Some(a.offset.to_u64() + r) } else { .None }, i + 1)?
         fields.push(arrow.Field.new("${i + 1}", v.data_type(), true))
         columns.push(move v)
@@ -182,334 +216,70 @@ priv fn stream_of(schema: arrow.Schema, move batches: Vec<Vec<arrow.Array>>, row
 
 /// Value `row` of a column, whose type is at `schema`, as a column of one. `place` counts parameters from 1.
 /// A missing row is a null. Follow the schema without reading any dictionary values.
-priv fn read_value(a: ArrowArray, schema: u64, row: Option<u64>, place: u64) -> arrow.Array needs { C, std.Unsafe } fails { client.Error } {
-    let s: ArrowSchema = at<ArrowSchema>(schema).read()
+priv fn read_value(a: arrow_c.ArrowArray, schema: u64, row: Option<u64>, place: u64) -> arrow.Array needs { C, std.Unsafe } fails { client.Error } {
+    let s: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(schema)
     if s.dictionary != 0 {
         // Servers take plain values only.
         let i: u64 = a.offset.to_u64() + (row ?? 0)
-        if row is .None || !read_nulls(a, i, 1)?.is_valid(0) { return read_value(ArrowArray {}, s.dictionary, .None, place)? }
+        if row is .None { return read_value(arrow_c.ArrowArray {}, s.dictionary, .None, place)? }
+        let nb: arrow.NullBuffer = arrow_c.read_nulls(a, i, 1) catch { e => fail wrong("the values can't be read: $e") }
+        if !nb.is_valid(0) { return read_value(arrow_c.ArrowArray {}, s.dictionary, .None, place)? }
         let k: u64 = read_key(need_text(s.format, "a type")?, at<u64>(a.buffers + 8).read(), i, place)?
-        let values: ArrowArray = at<ArrowArray>(a.dictionary).read()
+        let values: arrow_c.ArrowArray = arrow_c.ArrowArray.read(a.dictionary)
         if values.length < 0 || k >= values.length.to_u64() { fail wrong("parameter $place has a key outside its dictionary") }
         return read_value(values, s.dictionary, .Some(k), place)?
     }
-    let c = Copier { what: "parameter $place", gone: row is .None }
-    let v: arrow.Array = c.column(a, schema, row ?? 0, 1)?.1
+    let ids: i64 = 0
+    let (_, v) = arrow_c.import_column(a, schema, row ?? 0, 1, row is .None, IMPORT_OPTIONS, mut ids) catch { e => {
+        fail map_import_error("parameter $place", e)
+    } }
     if v is .Binary(b) && b.is_utf8() && b.is_valid(0) && !std.bytes.is_valid_utf8(b.bytes_at(0)) { fail wrong("parameter $place isn't UTF-8") }
     v
 }
 
 priv fn read_key(format: str, from: u64, i: u64, place: u64) -> u64 needs { std.Unsafe } fails { client.Error } {
-    let key: u64 = match format {
-        "c" | "C" => at<u8>(from + i).read().to_u64()
-        "s" | "S" => at<u16>(from + i * 2).read().to_u64()
-        "i" | "I" => at<u32>(from + i * 4).read().to_u64()
-        "l" | "L" => at<u64>(from + i * 8).read()
+    arrow_c.read_dict_key(format, from, i) catch {
+        arrow_c.Error.DictIndexOutOfBounds { .. } | arrow_c.Error.DictIndexOutOfBoundsU64 { .. } => fail wrong("parameter $place has a key outside its dictionary")
         _ => fail wrong("parameter $place has a bad dictionary")
     }
-    // Signed keys are loaded as bits. A negative key can fit the dictionary when its index type is narrow.
-    if (format == "c" && key >= 128) || (format == "s" && key >= 32_768) || (format == "i" && key >= 2_147_483_648) {
-        fail wrong("parameter $place has a key outside its dictionary")
-    }
-    key
 }
 
 /// All of a struct array as an Arrow stream, whose fields are those of the schema.
-priv fn read_batch(a: ArrowArray, schema: u64) -> Vec<u8> needs { C, std.Unsafe } fails { client.Error } {
-    let s: ArrowSchema = batch_schema(a, schema)?
+priv fn read_batch(a: arrow_c.ArrowArray, schema: u64) -> Vec<u8> needs { C, std.Unsafe } fails { client.Error } {
+    let s: arrow_c.ArrowSchema = batch_schema(a, schema)?
     let fields: Vec<arrow.Field> = []
     let columns: Vec<arrow.Array> = []
     let ids: i64 = 0
     for i in 0..a.n_children.to_u64() {
         let kind: u64 = at<u64>(s.children + i * 8).read()
-        let c = Copier { what: "column ${i + 1}", ids: ids }
-        let (f, v) = c.column(at<ArrowArray>(at<u64>(a.children + i * 8).read()).read(), kind, a.offset.to_u64(), a.length.to_u64())?
+        let kid: arrow_c.ArrowArray = arrow_c.ArrowArray.read(at<u64>(a.children + i * 8).read())
+        let (f, v) = arrow_c.import_column(kid, kind, a.offset.to_u64(), a.length.to_u64(), false, IMPORT_OPTIONS, mut ids) catch { e => {
+            fail map_import_error("column ${i + 1}", e)
+        } }
         // Which columns must have values is the table's business.
         fields.push(arrow.Field { nullable: true, ..f })
         columns.push(move v)
-        ids = c.ids
     }
     stream_of(arrow.Schema.new(fields), [move columns], a.length.to_u64())?
 }
 
 /// The schema at `schema` as an Arrow stream without rows.
 priv fn read_schema(schema: u64) -> Vec<u8> needs { C, std.Unsafe } fails { client.Error } {
-    let s: ArrowSchema = at<ArrowSchema>(schema).read()
+    let s: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(schema)
     if read_text(s.format)? != .Some("+s") { fail wrong("the values aren't record batches") }
     let fields: Vec<arrow.Field> = []
-    let columns: Vec<arrow.Array> = []
     let ids: i64 = 0
     for i in 0..s.n_children.to_u64() {
-        let c = Copier { what: "column ${i + 1}", gone: true, ids: ids }
-        let (f, v) = c.column(ArrowArray {}, at<u64>(s.children + i * 8).read(), 0, 0)?
+        let f: arrow.Field = arrow_c.import_field_schema(at<u64>(s.children + i * 8).read(), IMPORT_OPTIONS, mut ids) catch { e => {
+            fail map_import_error("column ${i + 1}", e)
+        } }
         fields.push(arrow.Field { nullable: true, ..f })
-        columns.push(move v)
-        ids = c.ids
     }
     stream_of(arrow.Schema.new(fields), [], 0)?
 }
 
 /// Which columns the schema says have no nulls.
 priv fn required_columns(schema: u64) -> Vec<bool> needs { std.Unsafe } {
-    let s: ArrowSchema = at<ArrowSchema>(schema).read()
-    [at<ArrowSchema>(at<u64>(s.children + i * 8).read()).read().flags & NULLABLE == 0 for i in 0..s.n_children.to_u64()]
+    let s: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(schema)
+    [arrow_c.ArrowSchema.read(at<u64>(s.children + i * 8).read()).flags & arrow_c.FLAG_NULLABLE == 0 for i in 0..s.n_children.to_u64()]
 }
-
-/// Which of the `n` values from `i` on, counted in the buffers, aren't null.
-priv fn read_nulls(a: ArrowArray, i: u64, n: u64) -> arrow.NullBuffer needs { C, std.Unsafe } fails { client.Error } {
-    let from: u64 = if n > 0 && a.n_buffers > 0 && a.null_count != 0 { at<u64>(a.buffers).read() } else { 0 }
-    if from == 0 { return arrow.NullBuffer.none(n) }
-    let bits: Vec<u8> = read_bytes(from + i / 8, (i % 8 + n + 7) / 8)
-    // Bits of rows that aren't asked for mean nothing.
-    arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice(bits), i % 8, n) catch { e => fail wrong("the values can't be read: $e") }
-}
-
-/// Copies columns out of the client's memory.
-priv struct Copier {
-    /// What errors call the column.
-    what: str,
-    /// Whether only nulls of the column's type are wanted, and there is nothing to read.
-    gone: bool = false,
-    /// Dictionaries so far.
-    ids: i64 = 0,
-}
-
-priv fn Copier.wrong_type(c: Copier, format: str) -> client.Error { unsupported("${c.what} has a type that iceblood can't take: Arrow format $format") }
-
-/// `n` values of `width` bytes each from place `i` on of buffer `k`.
-priv fn Copier.bytes(c: Copier, a: ArrowArray, k: u64, i: u64, n: u64, width: u64) -> Vec<u8> needs { C, std.Unsafe } {
-    if c.gone || n == 0 { Vec.filled<u8>(n * width, 0) } else { read_bytes(at<u64>(a.buffers + k * 8).read() + i * width, n * width) }
-}
-
-/// Values `from` to `from + n` of a column, whose type is at `schema`.
-priv fn Copier.column(mut c: Copier, a: ArrowArray, schema: u64, from: u64, n: u64) -> (arrow.Field, arrow.Array) needs { C, std.Unsafe } fails { client.Error } {
-    let s: ArrowSchema = at<ArrowSchema>(schema).read()
-    let format: str = need_text(s.format, "a type")?
-    let i: u64 = if c.gone { 0 } else { a.offset.to_u64() + from }
-    let nulls: arrow.NullBuffer = if c.gone { arrow.NullBuffer.new_null(n) } else { read_nulls(a, i, n)? }
-    let field = arrow.Field { name: read_text(s.name)? ?? "", data_type: .Null, nullable: s.flags & NULLABLE != 0, metadata: read_metadata(s.metadata) }
-    if s.dictionary != 0 {
-        let v: arrow.Array = c.dictionary(a, s, format, i, n, move nulls)?
-        field.data_type = v.data_type()
-        field.dict_id = .Some(c.ids)
-        c.ids += 1
-        return (field, move v)
-    }
-    let made: Result<arrow.Array, arrow.Error> = if format == "n" { .Ok(arrow.Array.Null(arrow.NullArray.new(n))) } else if format == "b" {
-        let bits: Vec<u8> = if c.gone { Vec.filled<u8>((n + 7) / 8, 0) } else { c.bytes(a, 1, i / 8, if n == 0 { 0 } else { (i % 8 + n + 7) / 8 }, 1) }
-        try { arrow.Array.Boolean(arrow.BooleanArray.from_parts(arrow.Buffer.from_slice(bits), move nulls, i % 8, n)?) }
-    } else if format is "u" | "U" | "z" | "Z" | "vu" | "vz" {
-        let (large, ends, data) = c.strings(a, format, i, n)
-        let text: bool = format.ends_with("u") || format == "U"
-        let kind: arrow.BinaryKind = if large { if text { .LargeUtf8 } else { .LargeBinary } } else if text { .Utf8 } else { .Binary }
-        try { arrow.Array.Binary(arrow.BinaryArray.from_parts(kind, arrow.Buffer.from_slice(ends), arrow.Buffer.from_slice(data), move nulls, 0, n)?) }
-    } else if format.starts_with("w:") {
-        let width: u64 = std.text.parse_u64(format[2..format.len()]) catch { _ => fail c.wrong_type(format) }
-        let data: Vec<u8> = c.bytes(a, 1, i, n, width)
-        try { arrow.Array.FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(width.to_i32(), arrow.Buffer.from_slice(data), move nulls, 0, n)?) }
-    } else if format.starts_with("+") { c.nested(a, s, format, i, n, move nulls)? } else {
-        let (kind, data) = c.fixed(a, format, i, n, nulls)?
-        try { arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(kind, arrow.Buffer.from_slice(data), move nulls, 0, n)?) }
-    }
-    match move made {
-        .Ok(v) => {
-            field.data_type = v.data_type()
-            (field, move v)
-        }
-        .Err(e) => fail wrong("${c.what} can't be read: $e")
-    }
-}
-
-priv fn Copier.dictionary(mut c: Copier, a: ArrowArray, s: ArrowSchema, format: str, i: u64, n: u64, move nulls: arrow.NullBuffer) -> arrow.Array needs { C, std.Unsafe } fails { client.Error } {
-    let (kind, width): (arrow.DictKeyType, u64) = match format {
-        "c" => (.Int8, 1), "C" => (.UInt8, 1), "s" => (.Int16, 2), "S" => (.UInt16, 2), "i" => (.Int32, 4), "I" => (.UInt32, 4), "l" => (.Int64, 8), "L" => (.UInt64, 8)
-        _ => fail wrong("${c.what} has a bad dictionary")
-    }
-    let keys: Vec<u8> = c.bytes(a, 1, i, n, width)
-    let of: ArrowArray = if c.gone { ArrowArray {} } else { at<ArrowArray>(a.dictionary).read() }
-    let values: arrow.Array = c.column(of, s.dictionary, 0, of.length.to_u64())?.1
-    let made: Result<arrow.Array, arrow.Error> = try {
-        let k: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(kind.to_data_type(), arrow.Buffer.from_slice(keys), move nulls, 0, n)?
-        arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(kind, false, move k, move values)?)
-    }
-    match move made { .Ok(v) => move v, .Err(e) => fail wrong("${c.what} has a bad dictionary: $e") }
-}
-
-/// Where strings end, from 0 on, and their bytes. The first says whether the ends have 64 bits.
-priv fn Copier.strings(c: Copier, a: ArrowArray, format: str, i: u64, n: u64) -> (bool, Vec<u8>, Vec<u8>) needs { C, std.Unsafe } {
-    let views: bool = format.starts_with("v")
-    let large: bool = views || format is "U" | "Z"
-    let width: u64 = if large { 8 } else { 4 }
-    if c.gone || n == 0 { return (large, Vec.filled<u8>((n + 1) * width, 0), []) }
-    if !views {
-        let (first, ends) = c.ends(a, i, n, large)
-        let len: u64 = if large { std.bytes.load_u64_le(ends, n * 8) } else { std.bytes.load_u32_le(ends, n * 4).to_u64() }
-        return (large, ends, if len == 0 { [] } else { read_bytes(at<u64>(a.buffers + 16).read() + first, len) })
-    }
-    let ends: Vec<u8> = Vec.with_capacity<u8>((n + 1) * 8)
-    let data: Vec<u8> = []
-    ends.push_u64_le(0)
-    let nulls: u64 = at<u64>(a.buffers).read()
-    for r in i..i + n {
-        // Short text is in the view itself, longer text in one of the buffers that follow. The view of a null can be anything.
-        if nulls == 0 || (at<u8>(nulls + r / 8).read() >> (r % 8).to_u8()) & 1 == 1 {
-            let view_at: u64 = at<u64>(a.buffers + 8).read() + r * 16
-            let len: u64 = at<u32>(view_at).read().to_u64()
-            let start: u64 = if len <= 12 { view_at + 4 } else { at<u64>(a.buffers + 16 + at<u32>(view_at + 8).read().to_u64() * 8).read() + at<u32>(view_at + 12).read().to_u64() }
-            data.push_bytes(read_bytes(start, len))
-        }
-        ends.push_u64_le(data.len())
-    }
-    (true, ends, data)
-}
-
-/// The `n + 1` offsets from place `i` on, counted from the first, and what that is.
-priv fn Copier.ends(c: Copier, a: ArrowArray, i: u64, n: u64, large: bool) -> (u64, Vec<u8>) needs { C, std.Unsafe } {
-    let width: u64 = if large { 8 } else { 4 }
-    // An empty column may come without any.
-    if c.gone || n == 0 { return (0, Vec.filled<u8>((n + 1) * width, 0)) }
-    let raw: Vec<u8> = c.bytes(a, 1, i, n + 1, width)
-    let first: u64 = if large { std.bytes.load_u64_le(raw, 0) } else { std.bytes.load_u32_le(raw, 0).to_u64() }
-    if first == 0 { return (0, raw) }
-    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
-    for k in 0..n + 1 { if large { out.push_u64_le(std.bytes.load_u64_le(raw, k * 8) - first) } else { out.push_u32_le(std.bytes.load_u32_le(raw, k * 4) - first.to_u32()) } }
-    (first, out)
-}
-
-priv fn Copier.child(c: Copier, a: ArrowArray, k: u64) -> ArrowArray needs { std.Unsafe } { if c.gone { ArrowArray {} } else { at<ArrowArray>(at<u64>(a.children + k * 8).read()).read() } }
-
-priv fn Copier.nested(mut c: Copier, a: ArrowArray, s: ArrowSchema, format: str, i: u64, n: u64, move nulls: arrow.NullBuffer) -> Result<arrow.Array, arrow.Error> needs { C, std.Unsafe } fails { client.Error } {
-    if format == "+s" {
-        let fields: Vec<arrow.Field> = []
-        let columns: Vec<arrow.Array> = []
-        for k in 0..s.n_children.to_u64() {
-            let (f, v) = c.column(c.child(a, k), at<u64>(s.children + k * 8).read(), i, n)?
-            // Under a null struct there may be nulls in any field.
-            fields.push(arrow.Field { nullable: true, ..f })
-            columns.push(move v)
-        }
-        return try { arrow.Array.Struct(arrow.StructArray.from_parts(move fields, move columns, move nulls, n)?) }
-    }
-    let fixed: bool = format.starts_with("+w:")
-    if s.n_children != 1 || !(fixed || format is "+l" | "+L") { fail c.wrong_type(format) }
-    let item: u64 = at<u64>(s.children).read()
-    if fixed {
-        let size: u64 = std.text.parse_u64(format[3..format.len()]) catch { _ => fail c.wrong_type(format) }
-        let (f, v) = c.column(c.child(a, 0), item, i * size, n * size)?
-        return try { arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(arrow.Field { nullable: true, ..f }, size.to_i32(), move v, move nulls, 0, n)?) }
-    }
-    let large: bool = format == "+L"
-    let (first, ends) = c.ends(a, i, n, large)
-    let count: u64 = if large { std.bytes.load_u64_le(ends, n * 8) } else { std.bytes.load_u32_le(ends, n * 4).to_u64() }
-    let (f, v) = c.column(c.child(a, 0), item, first, count)?
-    try { arrow.Array.List(arrow.ListArray.from_parts(arrow.Field { nullable: true, ..f }, large, arrow.Buffer.from_slice(ends), move v, move nulls, 0, n)?) }
-}
-
-priv const DAY_MS: i64 = 86_400_000
-
-/// Values of fixed width in a type that the engine reads: half floats as single ones, dates as days, times in 64 bits, and decimals in 128 with a
-/// scale of at least 0.
-priv fn Copier.fixed(c: Copier, a: ArrowArray, format: str, i: u64, n: u64, nulls: arrow.NullBuffer) -> (arrow.DataType, Vec<u8>) needs { C, std.Unsafe } fails { client.Error } {
-    let out: Vec<u8> = []
-    match format {
-        "e" => {
-            let raw: Vec<u8> = c.bytes(a, 1, i, n, 2)
-            for r in 0..n { out.push_u32_le(half_bits(std.bytes.load_u16_le(raw, r * 2).to_u32())) }
-            return (.Float32, out)
-        }
-        "tdm" => {
-            let raw: Vec<u8> = c.bytes(a, 1, i, n, 8)
-            for r in 0..n {
-                let ms: i64 = if nulls.is_valid(r) { std.bytes.load_i64_le(raw, r * 8) } else { 0 }
-                if ms % DAY_MS != 0 { fail client.Error { kind: .Data, message: "${c.what} has a date with a time of day", sqlstate: "22003" } }
-                let day: i64 = ms / DAY_MS
-                if day < -2_147_483_648 || day > 2_147_483_647 { fail client.Error { kind: .Data, message: "${c.what} has a date that is out of range", sqlstate: "22008" } }
-                out.push_u32_le(day.to_i32().to_u32())
-            }
-            return (.Date32, out)
-        }
-        "tts" | "ttm" => {
-            let raw: Vec<u8> = c.bytes(a, 1, i, n, 4)
-            let us: i64 = if format == "tts" { 1_000_000 } else { 1_000 }
-            for r in 0..n { out.push_u64_le(if nulls.is_valid(r) { (std.bytes.load_i32_le(raw, r * 4).to_i64() * us).to_u64() } else { 0 }) }
-            return (.Time64 { unit: .Microsecond }, out)
-        }
-        _ => ()
-    }
-    if format.starts_with("d:") { return c.decimals(a, format, i, n, nulls)? }
-    let kind: arrow.DataType = match format {
-        "c" => .Int8, "C" => .UInt8, "s" => .Int16, "S" => .UInt16, "i" => .Int32, "I" => .UInt32, "l" => .Int64, "L" => .UInt64,
-        "f" => .Float32, "g" => .Float64, "tdD" => .Date32, "ttu" => .Time64 { unit: .Microsecond }, "ttn" => .Time64 { unit: .Nanosecond }, "tin" => .IntervalMonthDayNano
-        f => {
-            if !f.starts_with("ts") || f.len() < 4 { fail c.wrong_type(f) }
-            let unit: arrow.TimeUnit = match f.byte(2) { 's' => .Second, 'm' => .Millisecond, 'u' => .Microsecond, 'n' => .Nanosecond, _ => fail c.wrong_type(f) }
-            arrow.DataType.Timestamp { unit: unit, timezone: if f.len() == 4 { .None } else { .Some(f[4..f.len()].clone()) } }
-        }
-    }
-    let .Some(width) = kind.primitive_byte_width() else { fail c.wrong_type(format) }
-    (kind, c.bytes(a, 1, i, n, width))
-}
-
-priv fn Copier.decimals(c: Copier, a: ArrowArray, format: str, i: u64, n: u64, nulls: arrow.NullBuffer) -> (arrow.DataType, Vec<u8>) needs { C, std.Unsafe } fails { client.Error } {
-    let no: client.Error = c.wrong_type(format)
-    let parts: Vec<str> = [p.clone() for p in format[2..format.len()].clone().split(",")]
-    if parts.len() != 2 && parts.len() != 3 { fail no }
-    let bits: str = if parts.len() == 3 { parts[2].clone() } else { "128" }
-    let width: u64 = match bits { "32" => 4, "64" => 8, "128" => 16, _ => fail no }
-    let precision: u64 = std.text.parse_u64(parts[0]) catch { _ => fail no }
-    let scale: i64 = std.text.parse_i64(parts[1]) catch { _ => fail no }
-    // 12 with a scale of -2 is 1200, which takes two more digits.
-    let zeros: u64 = if scale < 0 { std.num.min((0 - std.num.max(scale, -39)).to_u64(), 39) } else { 0 }
-    if scale > 38 || precision == 0 { fail no }
-    let .Some(digits) = arrow.Decimal128Precision.check(std.num.min(precision, 39) + zeros) else { fail no }
-    let kind = arrow.DataType.Decimal128 { precision: digits.to_u8(), scale: std.num.max(scale, 0).to_i8() }
-    let raw: Vec<u8> = c.bytes(a, 1, i, n, width)
-    if width == 16 && zeros == 0 { return (kind, raw) }
-    let .Some(times) = exec.Wide.pow10(zeros.to_u32()) else { fail no }
-    let out: Vec<u8> = Vec.with_capacity<u8>(n * 16)
-    for r in 0..n {
-        let v: exec.Wide = if !nulls.is_valid(r) { exec.Wide.of(0) } else {
-            match width {
-                4 => exec.Wide.of(std.bytes.load_i32_le(raw, r * 4).to_i64())
-                8 => exec.Wide.of(std.bytes.load_i64_le(raw, r * 8))
-                _ => exec.Wide { lo: std.bytes.load_u64_le(raw, r * 16), hi: std.bytes.load_i64_le(raw, r * 16 + 8) }
-            }
-        }
-        let .Some(x) = v.mul(times) else { fail client.Error { kind: .Data, message: "${c.what} has a number of more than 38 digits", sqlstate: "22003" } }
-        out.push_u64_le(x.lo)
-        out.push_u64_le(x.hi.to_u64())
-    }
-    (kind, out)
-}
-
-/// The bits of a single float for those of a half one.
-@overflow(wrap)
-priv fn half_bits(h: u32) -> u32 {
-    let sign: u32 = (h & 0x8000) << 16
-    let power: u32 = (h >> 10) & 31
-    let rest: u32 = h & 0x3ff
-    if power == 31 { return sign | 0x7f80_0000 | (rest << 13) }
-    if power > 0 { return sign | ((power + 112) << 23) | (rest << 13) }
-    // Without a leading one it is a multiple of 2^-24.
-    sign | std.f32.to_bits((rest.to_f64() / 16_777_216.0).to_f32())
-}
-
-/// The pairs of an `ArrowSchema`'s metadata, whose numbers have 32 bits.
-priv fn read_metadata(from: u64) -> Vec<arrow.MetadataEntry> needs { C, std.Unsafe } {
-    let out: Vec<arrow.MetadataEntry> = []
-    if from == 0 { return out }
-    let pos: u64 = from + 4
-    for _ in 0..read_length(from) {
-        let pair: Vec<str> = []
-        for _ in 0..2 {
-            let n: u64 = read_length(pos)
-            pair.push(std.text.from_utf8_lossy(read_bytes(pos + 4, n)))
-            pos += 4 + n
-        }
-        out.push(arrow.MetadataEntry { key: pair[0].clone(), value: pair[1].clone() })
-    }
-    out
-}
-
-/// It needn't be aligned.
-priv fn read_length(from: u64) -> u64 needs { C, std.Unsafe } { std.num.max(std.bytes.load_i32_le(read_bytes(from, 4), 0), 0).to_u64() }
