@@ -16,9 +16,6 @@ theorem years_eq (titles : List S7) : years titles = titles.filter fun t => deci
   apply decide_eq_decide.mpr
   rw [ge_iff_le, Int32.le_iff_toInt_le, Int32.le_iff_toInt_le, a, b]; omega
 
-theorem kind_eq (k : Int32) (z : Int) (h : (Int32.ofInt z).toInt = z) : (k == Int32.ofInt z) = (k.toInt == z) := by
-  rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, ← Int32.toInt_inj, h]
-
 def rated46 (titles : List S7) (ratings : List S8) : List S7 := (years titles).flatMap fun t => found (ofKind ratings (Int32.ofInt 101)) t
 
 theorem rated46_length (titles : List S7) (ratings : List S8) : (rated46 titles ratings).length = kept46 titles ratings := by

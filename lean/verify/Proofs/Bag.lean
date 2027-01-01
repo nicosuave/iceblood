@@ -59,4 +59,7 @@ theorem rated_flat {β : Type} (titles : List S7) (ratings : List S8) (kind : In
   congr 1; funext r
   cases a : r.kind == kind <;> cases b : r.movie == t.movie <;> simp [pairOf, sameMovie, a, b]
 
+theorem kind_eq (k : Int32) (z : Int) (h : (Int32.ofInt z).toInt = z) : (k == Int32.ofInt z) = (k.toInt == z) := by
+  rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, ← Int32.toInt_inj, h]
+
 end JobLight
