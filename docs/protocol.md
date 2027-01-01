@@ -96,7 +96,7 @@ curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
 - **Ownership**: The id has 128 random bits, and the server never repeats it in errors, logs or traces. With [`--auth-config`](authentication.md), it works only for the caller who began the transaction; others get 404.
 - **Concurrency**: One statement at a time per transaction; a second one gets 409 `55006`. Transactions beyond
   `--transactions` wait up to 10 seconds for a slot, then get 503 `53300`.
-- **Idle timeout**: 60 seconds when another client waits for a slot, 10 minutes otherwise. Afterwards requests get 409 `25P03`.
+- **Idle timeout**: 60 seconds when another client waits for a slot, 10 minutes otherwise, from the end of the last request. A transaction isn't idle while the body of an upload part arrives. Afterwards requests get 409 `25P03`.
 - **Maximum duration**: `--transaction-timeout`, 1 hour by default. Afterwards statements and commit get 409 `25P04`, also in an active
   transaction.
 - **Engine loss**: The transaction is pinned to one engine process. If that crashes, or is terminated because a cancelled

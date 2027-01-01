@@ -191,6 +191,8 @@ class FaultProxy:
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
 
+    def url(self): return f"http://127.0.0.1:{self.port}"
+
     def reset(self, mode=None, kill_cb=None):
         with self.lock:
             self.requests = []
@@ -352,6 +354,9 @@ class FaultProxy:
                         ).encode() + payload
                     sock.sendall(resp)
                     return
+
+                if mode == "stall" and method == "POST" and path == "/v1/query":
+                    time.sleep(24)
 
                 if mode == "cut_write" and method == "POST" and path == "/v1/query" and fired == 0:
                     # The server makes the change, and its answer gets lost.
@@ -1043,6 +1048,32 @@ def test_faults_limits_cancel_oldserver(tmp, local_dir):
                 """, ["--folder", local_dir])
                 rc_cm = run_cli(f"ATTACH '{durl}' AS prod (TYPE iceblood); SELECT count(*) FROM prod.fp WHERE id >= {base_id} AND id < {base_id + 20};")
                 check(f"{mode_name} {begin} reports unknown outcome and never duplicates rows", r_cm.returncode != 0 and proxy.saw_upload() and unknown in r_cm.stderr and "\n20\n" in rc_cm.stdout, (proxy.requests, r_cm.stderr, rc_cm.stdout))
+
+        # A source that gives no row for 24 s: the open transaction gets a statement meanwhile, or it could be evicted as idle.
+        run_cli(f"ATTACH '{durl}' AS prod (TYPE iceblood); CREATE TABLE prod.slow AS SELECT i AS id FROM range(1, 4) t(i); CREATE TABLE prod.ka (kind VARCHAR, id BIGINT);")
+        source, slow_runs = FaultProxy(srv["port"]), []
+        source.reset(mode="stall")
+        for kind, where in (("other server", ""), ("same server too", "WHERE id NOT IN (SELECT id FROM prod.ka WHERE kind = 'same server too')")):
+            target = FaultProxy(srv["port"])
+            p_slow = subprocess.Popen([BIN, "--no-init"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p_slow.stdin.write(f"""
+                ATTACH '{target.url()}' AS prod (TYPE iceblood);
+                ATTACH '{source.url()}' AS source (TYPE iceblood, READ_ONLY);
+                BEGIN;
+                INSERT INTO prod.ka VALUES ('{kind}', 0);
+                INSERT INTO prod.ka SELECT '{kind}', id FROM source.slow {where};
+                COMMIT;
+            """)
+            p_slow.stdin.close()
+            p_slow.stdin = None
+            slow_runs.append((kind, target, p_slow))
+        for kind, target, p_slow in slow_runs:
+            _, err = p_slow.communicate(timeout=120)
+            rows = run_cli(f"ATTACH '{durl}' AS prod (TYPE iceblood); SELECT sum(id + 1) FROM prod.ka WHERE kind = '{kind}';").stdout
+            first_part = next((i for i, (_, path, _) in enumerate(target.requests) if "/v1/upload/" in path), 0)
+            check(f"a transaction is kept alive before the first part ({kind})", p_slow.returncode == 0 and ("POST", "/v1/query", len("SELECT 1")) in target.requests[:first_part] and "\n10\n" in rows, (target.requests, err, rows))
+            target.stop()
+        source.stop()
 
         # A write that commits by itself
         proxy.reset(mode="cut_write")
