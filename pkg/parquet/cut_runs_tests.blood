@@ -1,0 +1,224 @@
+/// Bit-packed runs that end before the whole groups they announce, as Impala 1.2 writes the last run of a page. They are
+/// read if they have every value that is asked for, and refused if not.
+namespace parquet
+
+/// A few runs of `w`-bit values below `size`, then a packed one that announces up to 2 groups more than it needs and has only
+/// the bytes of its values, now and then one too few. Returns how many values there are to ask for.
+priv fn draw_cut(mut t: std.Tape, w: u64, size: u64) -> (Vec<u8>, u64) {
+    let (out, before) = draw_hybrid(mut t, w, 3, size)
+    let n: u64 = match t.pick(3) { 0 => t.uint_span(1, 9), 1 => t.uint_span(1, 80), _ => t.uint_span(1, 1200) }
+    let salt: u64 = t.draw<u64>()
+    put_uvarint(mut out, ((n + 7) / 8 + t.pick(3)) * 2 + 1)
+    put_bits([salted(salt, i) % std.num.min(size, 1u64 << w) for i in 0..n], w, mut out)
+    if t.pick(4) == 0 { out.truncate(out.len() - 1) }
+    (out, before + n - (if t.pick(4) == 0 { t.pick(n) } else { 0 }))
+}
+
+priv fn draw_cut_codes(mut t: std.Tape) -> CodesCase {
+    let w: u64 = t.uint_span(1, 32)
+    let (src, n) = draw_cut(mut t, w, 1u64 << 32)
+    CodesCase { w: w, n: n, step: t.uint_span(1, 700), src: src }
+}
+
+test "codes of a run without its padding are those of the reference" {
+    verify.compare<CodesCase, Option<Vec<u32>>>(.{ name: "cut_whole", seed: 61, trials: 2000 }, { mut t => draw_cut_codes(mut t) }, { c => codes_whole(c) }, { c => naive_codes(c) })
+    verify.compare<CodesCase, Option<Vec<u32>>>(.{ name: "cut_in_steps", seed: 62, trials: 2000 }, { mut t => draw_cut_codes(mut t) }, { c => codes_in_steps(c) }, { c => naive_codes(c) })
+    verify.compare<CodesCase, Option<Vec<u32>>>(.{ name: "cut_with_skips", seed: 63, trials: 2000 }, { mut t => draw_cut_codes(mut t) }, { c => codes_with_skips(c) }, { c => naive_codes(c) })
+    verify.compare<CodesCase, Option<Vec<u32>>>(.{ name: "cut_picked", seed: 64, trials: 2000 }, { mut t => draw_cut_codes(mut t) }, { c => codes_picked(c) }, { c => naive_codes(c) })
+}
+
+priv fn draw_cut_dict(mut t: std.Tape) -> DictCase {
+    let w: u64 = t.uint_span(1, 18)
+    let size: u64 = if t.bool() { 1u64 << w } else { t.uint_span(1, 1u64 << w) }
+    let (src, n) = draw_cut(mut t, w, size)
+    DictCase { w: w, n: n, size: size, row: if t.bool() { t.pick(20) * 8 } else { t.pick(200) }, salt: t.draw<u64>(), code: t.pick(size).to_u32(), wide: t.bool(), src: src }
+}
+
+test "filters and sums over a run without its padding are those of the reference" {
+    verify.compare<DictCase, Option<Vec<u64>>>(.{ name: "cut_equal", seed: 65, trials: 2000 }, { mut t => draw_cut_dict(mut t) }, { c => dict_equal(c) }, { c => dict_equal_naive(c) })
+    verify.compare<DictCase, Option<Vec<u64>>>(.{ name: "cut_members", seed: 66, trials: 2000 }, { mut t => draw_cut_dict(mut t) }, { c => dict_members(c) }, { c => dict_members_naive(c) })
+    verify.compare<DictCase, Option<Vec<u64>>>(.{ name: "cut_seen", seed: 67, trials: 2000 }, { mut t => draw_cut_dict(mut t) }, { c => dict_seen(c) }, { c => dict_seen_naive(c) })
+    verify.compare<DictCase, Option<(i64, u64, bool)>>(.{ name: "cut_sum", seed: 68, trials: 2000 }, { mut t => draw_cut_dict(mut t) }, { c => sum_fast(c, true) }, { c => sum_naive(c, true) })
+    verify.compare<DictCase, Option<(i64, u64, bool)>>(.{ name: "cut_sum_selected", seed: 69, trials: 2000 }, { mut t => draw_cut_dict(mut t) }, { c => sum_fast(c, false) }, { c => sum_naive(c, false) })
+}
+
+/// The cursors' kernels that go through a [[RleState]] and don't give the codes themselves.
+@derive(std.Show, Copy, Eq)
+priv enum Kernel { Histogram, Met, Passing, Collected, Only, CountPassing, CountOnly, Total, TotalWords, TotalPassing, Scattered }
+
+@derive(std.Show)
+priv struct KernelCase { priv kernel: Kernel, priv step: u64, priv size: u64, priv target: u32, priv salt: u64, priv w: u64, priv n: u64, priv src: Vec<u8> }
+
+priv fn draw_kernel(mut t: std.Tape) -> KernelCase {
+    let kernels: Vec<Kernel> = [.Histogram, .Met, .Passing, .Collected, .Only, .CountPassing, .CountOnly, .Total, .TotalWords, .TotalPassing, .Scattered]
+    let w: u64 = if t.bool() { t.uint_span(1, 6) } else { t.uint_span(1, 16) }
+    let size: u64 = if t.bool() { 1u64 << w } else { t.uint_span(1, 1u64 << w) }
+    let (src, n) = draw_cut(mut t, w, size)
+    KernelCase { kernel: kernels[t.pick(kernels.len())], step: t.uint_span(1, 2048), size: size, target: t.pick(size).to_u32(), salt: t.draw<u64>(), w: w, n: n, src: src }
+}
+
+priv fn KernelCase.passes(c: KernelCase, code: u64) -> bool { salted(c.salt, code) % 3 != 0 }
+
+priv fn kernel_value(code: u64) -> i64 { code.to_i64() * 3 - 50 }
+
+priv fn kernel_naive(c: KernelCase) -> Option<Vec<u64>> {
+    let .Some(xs) = naive_hybrid(c.src, c.w, c.n) else { return .None }
+    let per_code: bool = c.kernel is .Histogram | .Met
+    let out: Vec<u64> = if per_code { Vec.filled<u64>(c.size, 0) } else { [] }
+    let (count, sum): (u64, i64) = (0, 0)
+    for i in 0..xs.len() {
+        let x: u64 = xs[i].to_u64()
+        let hit: bool = match c.kernel { .Only | .CountOnly => xs[i] == c.target, .Total | .TotalWords => true, _ => c.passes(x) }
+        if hit {
+            count += 1
+            sum += kernel_value(x)
+        }
+        match c.kernel {
+            .Histogram => { out[x] += 1 }
+            .Met => { out[x] = 1 }
+            .Passing | .Only => { if hit { out.push(i) } }
+            .Collected => { if hit { out.push(i * 65536 + x) } }
+            .Scattered => { if i % c.step % 3 == 0 { out.push(kernel_value(x).to_u64()) } }
+            _ => {}
+        }
+    }
+    match c.kernel {
+        .CountPassing | .CountOnly => out.push(count),
+        .Total | .TotalWords => out.push(sum.to_u64()),
+        .TotalPassing => { out.push(count); out.push(sum.to_u64()) }
+        _ => {}
+    }
+    .Some(out)
+}
+
+/// The same through the kernel, `c.step` values at a time.
+priv fn kernel_runs(c: KernelCase) -> Vec<u64> fails { Error } {
+    let passes: Vec<u8> = [if c.passes(i) { 1u8 } else { 0u8 } for i in 0..c.size]
+    if (1u64 << c.w) > passes.len() { passes.resize_u8(1u64 << c.w, PASS_INVALID) }
+    let words: Vec<i64> = [kernel_value(i) for i in 0..c.size]
+    let narrow: Vec<i32> = [x.to_i32() for x in words]
+    let codes: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let counts: Vec<u32> = Vec.filled<u32>(c.size, 0)
+    let used: Vec<u8> = Vec.filled<u8>(c.size, 0)
+    let every: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, std.u64.MAX)
+    let out: Vec<u64> = []
+    let (count, sum): (u64, i64) = (0, 0)
+    let total = Total {}
+    let st: RleState = levels_from(0, c.w)
+    let at: u64 = 0
+    while at < c.n {
+        let k: u64 = std.num.min(c.step, c.n - at)
+        let bits: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
+        match c.kernel {
+            .Histogram => count_codes_hist(c.src, mut st, k, mut counts, mut codes)?,
+            .Met => rle_meet(c.src, mut st, k, c.size, mut codes, mut used)?,
+            .Passing => { if c.w <= 6 { rle_passing_bits(c.src, mut st, k, passes[0..c.size], mut bits)? } else { rle_passing_wide_bits(c.src, mut st, k, passes, c.size, mut bits)? } }
+            .Only => rle_only_code_bits(c.src, mut st, k, c.target, c.size, mut codes, mut bits)?,
+            .Collected => {
+                let picked: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+                let m: u64 = rle_passing_collect(c.src, mut st, k, passes, c.size, every, mut bits, mut picked, mut codes, BATCH)? ?? 0
+                for i in 0..m { out.push((at + picked[i].to_u64()) * 65536 + codes[i].to_u64()) }
+            }
+            .CountPassing => { count += count_passing_codes(c.src, mut st, k, passes, c.size, mut codes)? }
+            .CountOnly => { count += count_only_code(c.src, mut st, k, c.target, c.size, mut codes)? }
+            .Total => { sum += total_of_codes_i32(c.src, mut st, k, narrow, mut codes)? }
+            .TotalWords => { let (part, _) = total_of_codes<Fits>(c.src, mut st, k, words, mut codes)?; sum += part }
+            .TotalPassing => total_passing_codes(c.src, mut st, k, passes, c.size, true, words, narrow, mut codes, mut total)?,
+            .Scattered => {
+                let places: Vec<u32> = [i.to_u32() for i in 0..k if i % 3 == 0]
+                let to: Vec<i64> = Vec.filled<i64>(k, 0)
+                rle_pick_scatter_i32(c.src, mut st, k, places, 0, narrow, mut to)?
+                for p in places { out.push(to[p.to_u64()].to_u64()) }
+            }
+        }
+        if c.kernel is .Passing | .Only { for i in 0..k { if bitset_test(bits, i) { out.push(at + i) } } }
+        at += k
+    }
+    match c.kernel {
+        .Histogram => { for x in counts { out.push(x.to_u64()) } }
+        .Met => { for x in used { out.push(x.to_u64()) } }
+        .CountPassing | .CountOnly => out.push(count),
+        .Total | .TotalWords => out.push(sum.to_u64()),
+        .TotalPassing => { out.push(total.count); out.push(total.low) }
+        _ => {}
+    }
+    out
+}
+
+test "kernels over a run without its padding give what the reference's codes do" {
+    verify.compare<KernelCase, Option<Vec<u64>>>(.{ name: "cut_kernels", seed: 70, trials: 8000 }, { mut t => draw_kernel(mut t) }, { c => if (try kernel_runs(c)) is .Ok(xs) { .Some(xs) } else { .None } }, { c => kernel_naive(c) })
+}
+
+priv fn draw_cut_levels(mut t: std.Tape, most: u32) -> LevelsCase {
+    let levels: u32 = t.uint_span(1, most.to_u64()).to_u32()
+    let (src, n) = draw_cut(mut t, level_width(levels), levels.to_u64() + 1)
+    LevelsCase { levels: levels, n: n, src: src }
+}
+
+test "levels of a run without its padding are those of the reference" {
+    verify.compare<LevelsCase, Option<Vec<bool>>>(.{ name: "cut_levels", seed: 71, trials: 3000 }, { mut t => draw_cut_levels(mut t, 1) }, { c => levels_fast(c) }, { c => levels_naive(c) })
+    verify.compare<LevelsCase, Option<Vec<bool>>>(.{ name: "cut_levels_nested", seed: 72, trials: 3000 }, { mut t => draw_cut_levels(mut t, 9) }, { c => levels_fast(c) }, { c => levels_naive(c) })
+}
+
+test "repetition and definition levels of a nested page may both lack their padding" {
+    // 9 entries: 0 1 1 0 1 1 0 1 1 in one bit, and 3 0 1 2 3 0 1 2 3 in two. Both runs announce 4 groups.
+    let src: Vec<u8> = [9, 0b10110110, 0b1, 9, 0b10010011, 0b10010011, 0b11]
+    let page = LeveledPage { encoding: .Plain, in_buf: false, levels_in_buf: false, reps: (0, 3), defs: (3, 7), vals: (7, 7) }
+    let bits: Vec<u64> = [0]
+    let (r, there) = open_runs(src, page, 9, 1, 3, mut bits)?
+    assert there == 3 && r.rows == 3 && !r.inside && bits[0] == 0b100010001
+    let (reps, defs, starts): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    read_levels(src[0..3], 9, 1, mut reps)?
+    read_levels(src[3..7], 9, 3, mut defs)?
+    read_starts(src[0..3], 9, mut starts)?
+    assert reps == [0, 1, 1, 0, 1, 1, 0, 1, 1] && defs == [3, 0, 1, 2, 3, 0, 1, 2, 3] && starts == [0, 3, 6]
+    // A byte fewer, and the ninth is missing.
+    for (a, b) in [(2u64, 7u64), (3, 6)] {
+        bits[0] = 0
+        assert (try open_runs(src, LeveledPage { encoding: .Plain, in_buf: false, levels_in_buf: false, reps: (0, a), defs: (3, b), vals: (7, 7) }, 9, 1, 3, mut bits)) is .Err(_)
+    }
+    assert (try read_levels(src[0..2], 9, 1, mut reps)) is .Err(.InvalidRle)
+    assert (try read_levels(src[3..6], 9, 3, mut defs)) is .Err(.InvalidRle)
+    assert (try read_starts(src[0..2], 9, mut starts)) is .Err(.Truncated)
+}
+
+/// The data page of `n_name` in Impala's TPC-H nation: 25 codes of 5 bits in a run of 4 groups, of whose 20 bytes there are 16.
+priv const NATION_PAGE: [u8; 18] = [5, 9, 0x20, 0x88, 0x41, 0x8a, 0x39, 0x28, 0xa9, 0xc5, 0x9a, 0x7b, 0x30, 0xca, 0x49, 0xab, 0xbd, 0x18]
+
+/// A chunk of 25 rows with a dictionary of 0, 10, 20 and so on, and a cursor for each way to read it.
+priv fn read_nation(body: [u8], way: u64) -> Vec<i64> fails { Error } {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move k: pages.Cache| { k.close() }) }
+    let plain: Vec<u8> = []
+    for i in 0..25u64 { plain.push_bytes([(i * 10).to_u8(), 0, 0, 0]) }
+    let file: Vec<u8> = [0]
+    push_dict_page(mut file, 25, plain)
+    push_rle_dict_page(mut file, 25, body)
+    let src = Source { bytes: file, kept: none }
+    let c: ColumnCursor = cursor_open(file, ChunkSpec { codec: .Uncompressed, phys_type: .Int32, optional: false, rows: 25 }, 1, file.len() - 1)?
+    let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    let (valid, sel): (Vec<u64>, Vec<u64>) = (Vec.filled<u64>(BATCH_WORDS, 0), Vec.filled<u64>(BATCH_WORDS, 0))
+    match way {
+        0 => { let _ = cursor_read_i64(mut c, src, 25, mut out, mut valid)?; out.truncate(25) }
+        // The last row alone, by its place.
+        1 => { sel[0] = 1 << 24; let _ = cursor_read_some_i64(mut c, src, 25, mut out, mut valid, sel)?; out = [out[24]] }
+        // The last row after passing over the others.
+        2 => { cursor_skip(mut c, src, 24)?; let _ = cursor_read_i64(mut c, src, 1, mut out, mut valid)?; out.truncate(1) }
+        3 => { let total: Total = cursor_total(mut c, src, 25)?; out = [total.count.to_i64(), total.low.to_i64()] }
+        4 => { let counts: Vec<u32> = []; let _ = cursor_code_counts(mut c, src, 25, mut counts)?; out = [x.to_i64() for x in counts] }
+        5 => { sel[0] = (1 << 25) - 1; cursor_and_range(mut c, src, 25, 200, 240, mut sel)?; out = [sel[0].to_i64()] }
+        // As many rows as a page without its last byte still has.
+        _ => { let _ = cursor_read_i64(mut c, src, 24, mut out, mut valid)?; out.truncate(24) }
+    }
+    out
+}
+
+test "a dictionary page of Impala 1.2 is read in full, in part, filtered and counted" {
+    // Its codes are 0 to 24 in order.
+    let values: Vec<i64> = [i.to_i64() * 10 for i in 0..25u64]
+    let want: Vec<Vec<i64>> = [values.clone(), [values[24]], [values[24]], [25, 3000], Vec.filled<i64>(25, 1), [0b11111 << 20], values[0..24].to_vec()]
+    for way in 0..want.len() { assert read_nation(NATION_PAGE[0..18], way)? == want[way] }
+    // Without one byte more, the last value is missing. Nothing but the first 24 may be read.
+    for way in 0..want.len() - 1 { assert (try read_nation(NATION_PAGE[0..17], way)) is .Err(_) }
+    assert read_nation(NATION_PAGE[0..17], 6)? == values[0..24].to_vec()
+}

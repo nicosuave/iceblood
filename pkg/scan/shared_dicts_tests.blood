@@ -340,3 +340,74 @@ test "take_ready_shared_dicts only omits dictionaries with held handles and remo
         assert end.open == 0 && ids.len() == rows
     }
 }
+
+/// A row group of `rows` rows with a dictionary of 70 texts of 1 MiB, which is a large page decompressed and a small one compressed.
+priv fn huge_dict_parquet(rows: u64) -> Vec<u8> fails { pqwrite.WriteError } {
+    let s: pqwrite.Schema = pqwrite.Schema.new([tabular.Field { id: 1, name: "s", typ: .Text, required: true, initial: .Null, nested: [] }])?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let opt = pqwrite.Options { codec: .Zstd, page_rows: 1024, deltas: false, dict_bytes: 134_217_728, dict_values: 1_048_576 }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let ids: Vec<i64> = []
+    for k in 0..70u64 {
+        let head: Vec<u8> = [(std.hash.xxh64([(i & 255).to_u8(), (i >> 8).to_u8()], k) & 127).to_u8() for i in 0..4096u64]
+        let text: Vec<u8> = Vec.with_capacity<u8>(1_048_576)
+        for _ in 0..256 { text.push_bytes(head) }
+        ids.push(words.intern(text).to_i64())
+    }
+    let c: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[0], pqwrite.Entries { rows: rows, vals: [ids[i % 70] for i in 0..rows] }, words, opt, mut sc)?
+    f.add_group(s, rows, [move c], opt)
+    f.finish(s, opt)
+    f.take()
+}
+
+@timeout(secs: 120)
+test "a large dictionary that finds no room fails only the pieces that need it then" {
+    let bytes: Vec<u8> = huge_dict_parquet(8192)?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert (parquet.dictionary_length(meta, 0, 0) ?? 0) >= SHARED_DICT_MIN
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig { cache_bytes: 16_777_216 }, 4)?
+        defer pool.close()
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "s", kind: .Str }], ranges: [] }
+        let plan: Plan = Plan.new([DataFile { url: "file:///huge-dict.parquet", size: bytes.len() }], spec, ScanOptions { workers: 4, memory: 1_073_741_824, payloads: 67_108_864 })
+        let stats = ScanStats {}
+        let all: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
+        let units: Vec<Unit> = plan_units(0, plan.files[0], bytes.len(), meta, bytes, all, plan.spec, plan.sets, plan.opt, mut stats)?
+        let parts: Vec<Unit> = split_unit(units[0].clone(), 4, false)
+        assert parts.len() >= 2
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new(start_state(plan)?)
+        let _ = register_split_dicts(lock, mut parts, 0)
+        assert parts[0].shared_dicts != NO_SHARED_DICTS
+        let src = parquet.Source { bytes: bytes, verify: .Never, kept: pool.pages, read_now: true }
+        let none: HeldDicts = empty_held_dicts()
+        defer drop_held_dicts(move none)
+        let cs = parquet.CursorStats {}
+
+        // Large pages of other scans have all room but 50 MiB while the first piece checks its filter.
+        pool.pages[0].set_room(1_073_741_824)
+        let others: u64 = 1_073_741_824 - 52_428_800
+        assert pool.pages[0].take(others) is .Ok(_)
+        assert check_and_publish_hint(lock, pool, plan, parts[0], 0, 0, bytes, all, mut cs) is .None
+        // A piece that needs the dictionary now says so.
+        let refused: Option<parquet.Error> = match (try prepare_shared_dicts(lock, pool, plan, parts[0], .Whole, 0, src, all, src, all, mut cs, none)) { .Ok(h) => { drop_held_dicts(move h); .None }, .Err(e) => .Some(e) }
+        assert refused is .Some(.PageMemory { .. })
+        pool.pages[0].give(others)
+
+        // With the room back, every piece gets it, decoded once.
+        for p in parts {
+            let got: Option<parquet.Error> = match (try prepare_shared_dicts(lock, pool, plan, p, .Whole, 0, src, all, src, all, mut cs, none)) {
+                .Ok(h) => {
+                    assert h.dicts.len() == 1
+                    drop_held_dicts(move h)
+                    .None
+                }
+                .Err(e) => .Some(e),
+            }
+            assert got is .None
+        }
+        release_state_with(lock.into_inner(), pool.pages)
+        assert pool.pages[0].take(1_073_741_824) is .Ok(_)
+        pool.pages[0].give(1_073_741_824)
+    }
+}

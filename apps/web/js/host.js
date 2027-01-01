@@ -178,7 +178,7 @@ class Connection {
 
   // Answers from a file of the page. `read` gives the bytes of a Blob.
   readFile({ method, url, headers }, read) {
-    const file = this.host.files.get(decodeURIComponent(url.slice(FILES.length)))
+    const file = this.host.files.get(decodeURIComponent(url.slice(FILES.length).split('?')[0]))
     if (!file) return this.pushWhole(404, {}, undefined, new Uint8Array(0))
     const [from, to] = span(headers.range, file.size)
     const known = { 'accept-ranges': 'bytes', etag: file.tag }

@@ -56,22 +56,11 @@ EXECUTE recent(region := 'eu');
 - **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
 - **Views** can't use macros, types, sequences, variables, or temporary tables, since other sessions and engines read them.
 - **Secure views** (`CREATE [OR REPLACE] [TEMP] SECURE VIEW`) act as a security barrier: outer predicates, expressions, and join keys are not pushed below the view's query, underlying column statistics do not cross the barrier, and `EXPLAIN` / `EXPLAIN ANALYZE` show a single `Secure View` node hiding the view's internal plan. Persistent secure views store `iceblood.secure = 'true'` in Iceberg view metadata properties.
-- **ADBC secrets**: `CREATE SECRET name (TYPE adbc, DRIVER '...', [ENTRYPOINT '...'], OPTIONS MAP { 'key': getenv('ENV_VAR'), ... })` stores driver paths and key/value options for [`ATTACH ... (TYPE adbc)`](table-sources.md#attached-adbc-databases). `MAP { ... }` option values accept `getenv('VAR')`, empty maps, and trailing commas. Secret values never appear in `duckdb_secrets()`, errors, `EXPLAIN`, or logs, and `CREATE SECRET (TYPE adbc)` is refused when `enable_external_access` is `false` (`--safe-mode`) or from `iceblood serve` clients.
+- **ADBC secrets**: `CREATE SECRET name (TYPE adbc, DRIVER '...', [ENTRYPOINT '...'], OPTIONS MAP { 'key': getenv('ENV_VAR'), ... })` stores driver paths and key/value options for [`ATTACH ... (TYPE adbc)`](adbc.md). `MAP { ... }` option values accept `getenv('VAR')`, empty maps, and trailing commas. Secret values never appear in `duckdb_secrets()`, errors, `EXPLAIN`, or logs, and `CREATE SECRET (TYPE adbc)` is refused when `enable_external_access` is `false` (`--safe-mode`) or from `iceblood serve` clients.
 
 ### ADBC pass-through queries (`adbc_query`)
 
-`adbc_query(catalog, sql)` runs a single read-only SQL statement in the target database's own dialect against an attached `TYPE adbc` catalog and returns its result as a table:
-
-```sql
-SELECT id, payload
-FROM adbc_query('pg', 'SELECT id, raw_col::TEXT AS payload FROM events WHERE id < 100');
-```
-
-- **Read-only single statement**: After leading whitespace, comments, and opening parentheses, `sql` must begin with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`, `DESC`, or `EXPLAIN`, and must be one statement. Words that write (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `INTO`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE`, `EXECUTE`) are refused outside quotes, as is `EXPLAIN ANALYZE`, which runs what it explains. Databases disagree about where some strings and comments end, so in SQL with backslashes, backquotes, `[`, `$`, `#`, or comments after the first word, these words and `;` are refused inside strings too.
-- **What the database enforces**: PostgreSQL and DuckDB run every query of an attached database in a read-only transaction, and SQLite with `query_only`, so functions that write fail too. Other databases have only the check of the text, which a function with side effects passes: attach them with a user that can only read. SQLite's `PRAGMA table_info(...)` is available as `SELECT * FROM pragma_table_info('...')`.
-- **Schema discovery and side effects**: For drivers that do not implement `StatementExecuteSchema` (such as SQLite), the child discovers the output schema by executing `sql` during `/v1/schema` and then runs it again to stream rows, sending `Iceblood-Column-Types` from the schema phase so both runs agree on column types. Functions with side effects in `sql` may therefore run twice.
-- **Access control**: On `iceblood serve`, `adbc_query` requires admin permissions under `--auth-config` access rules and is refused for read-only server sessions without access rules.
-- **No wrapping**: `sql` is forwarded verbatim with no added `WHERE`, `LIMIT`, or join-key predicates; outer projections and filters run locally in iceblood.
+`adbc_query(catalog, sql)` runs one read-only statement in the dialect of an [attached ADBC database](adbc.md) and returns its result as a table. Rules and examples are in [Queries in the database's own SQL](adbc.md#queries-in-the-databases-own-sql).
 
 | Option | Default | Description |
 |---|---|---|

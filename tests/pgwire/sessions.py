@@ -114,6 +114,140 @@ def transactions(srv):
     c.close()
 
 
+def count(c, table):
+    return rows(c.query(f"SELECT count(*) FROM {table}"))[0][0]
+
+
+def read_only_blocks(srv):
+    c = srv.connect()
+    other = srv.connect()
+    c.query("CREATE TABLE ro (a INT)")
+    off = ["SET TRANSACTION READ WRITE", "SET transaction_read_only = off", "SET LOCAL transaction_read_only = off", "SELECT set_config('transaction_read_only', 'off', false)"]
+    for begin, default in [("BEGIN READ ONLY", "off"), ("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", "off"), ("BEGIN", "on")]:
+        c.query(f"SET default_transaction_read_only = {default}")
+        c.query(begin)
+        got = [count(c, "ro")]
+        other.query("INSERT INTO ro VALUES (1)")
+        got.append(count(c, "ro"))
+        c.query("COMMIT")
+        check(f"{begin} with default_transaction_read_only = {default} reads one snapshot", got[0] == got[1] and int(count(c, "ro")) == int(got[0]) + 1, got)
+        for text in off:
+            c.query(begin)
+            c.query("SELECT 1")
+            got = [error(c.query(text)), error(c.query("INSERT INTO ro VALUES (2)"))]
+            c.query("ROLLBACK")
+            check(f"{begin}, a query, {text}", got == ["25001", "25P02"], got)
+    c.query("SET default_transaction_read_only = off")
+    for text in off[:3]:
+        c.query("BEGIN READ ONLY")
+        got = [error(c.query(q)) for q in ("SHOW transaction_read_only", text, "INSERT INTO ro VALUES (3)")]
+        mode = rows(c.query("SHOW transaction_read_only"))
+        c.query("ROLLBACK")
+        check(f"{text} before any query lets the block write, until ROLLBACK", got == [None] * 3 and mode == [["off"]] and rows(c.query("SELECT a FROM ro WHERE a = 3")) == [], (got, mode))
+    c.query("BEGIN READ ONLY")
+    got = error(c.query(off[3]))
+    c.query("ROLLBACK")
+    check("set_config is a query itself", got == "25001", got)
+    c.query("BEGIN READ ONLY")
+    c.sendall(make_parse("", "SELECT a FROM ro") + make_sync())
+    c.read_until_rfq()
+    got = error(c.query(off[1]))
+    c.query("ROLLBACK")
+    check("and so is one that was only parsed", got == "25001", got)
+    for text in ["RESET transaction_read_only", "SET transaction_read_only TO DEFAULT"]:
+        c.query("BEGIN READ ONLY")
+        got = [error(c.query(text)), error(c.query("INSERT INTO ro VALUES (4)"))]
+        c.query("ROLLBACK")
+        check(f"{text} is refused", got == ["55P02", "25P02"], got)
+    c.query("BEGIN")
+    c.query("SET transaction_read_only = on")
+    got = error(c.query("INSERT INTO ro VALUES (5)"))
+    c.query("ROLLBACK")
+    c.query("SET transaction_read_only = on")
+    check("the mode ends with its block", got == "25006" and error(c.query("INSERT INTO ro VALUES (6)")) is None, got)
+    check("only what was committed is there", rows(c.query("SELECT DISTINCT a FROM ro ORDER BY a")) == [["1"], ["6"]], rows(c.query("SELECT DISTINCT a FROM ro ORDER BY a")))
+    c.close()
+    other.close()
+
+
+def read_only_sequences(srv):
+    c = srv.connect()
+    c.query("CREATE SEQUENCE ro_s")
+    c.sendall(make_parse("ro_next", "SELECT nextval('ro_s')") + make_sync())
+    c.read_until_rfq()
+
+    def prepared():
+        c.sendall(make_bind("", "ro_next") + make_execute("", 0) + make_sync())
+        return c.read_until_rfq()
+
+    moves = [(q, lambda q=q: c.query(q)) for q in (
+        "SELECT nextval('ro_s')", "SELECT setval('ro_s', 500)", "WITH x AS (SELECT nextval('ro_s') AS n) SELECT n FROM x",
+        "EXPLAIN ANALYZE SELECT nextval('ro_s')", "COPY (SELECT nextval('ro_s')) TO STDOUT")] + [("a statement prepared before", prepared)]
+    declare = [("DECLARE", lambda: c.query("DECLARE ro_c CURSOR FOR SELECT nextval('ro_s')"))]
+    wrong = []
+    for before in ("BEGIN READ ONLY", "BEGIN; SET transaction_read_only = on", "BEGIN"):
+        if before == "BEGIN":
+            c.query("SET default_transaction_read_only = on")
+        for what, run in moves + declare:
+            c.query(before)
+            got = error(run())
+            c.query("COMMIT")
+            if got != "25006":
+                wrong.append((before, what, got))
+    for what, run in moves:
+        got = error(run())
+        if got != "25006":
+            wrong.append(("no block", what, got))
+    check("nothing moves a sequence on in a read-only transaction", not wrong, wrong)
+    c.query("BEGIN READ ONLY")
+    got = error(c.query("SELECT currval('ro_s')"))
+    c.query("ROLLBACK")
+    check("currval only reads", got != "25006", got)
+    c.query("SET default_transaction_read_only = off")
+    check("and it is where it was", rows(c.query("SELECT nextval('ro_s')")) == [["1"]])
+    c.query("BEGIN READ ONLY")
+    c.query("SET transaction_read_only = off")
+    got = rows(c.query("SELECT nextval('ro_s')"))
+    c.query("SET transaction_read_only = on")
+    got += rows(c.query("SELECT count(*) FROM ro"))
+    last = error(c.query("SELECT nextval('ro_s')"))
+    c.query("ROLLBACK")
+    check("a block that became READ WRITE may, until it is READ ONLY again", got[0] == ["2"] and last == "25006", (got, last))
+    c.close()
+
+
+def read_only_server(binary):
+    """Blocks of a server without --allow-writes, while another server changes the table."""
+    with PgServer(binary, token=None, tls=False) as writer:
+        w = writer.connect()
+        w.query("CREATE TABLE ro (a INT)")
+        w.query("INSERT INTO ro VALUES (1)")
+        with PgServer(binary, token=None, tls=False, allow_writes=False, extra_args=["--folder", writer.data_dir, "--transactions", "2"]) as srv:
+            c = srv.connect()
+            for begin in ("BEGIN", "BEGIN READ ONLY"):
+                c.query(begin)
+                got = [count(c, "ro")]
+                w.query("INSERT INTO ro VALUES (2)")
+                got.append(count(c, "ro"))
+                c.query("COMMIT")
+                check(f"{begin} on a server that only reads is one snapshot", got[0] == got[1] and int(count(c, "ro")) == int(got[0]) + 1, got)
+            c.query("BEGIN")
+            got = [error(c.query("SET TRANSACTION READ WRITE"))]
+            c.query("ROLLBACK")
+            c.query("SET default_transaction_read_only = off")
+            c.query("BEGIN")
+            got += [error(c.query("CREATE TABLE no (a INT)")), error(c.query("ROLLBACK"))]
+            check("and can't write", got == ["25006", "25006", None], got)
+            held = [srv.connect() for _ in range(2)]
+            for k in held:
+                k.query("BEGIN")
+            held[0].close()
+            check("a client that leaves gives its block back", error(c.query("BEGIN")) is None)
+            held[1].close()
+            c.close()
+        w.close()
+
+
 def copies(srv):
     c = srv.connect()
     c.query("CREATE TABLE cp (a INT, b VARCHAR)")
@@ -314,6 +448,50 @@ def cancels(binary):
         check("one that comes when nothing is under way is ignored", rows(c.query("SELECT 2")) == [["2"]])
         c.sendall(make_parse("", "SELECT 3") + make_bind("", "", [], []) + make_execute("") + make_sync())
         check("with the extended protocol too", rows(c.read_until_rfq()) == [["3"]])
+        c.query("CREATE TABLE cc (a INT)")
+        # Enough to be inserted, or to fail, before CopyDone.
+        for what, data in (("cancelled", b"1\n" * 2_000_000), ("malformed", b"x\n" * 2_000_000)):
+            for ending in (b"", make_copy_done()):
+                c.sendall(make_query("COPY cc FROM STDIN"))
+                while c.read_msg()[0] != b"G":
+                    pass
+                if what == "cancelled":
+                    cancel()
+                c.sendall(make_copy_data(data))
+                got = error(c.read_until_rfq())
+                c.sendall(ending)
+                time.sleep(0.1)
+                cancel()
+                then = rows(c.query("SELECT 4"))
+                check(f"a cancel during or after a {what} COPY{' and its late CopyDone' * bool(ending)} leaves the next statement alone", got == {"cancelled": "57014", "malformed": "22P02"}[what] and then == [["4"]], (got, then))
+        # As libpq sends it: a Sync before the rows, which the server ignores.
+        c.sendall(make_parse("", "COPY cc FROM STDIN") + make_bind("", "") + make_execute("", 0) + make_sync())
+        while c.read_msg()[0] != b"G":
+            pass
+        time.sleep(0.1)
+        cancel()
+        c.sendall(make_copy_data(b"1\n") + make_copy_done() + make_sync())
+        got = error(c.read_until_rfq())
+        check("a cancel during a COPY of the extended protocol counts after its first Sync too", got == "57014" and rows(c.query("SELECT 6")) == [["6"]], got)
+        check("and nothing was copied", rows(c.query("SELECT count(*) FROM cc")) == [["0"]])
+        c.close()
+    with PgServer(binary, tls=False, queries=1) as srv:
+        c = srv.connect()
+        c.settimeout(60)
+        others = [srv.connect() for _ in range(6)]
+        for k in others:
+            k.settimeout(60)
+            k.sendall(make_query("SELECT sum(a.i * b.i) FROM range(0, 20000) a(i), range(0, 20000) b(i)"))
+        time.sleep(0.3)
+        began = time.time()
+        c.query("SELECT pg_backend_pid()")
+        waited = time.time() - began
+        for k in others:
+            k.read_until_rfq()
+            k.close()
+        cancel()
+        then = rows(c.query("SELECT 5"))
+        check("nor does one after a statement that waited and needed no engine", waited > 0.05 and then == [["5"]], (waited, then))
         c.close()
 
 
@@ -347,6 +525,8 @@ def logins(binary):
             check("a reader reads", rows(r.query("SELECT a FROM u")) == [["1"]])
             got = [error(r.query(q)) for q in ["INSERT INTO u VALUES (2)", "DROP TABLE u", "BEGIN", "EXPLAIN ANALYZE DELETE FROM u", "COPY (DELETE FROM u RETURNING a) TO STDOUT"]]
             check("a reader changes nothing", got == ["42501"] * 5, got)
+            got = [error(r.query(q)) for q in ["BEGIN READ ONLY", "SELECT a FROM u", "COMMIT", "BEGIN READ ONLY", "SET TRANSACTION READ WRITE", "ROLLBACK"]]
+            check("a reader's block only reads", got == [None, None, None, None, "42501", None], got)
             got = error(copy_in(r, "COPY u FROM STDIN", b"3\n"))
             check("a reader's COPY neither", got == "42501", got)
             t, got = sign_in("anyone", "the server's own")
@@ -369,11 +549,12 @@ def logins(binary):
 def main():
     binary = os.path.abspath(sys.argv[1])
     with PgServer(binary, token="session-token", tls=False, queries=4) as srv:
-        for part in (settings, transactions, copies, limits, crowds):
+        for part in (settings, transactions, read_only_blocks, read_only_sequences, copies, limits, crowds):
             part(srv)
     lines(binary)
     cancels(binary)
     logins(binary)
+    read_only_server(binary)
     with PgServer(binary, token=None, tls=False, allow_writes=False) as srv:
         c = srv.connect()
         c.query("BEGIN")
