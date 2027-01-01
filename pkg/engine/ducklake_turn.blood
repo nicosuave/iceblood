@@ -1,0 +1,110 @@
+/// The DuckLake catalogs in an open transaction: see [[ducklake.Transaction]]. Each is read at the snapshot that the transaction first saw of
+/// it, and one of them may be changed.
+namespace engine
+
+priv struct DuckLakeTurn {
+    /// The name of its [[Mount]], and that can't change meanwhile.
+    priv mount: str,
+    priv of: ducklake.Transaction,
+}
+
+/// Which of `l.lake_turns` has attached place `k`, which the transaction has read before.
+pub fn Lake.ducklake_turn(l: Lake, k: u64) -> Option<u64> {
+    if l.lake_turns.len() == 0 { return .None }
+    l.lake_turns.find_index(|t: DuckLakeTurn| -> bool { t.mount == l.mounts[k].name })
+}
+
+/// The same, from its first use on. `.None` outside of a transaction, and if place `k` has no DuckLake catalog or is attached at a version.
+pub fn Lake.join_ducklake(mut l: Lake, k: u64, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if l.turn is .None { return .None }
+    let .Some(call) = mount_ducklake_call(l.mounts[k]) else { return .None }
+    if ducklake.names_version(call) { return .None }
+    if l.ducklake_turn(k) is .Some(i) { return .Some(i) }
+    let t: ducklake.Transaction = ducklake.Transaction.begin(call, pool) catch { e => fail .Scan { error: move e } }
+    l.lake_turns.push(DuckLakeTurn { mount: l.mounts[k].name.clone(), of: move t })
+    .Some(l.lake_turns.len() - 1)
+}
+
+/// `call`, which asks place `k` for what is at `path`, as the open transaction sees it.
+pub fn Lake.call_in_turn(l: Lake, k: u64, call: scan.SourceCall, path: Vec<str>) -> scan.SourceCall {
+    if l.ducklake_turn(k) is .Some(i) { l.lake_turns[i].of.reading(call, path) } else { call.clone() }
+}
+
+/// The names of the DuckLake tables that the open transaction has changed.
+pub fn Lake.changed_ducklake(l: Lake) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for t in l.lake_turns {
+        for path in t.of.changed() {
+            let name: Vec<str> = [t.mount.clone()]
+            name.append_cloned(path)
+            out.push(move name)
+        }
+    }
+    out
+}
+
+/// Whether the open transaction has changed or dropped tables that aren't temporary, here and not on an attached server.
+pub fn Lake.has_local_changes(l: Lake) -> bool {
+    l.turn_dropped.len() > 0 || l.turn_changed.any(|c: HeldTable| -> bool { !l.is_temp_place(c.open.name) }) || l.changed_ducklake().len() > 0
+}
+
+/// Fails if the change of `name` would leave the open transaction with changes that no commit can make at once: those of a DuckLake catalog
+/// are a commit of its own. Returns whether `name` is in such a catalog.
+pub fn Lake.check_ducklake_turn(l: Lake, name: Vec<str>) -> bool fails { Error } {
+    let mine: Option<u64> = if l.mounted(name) is .Some((k, _)) && mount_ducklake_call(l.mounts[k]) is .Some(_) { .Some(k) } else { .None }
+    let changed: Vec<Vec<str>> = l.changed_ducklake()
+    let other: Option<Vec<str>> = if mine is .Some(k) && changed.len() > 0 && changed[0][0] == l.mounts[k].name { .None } else if changed.len() > 0 { .Some(changed[0].clone()) } else { .None }
+    if mine is .Some(_) {
+        for d in l.turn_dropped { other = .Some(d.name.clone()) }
+        for c in l.turn_changed { if !l.is_temp_place(c.open.name) { other = .Some(c.open.name.clone()) } }
+    }
+    if other is .Some(o) { fail said("a transaction can't change both ${std.text.join(o, ".")} and ${std.text.join(name, ".")}: COMMIT can't change a DuckLake catalog and anything else in one step") }
+    mine is .Some(_)
+}
+
+/// Commits what the transaction did to DuckLake tables.
+priv fn commit_ducklake(lakes: Vec<DuckLakeTurn>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    for t in lakes {
+        t.of.commit(pool) catch {
+            ducklake.CommitError.Conflict { path } => {
+                let name: Vec<str> = [t.mount.clone()]
+                name.append_cloned(path)
+                fail .Ledger { error: .Conflict { name: move name } }
+            }
+            ducklake.CommitError.Unknown { .. } => fail .Ledger { error: .Unsure { name: [t.mount.clone()] } }
+            ducklake.CommitError.Failed { error } => fail .Scan { error: error.clone() }
+        }
+    }
+}
+
+/// Removes the files written for DuckLake tables in a transaction that isn't committed.
+priv fn forget_ducklake(lakes: Vec<DuckLakeTurn>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } { for t in lakes { t.of.forget(pool) } }
+
+// ---- Changes of rows ----
+
+/// The DuckLake table that a statement is to change: `name` as it was written, and its place.
+priv struct DuckLakeTarget {
+    priv name: Vec<str>,
+    priv of: u64,
+    priv call: scan.SourceCall,
+    priv inner: Vec<str>,
+}
+
+/// Loads table `t` for a statement that changes it. `judges` says whether the statement goes by the rows that are there.
+priv fn dl_target(t: DuckLakeTarget, judges: bool, mut lake: Lake, pool: objstore.Pool) -> ducklake.WriteTarget needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if !lake.in_turn() { return ducklake.load_write_target(t.call, t.inner, pool) catch { e => fail .Scan { error: move e } } }
+    let .Some(i) = lake.join_ducklake(t.of, pool)? else { fail .Unsupported { what: "changing ${std.text.join(t.name, ".")} in a transaction: ${lake.mounts[t.of].name} is attached at a version" } }
+    lake.lake_turns[i].of.target(t.inner, judges, pool) catch { e => fail .Scan { error: move e } }
+}
+
+/// Commits what a statement did to table `t`, which it found as `target`, or keeps it for `COMMIT`. The files `written` for it go along.
+priv fn dl_commit(t: DuckLakeTarget, target: ducklake.WriteTarget, c: ducklake.DmlCommit, written: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if lake.in_turn() && lake.ducklake_turn(t.of) is .Some(i) {
+        lake.lake_turns[i].of.stage(t.inner, target, c, written)
+        // Nobody reads the table again as it was before.
+        for call in ducklake.locate(t.call, [t.inner.clone()]) { if call is .Some(x) { lake.sources.forget_url(.DuckLake, x.url) } }
+        return
+    }
+    let done: bool = ducklake.commit_dml(t.call, t.inner, target, c, written, pool) catch { e => fail .Scan { error: move e } }
+    if !done { fail changed_meanwhile(t.name) }
+}
