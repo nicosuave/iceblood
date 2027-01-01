@@ -346,21 +346,15 @@ priv fn dl_rows(j: Job, name: Vec<str>, s: sql.Statement, mut lake: Lake, pool: 
 {
     let .Some((k, inner)) = lake.mounted(name) else { return .None }
     let .Some(call) = mount_ducklake_call(lake.mounts[k]) else { return .None }
+    let t = DuckLakeTarget { name: name.clone(), of: k, call: move call, inner: move inner }
+    // Nothing can have changed since the transaction began, and its earlier statements can't run again.
+    if lake.in_turn() { return .Some(dl_rows_once(j, t, s, mut lake, pool)?) }
     let since: u64 = std.sys.Clock.now()
     let tries: u64 = 0
     loop {
         tries += 1
         let more: bool = tries < AMEND_TRIES || ledger.in_time(since)
-        let done: Result<Answer, Error> = try {
-            match s {
-                .Truncate { .. } => counted(j, dl_truncate(call, inner, pool)?, pool)?
-                .Insert { columns, by_name, query, alias, overwrite, conflict, .. } => {
-                    if conflict.len() > 0 { fail .Unsupported { what: "ON CONFLICT on a DuckLake table" } }
-                    dl_insert(j, call, inner, name, columns, by_name, query, alias, overwrite, mut lake, pool)?
-                }
-                _ => dl_amend(j, call, inner, name, s, mut lake, pool)?
-            }
-        }
+        let done: Result<Answer, Error> = try dl_rows_once(j, t, s, mut lake, pool)
         lake.sources.forget_kind(.DuckLake)
         match move done {
             .Ok(a) => { return .Some(move a) }
@@ -370,10 +364,23 @@ priv fn dl_rows(j: Job, name: Vec<str>, s: sql.Statement, mut lake: Lake, pool: 
     }
 }
 
-priv fn dl_truncate(call: scan.SourceCall, inner: Vec<str>, pool: objstore.Pool) -> u64
+priv fn dl_rows_once(j: Job, t: DuckLakeTarget, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    match s {
+        .Truncate { .. } => counted(j, dl_truncate(t, mut lake, pool)?, pool)?
+        .Insert { columns, by_name, query, alias, overwrite, conflict, .. } => {
+            if conflict.len() > 0 { fail .Unsupported { what: "ON CONFLICT on a DuckLake table" } }
+            dl_insert(j, t, columns, by_name, query, alias, overwrite, mut lake, pool)?
+        }
+        _ => dl_amend(j, t, s, mut lake, pool)?
+    }
+}
+
+priv fn dl_truncate(t: DuckLakeTarget, mut lake: Lake, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, objstore.Host } fails { Error }
 {
-    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+    let target: ducklake.WriteTarget = dl_target(t, true, mut lake, pool)?
     let expire_ids: Vec<i64> = [df.data_file_id for df in target.data_files]
     let total_rows: u64 = 0
     for df in target.data_files { total_rows += df.record_count }
@@ -385,8 +392,7 @@ priv fn dl_truncate(call: scan.SourceCall, inner: Vec<str>, pool: objstore.Pool)
         expire_all_inlined: target.inlined.len() > 0,
         change_made: "deleted_from_table:${target.table_id}",
     }
-    let done: bool = ducklake.commit_dml(call, inner, target, commit, [], pool) catch { e => fail .Scan { error: move e } }
-    if !done { fail changed_meanwhile(inner) }
+    dl_commit(t, target, commit, [], mut lake, pool)?
     total_rows
 }
 
@@ -404,9 +410,7 @@ priv fn dl_filling(target: ducklake.WriteTarget, columns: Vec<str>, by_name: boo
 
 priv fn dl_insert(
     j: Job,
-    call: scan.SourceCall,
-    inner: Vec<str>,
-    name: Vec<str>,
+    into: DuckLakeTarget,
     columns: Vec<str>,
     by_name: bool,
     query: Vec<sql.Query>,
@@ -415,11 +419,11 @@ priv fn dl_insert(
     mut lake: Lake,
     pool: objstore.Pool,
 ) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+    let target: ducklake.WriteTarget = dl_target(into, overwrite, mut lake, pool)?
     let f: Filling = dl_filling(target, columns, by_name, lake)?
     let fields: Vec<tabular.Field> = f.fields.clone()
     let nf: u64 = fields.len()
-    let p: Prepared = prepare_fill(j, name, move f, query, mut lake, pool, .None, alias)?
+    let p: Prepared = prepare_fill(j, into.name, move f, query, mut lake, pool, .None, alias)?
     let a: Answer = j.run(p, pool)?
     let n_rows: u64 = a.rows()
     let written_urls: Vec<str> = []
@@ -442,17 +446,14 @@ priv fn dl_insert(
             expire_all_inlined: expire_inl,
             change_made: move change,
         }
-        let done: bool = ducklake.commit_dml(call, inner, target, commit, written_urls, pool) catch { e => fail .Scan { error: move e } }
-        if !done { fail changed_meanwhile(name) }
+        dl_commit(into, target, commit, written_urls, mut lake, pool)?
     }
     if j.returning.len() > 0 { a.from(nf) } else { counted(j, n_rows, pool)? }
 }
 
 priv fn dl_amend(
     j: Job,
-    call: scan.SourceCall,
-    inner: Vec<str>,
-    name: Vec<str>,
+    into: DuckLakeTarget,
     s: sql.Statement,
     mut lake: Lake,
     pool: objstore.Pool,
@@ -466,9 +467,10 @@ priv fn dl_amend(
             }
         }
     }
-    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
-    // The commit compares the table with `target`, so what is read from here on may be newer, but not older.
-    lake.sources.forget_kind(.DuckLake)
+    let name: Vec<str> = into.name.clone()
+    let target: ducklake.WriteTarget = dl_target(into, true, mut lake, pool)?
+    // The commit compares the table with `target`, so what is read from here on may be newer, but not older. In a transaction it's neither.
+    if !lake.in_turn() { lake.sources.forget_kind(.DuckLake) }
     // Open the target table via the normal mounted reader so the scan sees data files, delete files, and inlined rows.
     let target_tables: Vec<TableInfo> = []
     let todo: Vec<Vec<str>> = [name.clone()]
@@ -600,8 +602,7 @@ priv fn dl_amend(
             expire_inlined: move expire_inlined,
             change_made: move change,
         }
-        let done: bool = ducklake.commit_dml(call, inner, target, commit, written_urls, pool) catch { e => fail .Scan { error: move e } }
-        if !done { fail changed_meanwhile(name) }
+        dl_commit(into, target, commit, written_urls, mut lake, pool)?
     }
     if j.returning.len() > 0 { a.from(m.end()).only(taken.told) } else { counted(j, struck.count, pool)? }
 }

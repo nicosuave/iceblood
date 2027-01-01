@@ -1,0 +1,276 @@
+/// A transaction over several statements that change the rows of tables in one catalog.
+///
+/// All its statements read the snapshot that was the newest at first, with what the transaction itself has changed ([[Pending]]). Until `COMMIT` those
+/// changes are only here, with the files written for them: no connection and no lock is held between statements. `COMMIT` then writes
+/// them in one transaction of the catalog, as one snapshot, which is how DuckDB's extension does it.
+namespace ducklake
+
+/// Why `COMMIT` failed. Only after [[CommitError.Unknown]] may the catalog name the files of the transaction.
+pub enum CommitError {
+    /// Another writer changed what the transaction has read of table `path`, or came first again and again if it is empty.
+    Conflict { path: Vec<str> }
+    Unknown { what: str }
+    Failed { error: scan.ScanError }
+}
+
+pub struct Transaction {
+    /// The catalog as `ATTACH` names it.
+    priv at: scan.SourceCall,
+    /// The snapshot that the transaction reads.
+    priv base: i64,
+    priv tables: Vec<ChangedTable> = [],
+}
+
+/// A table that a statement of the transaction was to change.
+priv struct ChangedTable {
+    priv path: Vec<str>,
+    /// The table in the snapshot that the transaction reads.
+    priv seen: WriteTarget,
+    /// What all statements come to together. Its files have ids below zero, which `next_id` counts down.
+    priv net: DmlCommit,
+    priv next_id: i64 = -1,
+    /// Whether a statement went by the rows that were there, so that it might have done something else had others added some.
+    priv judged: bool = false,
+    /// All files written, also those that `net` no longer has.
+    priv written: Vec<str> = [],
+    /// `net` as [[PENDING_OPTION]] has it.
+    priv pending: str = "",
+}
+
+/// Whether the options of `at` say which snapshot to read, which no transaction changes then.
+pub fn names_version(at: scan.SourceCall) -> bool {
+    at.options.any(|o: (str, str)| -> bool { o.0 is "version" | "snapshot_version" | "timestamp" | "snapshot_time" })
+}
+
+/// Starts a transaction on the newest snapshot of the catalog at `at`.
+pub fn Transaction.begin(at: scan.SourceCall, pool: objstore.Pool) -> Transaction needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let place: Place = place_of_url(at.url)?
+    let shown: str = shown_place(place)
+    let wish: Wish = wish_of(shown, at.options)?
+    let store: Store = store_at(place, wish.schema, pool) catch { e => fail told_at(shown, .None, move e) }
+    let got: Result<Vec<Option<Pin>>, Bad> = try pins_of(mut store, [.Newest], pool)
+    close_store(move store)
+    match move got {
+        .Ok(pins) => if pins[0] is .Some(p) { Transaction { at: at.clone(), base: p.id } } else { fail told_at(shown, .None, corrupt("the catalog has no snapshots")) }
+        .Err(e) => fail told_at(shown, .None, move e)
+    }
+}
+
+/// `call`, which is for the catalog or its table `path`, as the transaction reads it.
+pub fn Transaction.reading(t: Transaction, call: scan.SourceCall, path: Vec<str>) -> scan.SourceCall {
+    let out: scan.SourceCall = call.clone()
+    out.options.push(("version", "${t.base}"))
+    if t.index_of(path) is .Some(i) && t.tables[i].pending.len() > 0 { out.options.push((PENDING_OPTION.clone(), t.tables[i].pending.clone())) }
+    out
+}
+
+priv fn Transaction.index_of(t: Transaction, path: Vec<str>) -> Option<u64> {
+    for i in 0..t.tables.len() { if is_same_path(t.tables[i].path, path) { return .Some(i) } }
+    .None
+}
+
+priv fn is_same_path(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !std.text.eq_ignore_ascii_case(a[i], b[i]) { return false } }
+    true
+}
+
+/// The paths of the tables that the transaction has changed.
+pub fn Transaction.changed(t: Transaction) -> Vec<Vec<str>> { [x.path.clone() for x in t.tables if x.has_changes()] }
+
+/// Table `path` as the transaction has it, for a statement that is to change it. `judges` says whether that goes by the rows that are there.
+pub fn Transaction.target(mut t: Transaction, path: Vec<str>, judges: bool, pool: objstore.Pool) -> WriteTarget needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let i: u64 = t.index_of(path) ?? {
+        let seen: WriteTarget = load_write_target(t.at, path, pool, .Some(t.base))?
+        t.tables.push(ChangedTable { path: path.clone(), net: DmlCommit { table_id: seen.table_id, change_made: "" }, seen: move seen })
+        t.tables.len() - 1
+    }
+    if judges { t.tables[i].judged = true }
+    t.tables[i].now() catch { e => fail told_at("ducklake", .None, move e) }
+}
+
+priv fn ChangedTable.has_changes(t: ChangedTable) -> bool { t.net.new_files.len() > 0 || t.net.expire_data_files.len() > 0 || t.net.new_deletes.len() > 0 || t.net.expire_inlined.len() > 0 }
+
+/// The table with what was changed.
+priv fn ChangedTable.now(t: ChangedTable) -> WriteTarget fails { Bad } {
+    let out: WriteTarget = t.seen.clone()
+    let gone: Set<i64> = set_of(t.net.expire_data_files)
+    out.data_files.retain(|f: LiveDataFile| -> bool { !gone.contains(f.data_file_id) })
+    for f in t.net.new_files {
+        let url: str = joined(t.seen.dir, f.path, f.path_is_relative)
+        out.data_files.push(LiveDataFile {
+            data_file_id: f.own_id, record_count: f.record_count, encryption_key: decode_encryption_key(.Some(f.encryption_key.clone()), objstore.shown_url(url))?, url: move url,
+            delete_file_id: .None, delete_url: .None, delete_file_size: 0, delete_encryption_key: [],
+        })
+    }
+    let deletes: Map<i64, u64> = Map.new()
+    for i in 0..t.net.new_deletes.len() { deletes.insert(t.net.new_deletes[i].data_file_id, i) }
+    for f in mut out.data_files {
+        let .Some(i) = deletes.lookup(f.data_file_id) else { continue }
+        let d: view NewDeleteFile = t.net.new_deletes[i]
+        let url: str = joined(t.seen.dir, d.path, d.path_is_relative)
+        f.delete_encryption_key = decode_encryption_key(.Some(d.encryption_key.clone()), objstore.shown_url(url))?
+        f.delete_url = .Some(move url)
+        f.delete_file_size = d.file_size_bytes
+    }
+    for (name, ids) in t.net.expire_inlined {
+        let some: Set<i64> = set_of(ids)
+        for x in mut out.inlined { if x.table_name == name { x.row_ids.retain(|id: i64| -> bool { !some.contains(id) }) } }
+    }
+    out.inlined.retain(|x: LiveInlinedTable| -> bool { x.row_ids.len() > 0 })
+    out
+}
+
+priv fn set_of(ids: Vec<i64>) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    for id in ids { let _ = out.insert(id) }
+    out
+}
+
+/// Keeps what a statement did to table `path`, which [[Transaction.target]] gave it, and the files `written` for it.
+///
+/// Here the statements become one change, and so one snapshot. To give each its own, this would keep them apart, and
+/// [[tx_commit_tables]] would take a snapshot for each.
+pub fn Transaction.stage(mut t: Transaction, path: Vec<str>, target: WriteTarget, c: DmlCommit, written: Vec<str>) {
+    let .Some(i) = t.index_of(path) else { return }
+    t.tables[i].written.append_cloned(written)
+    fold(mut t.tables[i].net, target, c, t.tables[i].next_id)
+    t.tables[i].next_id -= c.new_files.len().to_i64()
+    t.tables[i].pending = if t.tables[i].has_changes() { std.json.encode<Pending>(pending_of(t.tables[i].net, t.base)) } else { "" }
+}
+
+/// Adds to `net` what `c` does to the table as `target` has it. New files get the ids from `next_id` down.
+priv fn fold(mut net: DmlCommit, target: WriteTarget, c: DmlCommit, next_id: i64) {
+    let gone: Set<i64> = set_of(c.expire_data_files)
+    // A file of the transaction's own that has no rows left was never there.
+    net.new_files.retain(|f: NewDataFile| -> bool { !gone.contains(f.own_id) })
+    for id in c.expire_data_files { if id >= 0 { net.expire_data_files.push(id) } }
+    for d in c.new_deletes {
+        // What is expired is the delete file of the snapshot, not one that the transaction wrote before.
+        let was: Option<i64> = for x in net.new_deletes { if x.data_file_id == d.data_file_id { break x.old_delete_file_id } } else { d.old_delete_file_id }
+        net.new_deletes.retain(|x: NewDeleteFile| -> bool { x.data_file_id != d.data_file_id })
+        net.new_deletes.push(NewDeleteFile { old_delete_file_id: was, ..d.clone() })
+    }
+    net.new_deletes.retain(|x: NewDeleteFile| -> bool { !gone.contains(x.data_file_id) })
+    let id: i64 = next_id
+    for f in c.new_files {
+        net.new_files.push(NewDataFile { own_id: id, ..f.clone() })
+        id -= 1
+    }
+    let rows: Vec<(str, Vec<i64>)> = if c.expire_all_inlined { [(x.table_name.clone(), x.row_ids.clone()) for x in target.inlined] } else { c.expire_inlined.clone() }
+    for (name, ids) in rows {
+        let at: Option<u64> = net.expire_inlined.find_index(|x: (str, Vec<i64>)| -> bool { x.0 == name })
+        if at is .Some(k) { net.expire_inlined[k].1.append_cloned(ids) } else { net.expire_inlined.push((name.clone(), ids.clone())) }
+    }
+}
+
+/// Makes all changes at once, as one snapshot, on top of what others have committed meanwhile unless that conflicts. If it fails, the files
+/// are still there: see [[Transaction.forget]].
+pub fn Transaction.commit(t: Transaction, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { CommitError } {
+    let some: Vec<ChangedTable> = [x.clone() for x in t.tables if x.has_changes()]
+    if some.len() > 0 {
+        let shown: str = shown_place(place_of_url(t.at.url) catch { e => fail .Failed { error: move e } })
+        let done: Result<bool, Bad> = try change(t.at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> {
+            try tx_commit_changes(mut tx, some, t.base, pool)
+        })
+        if move done is .Err(e) {
+            match move e {
+                .Conflict { path } => fail .Conflict { path: move path }
+                .Raced { .. } => fail .Conflict { path: [] }
+                .Lost { what } => fail .Unknown { what: move what }
+                other => fail .Failed { error: told_at(shown, .None, move other) }
+            }
+        }
+    }
+    let spare: Vec<str> = []
+    for x in t.tables {
+        let named: Set<str> = Set.new()
+        for f in x.net.new_files { let _ = named.insert(joined(x.seen.dir, f.path, f.path_is_relative)) }
+        for d in x.net.new_deletes { let _ = named.insert(joined(x.seen.dir, d.path, d.path_is_relative)) }
+        for url in x.written { if !named.contains(url) { spare.push(url.clone()) } }
+    }
+    // The commit stands, and no snapshot names these.
+    if spare.len() > 0 { pool.remove_all(spare) ?? () }
+}
+
+/// Removes all files written for the transaction, which has not been committed.
+pub fn Transaction.forget(t: Transaction, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    let all: Vec<str> = []
+    for x in t.tables { all.append_cloned(x.written) }
+    if all.len() > 0 { pool.remove_all(all) ?? () }
+}
+
+priv fn tx_commit_changes(mut tx: WriteTx, tables: Vec<ChangedTable>, base: i64, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
+    for t in tables { if tx_conflicts(mut tx, t, base, pool)? { fail .Conflict { path: t.path.clone() } } }
+    tx_commit_tables(mut tx, tables, pool)?
+    true
+}
+
+/// Whether others have changed table `t` since snapshot `base` so that its changes can't go on top of that.
+priv fn tx_conflicts(mut tx: WriteTx, t: ChangedTable, base: i64, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
+    let found: Result<WriteTarget, Bad> = try tx_load_write_target(mut tx, t.path, .None, pool)
+    let now: WriteTarget = match move found {
+        .Ok(x) => x
+        .Err(.NoTable) => return true
+        .Err(e) => { fail e }
+    }
+    if !has_shape_of(now, t.seen) { return true }
+    // Only new rows, which go beside whatever others did.
+    if !t.judged { return false }
+    let touched: Set<i64> = set_of(t.net.expire_data_files)
+    for d in t.net.new_deletes { if d.data_file_id >= 0 { let _ = touched.insert(d.data_file_id) } }
+    let was: Map<i64, Option<i64>> = Map.new()
+    for f in t.seen.data_files { was.insert(f.data_file_id, f.delete_file_id) }
+    let left: u64 = touched.len()
+    for f in now.data_files {
+        let .Some(deletes) = was.lookup(f.data_file_id) else { return true }
+        if !touched.contains(f.data_file_id) { continue }
+        if f.delete_file_id != deletes { return true }
+        left -= 1
+    }
+    if left > 0 || has_other_rows(now, t) { return true }
+    touched.len() > 0 && tx_deletes_since(mut tx, t.seen.table_id, touched, base, pool)?
+}
+
+/// Whether `now` has inlined rows that `t` didn't see, or lacks one that `t` deletes.
+priv fn has_other_rows(now: WriteTarget, t: ChangedTable) -> bool {
+    let there: Map<str, Set<i64>> = Map.new()
+    for x in now.inlined { there.insert(x.table_name.clone(), set_of(x.row_ids)) }
+    for (name, ids) in t.net.expire_inlined {
+        let .Some(live) = there.get_view(name) else { return true }
+        for id in ids { if !live.contains(id) { return true } }
+    }
+    for x in now.inlined {
+        let seen: Set<i64> = Set.new()
+        for s in t.seen.inlined { if s.table_name == x.table_name { seen = set_of(s.row_ids) } }
+        for id in x.row_ids { if !seen.contains(id) { return true } }
+    }
+    false
+}
+
+/// Whether rows of data files `touched` were deleted in the catalog itself since snapshot `base`.
+priv fn tx_deletes_since(mut tx: WriteTx, table_id: i64, touched: Set<i64>, base: i64, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
+    let name: str = "ducklake_inlined_delete_$table_id"
+    if !tx_table_exists(mut tx, name, pool)? { return false }
+    let r: Rows = tx_read_all(mut tx, name, [], pool)?
+    let (file, begin): (Col, Col) = (column(r, "file_id")?, column(r, "begin_snapshot")?)
+    for row in r.rows { if number_of(r, row, begin)? > base && touched.contains(number_of(r, row, file)?) { return true } }
+    false
+}
+
+/// Writes the changes of `tables` as one snapshot.
+priv fn tx_commit_tables(mut tx: WriteTx, tables: Vec<ChangedTable>, pool: objstore.Pool) needs { objstore.Host } fails { Bad } {
+    let files: i64 = 0
+    let made: Vec<str> = []
+    for t in tables {
+        let c: view DmlCommit = t.net
+        files += file_count(c)
+        if c.expire_data_files.len() > 0 || c.expire_inlined.len() > 0 || c.new_deletes.any(|d: NewDeleteFile| -> bool { d.data_file_id >= 0 }) { made.push("deleted_from_table:${c.table_id}") }
+        if c.new_files.len() > 0 { made.push("inserted_into_table:${c.table_id}") }
+    }
+    let (snap_id, _, _, next_file) = tx_advance_snap(mut tx, false, 0, files, std.text.join(made, ","), pool)?
+    for t in tables {
+        tx_change_rows(mut tx, t.net, snap_id, next_file, pool)?
+        next_file += file_count(t.net)
+    }
+}
