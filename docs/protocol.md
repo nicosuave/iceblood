@@ -103,6 +103,7 @@ curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
   statement didn't stop, the transaction is aborted (409 `25P02`). Data files it had written stay until `remove_orphan_files`.
 - **Commit**: Not cancelled by a client disconnect. The outcome is kept for 10 minutes (4,096 outcomes, commits longest), so commit and
   rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome, also if the first one was answered with 503 `55006`.
+  So has one that gets 401, 403, 429 or `55006`: that answer was given without looking at what the first request did.
   Commit of an aborted transaction returns why it was aborted, and rollback of one succeeds. Rollback of a committed transaction gets 409 `25P01`. A failed commit, such as a write conflict (`40001`), aborts the transaction.
 - **Unknown outcome**: 502 `08007` means that the engine or the catalog's answer was lost during the commit. Check the tables before
   running the transaction again.

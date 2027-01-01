@@ -1,8 +1,9 @@
 /// One transaction from the ADBC driver to the catalog, model-checked with Blood's pkg/verify.
 ///
 /// The application runs one INSERT and then commits or rolls back, up to [[Trip.calls]] times while it is told that this is still in
-/// progress. Requests and answers get lost at any point, requests arrive late, the engine process crashes at any point, the
-/// front process restarts, an idle transaction is evicted, and an outcome is forgotten.
+/// progress. Requests and answers get lost at any point, requests arrive late, one is refused before the server looks at the
+/// transaction, such as with 401 or 429, another request occupies the transaction, such as a late copy of an upload's part, the engine
+/// process crashes at any point, the front process restarts, an idle transaction is evicted, and an outcome is forgotten.
 ///
 /// The decisions are the code's own: each step calls [[Transactions]] and [[refusal_of]] for the front process, and
 /// [[client.Transaction]] and [[client.Closing]] for the client. The network, the engine and the order of calls in
@@ -13,7 +14,8 @@
 /// - `false-success`: after a successful commit, the INSERT is in the table exactly if it was reported as successful, and after a
 ///   successful rollback nothing is.
 ///   A rollback that fails since the transaction was committed says so only if it was.
-/// - `false-failure`: after a commit reported as failed for certain, nothing was committed, nor will be.
+/// - `false-failure`: after a commit reported as failed for certain, or as refused since a statement is running, nothing was committed, nor
+///   will be unless the application asks again.
 namespace server
 
 @derive(Copy)
@@ -36,6 +38,9 @@ priv enum Blunder {
     ForgetEarlier
     /// An engine that is lost during a commit counts as a failed commit.
     CrashIsFailure
+    /// A refusal is passed on although an earlier commit may be made: one that came before the server looked, and one since it is busy.
+    DenialIsFailure
+    BusyIsFailure
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -55,10 +60,10 @@ priv enum Standing {
 priv enum Insert { Unsent, Sent, Fine, Failed }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum Work { None, Claimed, Ran { ok: bool } }
+priv enum Work { None, Claimed, Ran { ok: bool }, Other }
 
 /// What the application was told last about the end. `TooLate`: a rollback was sent, by itself or for
-/// a commit that couldn't be made any more, and the transaction was already committed.
+/// a commit that couldn't be made any more, and the transaction was already committed. `Later`: a statement is running.
 @derive(Copy, Eq, Hash, Show)
 priv enum Word { None, Committed, RolledBack, Failed, TooLate, Unknown, Later }
 
@@ -95,6 +100,9 @@ priv struct Journey {
     // The network.
     priv inserts: u8,
     priv pleas: Vec<Plea>,
+    /// Whether the other request and the denial are still to come.
+    priv other: bool,
+    priv denial: bool,
     // The front process.
     priv stage: Standing,
     priv work: Work,
@@ -118,7 +126,10 @@ priv enum Happening {
     InsertRuns { ok: bool }
     InsertEnds { told: bool }
     InsertGivenUp
+    OtherArrives
+    OtherEnds
     End { commit: bool }
+    PleaDenied { i: u8, told: bool }
     PleaVanishes { i: u8 }
     PleaArrives { i: u8, told: bool }
     /// A waiting request looks again.
@@ -141,7 +152,7 @@ priv const WRITE: str = "insert into t values (1)"
 priv fn Journey.first() -> Journey {
     Journey {
         open: true, doomed: false, ending: false, insert: .Unsent, closing: false, commit: false, sends: false, maybe: false, tries: 0, calls: 0, word: .None,
-        inserts: 0, pleas: [], stage: .Idle, work: .None, call: .None, alive: true, held: 0, broken: false, orphan: false, made: false, rows: 0,
+        inserts: 0, pleas: [], other: true, denial: true, stage: .Idle, work: .None, call: .None, alive: true, held: 0, broken: false, orphan: false, made: false, rows: 0,
     }
 }
 
@@ -247,19 +258,19 @@ priv fn Journey.hear(mut w: Journey, e: Option<client.Error>, m: Trip) {
     let c = client.Closing { commit: w.commit, sends_commit: w.sends, maybe: w.maybe, tries: w.tries.to_u64() }
     let x: Option<client.Error> = e.clone()
     if m.flaw == .Swallow && !w.commit && e is .Some(y) { if y.status == 409 && y.sqlstate == "25P01" { x = .None } }
-    let next: client.Next = c.hear(x)
+    let passed_on: bool = e is .Some(z) && (m.flaw == .DenialIsFailure && z.status == 401 || m.flaw == .BusyIsFailure && z.status == 409 && z.sqlstate == "55006")
+    let next: client.Next = if passed_on && e is .Some(z) { .Failed { error: z.clone() } } else { c.hear(x) }
     w.maybe = c.maybe
     w.tries = c.tries.to_u8()
-    let over: Option<client.Error> = match next {
+    match next {
         .Again { .. } => { w.send(); return }
-        .Done => { w.word = if w.commit { .Committed } else { .RolledBack }; .None }
+        .Done => { w.word = if w.commit { .Committed } else { .RolledBack } }
         .Failed { error } => {
             w.word = if error.sqlstate == "08007" || error.sqlstate == "08006" { .Unknown } else if error.sqlstate.starts_with("55") { .Later } else if !w.sends && error.status == 409 { .TooLate } else { .Failed }
-            .Some(error.clone())
         }
     }
     let t: client.Transaction = w.known()
-    t.closed(c, over)
+    t.closed(c)
     w.keep(t)
     w.closing = false
     w.commit = false
@@ -297,10 +308,12 @@ impl verify.Model<Journey, Happening> for Trip {
         if w.work == .Claimed { for ok in [true, false] { out.push(.InsertRuns { ok: ok }) } }
         if w.work is .Ran { .. } || w.work == .Claimed && !w.alive { for told in [true, false] { out.push(.InsertEnds { told: told }) } }
         if w.insert == .Sent { out.push(.InsertGivenUp) }
+        if w.other { out.push(.OtherArrives) }
+        if w.work == .Other { out.push(.OtherEnds) }
         if w.open && !w.closing && w.insert != .Sent && w.calls < m.calls { for c in [true, false] { out.push(.End { commit: c }) } }
         for i in 0u8..w.pleas.len().to_u8() {
             match w.pleas[i.to_u64()].at {
-                .Flying => { out.push(.PleaVanishes { i: i }); for told in [true, false] { out.push(.PleaArrives { i: i, told: told }) } }
+                .Flying => { out.push(.PleaVanishes { i: i }); for told in [true, false] { out.push(.PleaArrives { i: i, told: told }); if w.denial { out.push(.PleaDenied { i: i, told: told }) } } }
                 .Waiting => for told in [true, false] { out.push(.PleaLooks { i: i, told: told }); out.push(.PleaTimesOut { i: i, told: told }) },
                 .Calling => {}
             }
@@ -352,6 +365,21 @@ impl verify.Model<Journey, Happening> for Trip {
                 }
                 if told && w.insert == .Sent { w.inserted(if fine { .None } else { .Some(error_of(if ran { fault(400, "42000", "failed") } else { engine_lost() })) }, m) }
             }
+            .OtherArrives => {
+                w.other = false
+                let t: Transactions = w.registry()
+                let got: Result<Seat, Fault> = try t.claim(TX, 0)
+                w.note(t)
+                if got is .Ok(_) && w.lives() { w.work = .Other }
+            }
+            .OtherEnds => {
+                w.work = .None
+                if w.lives() {
+                    let t: Transactions = w.registry()
+                    t.rest(TX, 0)
+                    w.note(t)
+                }
+            }
             .InsertGivenUp => w.inserted(.Some(lost_answer()), m),
             .End { commit } => {
                 let c: client.Closing = w.known().close(commit)
@@ -366,6 +394,10 @@ impl verify.Model<Journey, Happening> for Trip {
             }
             .PleaVanishes { i } => w.drop_plea(i.to_u64()),
             .PleaArrives { i, told } => w.finish(i.to_u64(), told, m),
+            .PleaDenied { i, told } => {
+                w.denial = false
+                w.answer(i.to_u64(), .Some(fault(401, "28000", "token has expired")), told, m)
+            }
             .PleaLooks { i, told } => {
                 if w.stage == .Ending { return .None }
                 w.finish(i.to_u64(), told, m)
@@ -425,7 +457,7 @@ impl verify.Model<Journey, Happening> for Trip {
         match w.word {
             .Committed => if !w.made || (w.rows > 0) != (w.insert == .Fine) { broken.push(wrong("false-success")) },
             .RolledBack => if w.made { broken.push(wrong("false-success")) },
-            .Failed => if w.made { broken.push(wrong("false-failure")) },
+            .Failed | .Later => if w.made { broken.push(wrong("false-failure")) },
             .TooLate => if !w.made { broken.push(wrong("false-success")) },
             _ => {}
         }
@@ -453,5 +485,7 @@ test "the properties catch planted bugs in transactions" {
         blundered(.Swallow, "a rollback after a commit"),
         blundered(.ForgetEarlier, "an earlier commit is forgotten"),
         blundered(.CrashIsFailure, "a crash during the commit is a failure"),
+        blundered(.DenialIsFailure, "a denial after a lost commit is a failure"),
+        blundered(.BusyIsFailure, "a statement that runs after a lost commit is a failure"),
     ])
 }
