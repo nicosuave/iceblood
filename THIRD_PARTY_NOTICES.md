@@ -16,8 +16,8 @@ Vendored from v0.0.19 and modified: `pkg/arrow`, `pkg/bitmap`, `pkg/lz4`, `pkg/p
 
 Every build is linked with Blood's runtime and standard library (`std`) and with its packages `brotli`, `jsonrpc`, `proto` and `xml`, the
 notebook also with `abi`, `ansi`, `color`, `gpu`, `html`, `md`, `motion` and `ui`. They are fetched, not vendored, in the version that
-[`workspace.blood`](workspace.blood) names, v0.0.25. These parts of them derive from other projects, as Blood's
-[own notices](https://github.com/anomalyco/blood/blob/v0.0.25/THIRD-PARTY-NOTICES.md) say:
+[`workspace.blood`](workspace.blood) names, v0.0.30. These parts of them derive from other projects, as Blood's
+[own notices](https://github.com/anomalyco/blood/blob/v0.0.30/THIRD-PARTY-NOTICES.md) say:
 
 | In Blood | Derived from | Copyright | License |
 | --- | --- | --- | --- |
@@ -25,8 +25,8 @@ notebook also with `abi`, `ansi`, `color`, `gpu`, `html`, `md`, `motion` and `ui
 | `std/compress/deflate/encode/mid.blood` | [libdeflate](https://github.com/ebiggers/libdeflate)'s lazy match search | Copyright 2016 Eric Biggers. Copyright 2024 Google LLC | [MIT](#mit-license) |
 | `std/text/f32.blood`, `f64.blood` | [Żmij](https://github.com/vitaut/zmij) | Copyright (c) 2025 Victor Zverovich | [MIT](#mit-license) |
 | `std/text/f32.blood`, `f64.blood` | [Dragonbox](https://github.com/jk-jeon/dragonbox) | Copyright 2020-2025 Junekey Jeon | [Boost 1.0](#boost-software-license) |
-| `std/math/special.blood`, `exp.blood` | [FDLIBM](https://www.netlib.org/fdlibm/) | Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. | [FDLIBM](#fdlibm-license) |
-| `std/unicode.blood`, `std/url/idna/data.blood` | Unicode Character Database | Copyright © 1991-2026 Unicode, Inc. | [Unicode V3](#unicode-license-v3) |
+| `std/math/special.blood`, `exp.blood`, `trig.blood`, `atan.blood` | [FDLIBM](https://www.netlib.org/fdlibm/) | Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved. | [FDLIBM](#fdlibm-license) |
+| `std/unicode.blood`, `std/text/norm_data.blood`, `std/url/idna/data.blood` | Unicode Character Database | Copyright © 1991-2026 Unicode, Inc. | [Unicode V3](#unicode-license-v3) |
 | `pkg/brotli` | [Brotli](https://github.com/google/brotli)'s static dictionary | Copyright (c) the Brotli Authors | [MIT](#mit-license) |
 | `compiler/llvm/runtime/wasm_math.blood`, only in WebAssembly | [musl](https://musl.libc.org/)'s `fmaf.c`, `fmod.c` | Copyright © 2005-2020 Rich Felker, et al. | [MIT](#mit-license) |
 | `pkg/ui/tokens/kitty.blood`, only in the notebook | [Ghostty](https://github.com/ghostty-org/ghostty) | Copyright (c) Mitchell Hashimoto and Ghostty contributors | [MIT](#mit-license) |
@@ -245,6 +245,17 @@ Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 Developed at SunPro, a Sun Microsystems, Inc. business.
 Permission to use, copy, modify, and distribute this software
 is freely granted, provided that this notice is preserved.
+```
+
+`s_atan.c`, `e_asin.c`, `e_acos.c` and `e_rem_pio2.c`, in `std/math/trig.blood` and `atan.blood`, carry the same notice with
+"Developed at SunSoft, a Sun Microsystems, Inc. business." `k_tan.c`, in `trig.blood`:
+
+```
+Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
 ```
 
 ### RE2 license
