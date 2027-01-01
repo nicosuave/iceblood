@@ -512,6 +512,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/results` | Query result to Arrow record-batch conversion |
 | `pkg/desk` | Results that the engine keeps for the notebook's window: blocks of rows as Arrow, arrangements, queries, copies |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
+| `pkg/arrow_c` | Shared Apache Arrow C Data Interface importer used by `pkg/adbc` and `pkg/adbc_host` |
 | `pkg/zstd` | Zstandard decompression of Parquet pages, adapted from Blood's `std.compress.zstd` |
 | `pkg/client` | Parallel HTTP Arrow stream client |
 | `pkg/sqlwire` | JSON messages of the [HTTP protocol](protocol.md), shared by client, front process, and engines |

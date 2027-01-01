@@ -170,7 +170,7 @@ With a process of its own:
 
 - `ATTACH` and `USE` cannot be run through the driver; attach catalogs in `init.sql` (`adbc.iceblood.init`) or environment variables.
 - Statements on a connection do not share session state: `SET`, `SET VARIABLE`, `CREATE MACRO`, `PREPARE`, and temporary tables are refused by the engine (set variables and macros in `init.sql` instead).
-- Each local `AdbcDatabase` starts and owns its own engine process and cache, so share one database across connections rather than opening a database per query. If the local engine exits unexpectedly, statements fail with SQLSTATE `08006` without restarting it.
+- Each local `AdbcDatabase` starts and owns its own engine process and cache, so share one database across connections rather than opening a database per query. If the local engine exits unexpectedly, statements fail with SQLSTATE `08006` without restarting it, or with `08007` if they may have changed something before.
 
 ## Inside
 

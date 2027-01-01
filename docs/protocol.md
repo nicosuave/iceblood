@@ -96,13 +96,14 @@ curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
 - **Ownership**: The id has 128 random bits, and the server never repeats it in errors, logs or traces. With [`--auth-config`](authentication.md), it works only for the caller who began the transaction; others get 404.
 - **Concurrency**: One statement at a time per transaction; a second one gets 409 `55006`. Transactions beyond
   `--transactions` wait up to 10 seconds for a slot, then get 503 `53300`.
-- **Idle timeout**: 60 seconds when another client waits for a slot, 10 minutes otherwise. Afterwards requests get 409 `25P03`.
+- **Idle timeout**: 60 seconds when another client waits for a slot, 10 minutes otherwise, from the end of the last request. A transaction isn't idle while the body of an upload part arrives. Afterwards requests get 409 `25P03`.
 - **Maximum duration**: `--transaction-timeout`, 1 hour by default. Afterwards statements and commit get 409 `25P04`, also in an active
   transaction.
 - **Engine loss**: The transaction is pinned to one engine process. If that crashes, or is terminated because a cancelled
   statement didn't stop, the transaction is aborted (409 `25P02`). Data files it had written stay until `remove_orphan_files`.
 - **Commit**: Not cancelled by a client disconnect. The outcome is kept for 10 minutes (4,096 outcomes, commits longest), so commit and
   rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome, also if the first one was answered with 503 `55006`.
+  So has one that gets 401, 403, 429 or `55006`: that answer was given without looking at what the first request did.
   Commit of an aborted transaction returns why it was aborted, and rollback of one succeeds. Rollback of a committed transaction gets 409 `25P01`. A failed commit, such as a write conflict (`40001`), aborts the transaction.
 - **Unknown outcome**: 502 `08007` means that the engine or the catalog's answer was lost during the commit. Check the tables before
   running the transaction again.
@@ -214,7 +215,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 409 | `25P01` | The transaction was already committed or rolled back |
 | 409 | `25P02`, `25P03`, `25P04` | The transaction was aborted: engine loss, idle timeout, maximum duration |
 | 409 | `55006` | Another statement of the transaction is running, or its commit or rollback |
-| 409 | `40001` | A write conflict that retries did not resolve |
+| 409 | `40001` | A write conflict that retries did not resolve, or a local file was replaced while the statement read it |
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
 | 413 | `54000` | The result is larger than `--max-result`, or an upload exceeds `--max-upload-bytes`, 16 names, or 100,000 parts in a transaction |
