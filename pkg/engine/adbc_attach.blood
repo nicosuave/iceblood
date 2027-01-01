@@ -1,0 +1,367 @@
+/// Attaching external databases through ADBC drivers (`TYPE adbc`, read-only) and `TYPE adbc` secrets.
+namespace engine
+
+/// Startup metadata returned by `iceblood adbc-child`.
+@derive(Eq, Show)
+priv struct AdbcChildInfo {
+    priv port: u16 = 0,
+    priv vendor: str = "",
+    priv vendor_version: str = "",
+    priv driver: str = "",
+    priv driver_version: str = "",
+    priv catalog: str = "",
+    priv schema: str = "",
+}
+
+/// Live state and configuration of an attached ADBC database.
+/// Options and secret values never appear in `Show`, argv, logs, EXPLAIN, traces, or catalog views.
+priv struct AdbcMount {
+    /// Driver name or shared library path (`DRIVER`).
+    priv driver: str,
+    /// Optional driver entrypoint symbol (`ENTRYPOINT`).
+    priv entrypoint: str = "",
+    /// Extra manifest search paths (normally empty).
+    priv paths: Vec<str> = [],
+    /// Key-value options sent to the child on stdin (includes `uri` when non-empty).
+    priv options: Vec<(str, str)> = [],
+    /// Secret option values and URI passwords to scrub (`***`) from driver errors, longest first.
+    priv secrets: Vec<str> = [],
+    /// Program path used to launch `adbc-child` (empty => `std.sys.Process.self_path()`).
+    priv program: str = "",
+    /// `std.hot` handle for [[AdbcSlot]] (0 when not running).
+    priv child_slot: u64 = 0,
+    /// `std.hot` handle for [[exec.ServerSlot]] HTTP pool (0 before first request).
+    priv http_slot: u64 = 0,
+    /// Loopback HTTP client configuration (`http://127.0.0.1:<port>` + bearer token).
+    priv config: client.Config,
+    /// Vendor, driver, and initial catalog/schema reported by the child.
+    priv info: AdbcChildInfo = AdbcChildInfo {},
+    /// Whether `DEFAULT_SCHEMA` was explicitly given in `ATTACH`.
+    priv explicit_schema: bool = false,
+}
+
+priv fn mount_is_adbc(m: Mount) -> bool { m.target is .Adbc(_) }
+
+priv fn mount_adbc(m: Mount) -> Option<AdbcMount> {
+    if m.target is .Adbc(a) { .Some(a.clone()) } else { .None }
+}
+
+/// Resolves one `(key, value)` pair from a `MAP { ... }` setting, expanding `getenv(...)` when set.
+priv fn map_pair_value(s: sql.Setting, idx: u64) -> str needs { std.sys.Env } fails { sql.SyntaxError } {
+    let raw: str = s.pairs[idx].1.clone()
+    let is_env: bool = idx < s.pair_envs.len() && s.pair_envs[idx]
+    if !is_env { return move raw }
+    std.sys.Env.var(raw) ?? fail sql.SyntaxError {
+        at: s.at,
+        what: if raw.len() < 64 && raw == std.text.upper(raw) { "the variable $raw isn't set" } else { "the variable that getenv() names isn't set" },
+    }
+}
+
+/// Resolves all key-value pairs of an `OPTIONS MAP { ... }` setting.
+priv fn resolve_map_options(s: sql.Setting, text: str) -> Vec<(str, str)> needs { std.sys.Env } fails { Error } {
+    if s.pairs.len() == 0 && s.value.len() > 0 {
+        fail syntax_error(text, s.at, "OPTIONS takes a map, such as OPTIONS MAP {'key': 'value'}")
+    }
+    let out: Vec<(str, str)> = []
+    for i in 0..s.pairs.len() {
+        let v: str = map_pair_value(s, i) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+        out.push((s.pairs[i].0.clone(), move v))
+    }
+    out
+}
+
+/// Validates `CREATE SECRET ... (TYPE adbc, OPTIONS MAP { ... })`.
+priv fn check_adbc_secret(lake: Lake, settings: Vec<sql.Setting>, text: str) needs { std.sys.Env } fails { Error } {
+    if !lake.follows {
+        fail said("a server's secrets are set up in its own init.sql, not by its clients")
+    }
+    if !lake.lockdown.external_access {
+        fail said("External access is disabled: cannot create a secret of TYPE adbc")
+    }
+    for s in settings {
+        match s.name {
+            "type" | "provider" => {}
+            "options" => {
+                let _ = resolve_map_options(s, text)?
+            }
+            _ => fail syntax_error(text, s.at, "a secret of TYPE adbc has OPTIONS"),
+        }
+    }
+}
+
+/// Extracts resolved `(key, value)` pairs from a stored `TYPE adbc` secret.
+priv fn adbc_secret_options(sec: Secret, text: str, at: u64) -> Vec<(str, str)> needs { std.sys.Env } fails { Error } {
+    let out: Vec<(str, str)> = []
+    for s in sec.settings {
+        if s.name != "options" { continue }
+        for i in 0..s.pairs.len() {
+            let v: str = map_pair_value(s, i) catch { sql.SyntaxError { what, .. } => fail syntax_error(text, at, what) }
+            out.push((s.pairs[i].0.clone(), move v))
+        }
+    }
+    out
+}
+
+/// Whether `driver` looks like a local filesystem path rather than a bare driver/manifest name.
+priv fn looks_like_driver_path(driver: str) -> bool {
+    if driver.contains("/") || driver.contains("\\") || starts_at_home(driver) { return true }
+    let low: str = std.text.lower(driver)
+    low.ends_with(".so") || low.ends_with(".dylib") || low.ends_with(".dll")
+}
+
+/// Whether an option key likely carries a secret value when specified directly on `ATTACH`.
+priv fn is_secret_option_key(key: str) -> bool {
+    let low: str = std.text.lower(key)
+    low.contains("pass") || low.contains("secret") || low.contains("token") || low.contains("auth")
+        || low.contains("key") || low.contains("cred") || low.contains("pwd") || low.contains("jwt")
+        || low.contains("bearer") || low.contains("cookie") || low.contains("header") || low.contains("signature")
+}
+
+/// Extracts password substrings (both raw and percent-decoded) from a URI (`scheme://user:PASS@host`)
+/// or libpq key-value connection string (`password=PASS` / `password='PASS'`).
+priv fn extract_uri_secrets(uri: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (try uri.find("://")) is .Ok(scheme_end) {
+        let rest: str = uri[scheme_end + 3..uri.len()].clone()
+        let slash: u64 = rest.find("/") ?? rest.len()
+        let query: u64 = rest.find("?") ?? rest.len()
+        let auth_end: u64 = std.num.min(slash, query)
+        let auth: str = rest[0..auth_end].clone()
+        if (try auth.rfind("@")) is .Ok(at_pos) {
+            let userinfo: str = auth[0..at_pos].clone()
+            if (try userinfo.find(":")) is .Ok(colon) {
+                let raw_pw: str = userinfo[colon + 1..userinfo.len()].clone()
+                if raw_pw.len() > 0 {
+                    out.push(raw_pw.clone())
+                    let dec: str = objstore.decode_part(raw_pw)
+                    if dec.len() > 0 && dec != raw_pw { out.push(move dec) }
+                }
+            }
+        }
+    }
+    // Query parameters like `?password=...` or `&token=...`
+    if (try uri.find("?")) is .Ok(qpos) {
+        let qstr: str = uri[qpos + 1..uri.len()].clone()
+        for part in qstr.split("&") {
+            if (try part.find("=")) is .Ok(eq) {
+                let k: str = part[0..eq].clone()
+                let v: str = part[eq + 1..part.len()].clone()
+                if v.len() > 0 && is_secret_option_key(k) {
+                    out.push(v.clone())
+                    let dec: str = objstore.decode_part(v)
+                    if dec.len() > 0 && dec != v { out.push(move dec) }
+                }
+            }
+        }
+    }
+    // libpq-style `password=val` or `password='val'`
+    let low: str = std.text.lower(uri)
+    let search_from: u64 = 0
+    while search_from < low.len() {
+        let tail: str = low[search_from..low.len()].clone()
+        let .Ok(rel) = try tail.find("password=") else { break }
+        let start: u64 = search_from + rel + "password=".len()
+        if start >= uri.len() { break }
+        let end: u64 = start
+        if uri.byte(start) == '\'' {
+            let val_start: u64 = start + 1
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let i: u64 = val_start
+            while i < uri.len() {
+                if uri.byte(i) == '\\' && i + 1 < uri.len() {
+                    buf.push_byte(uri.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                if uri.byte(i) == '\'' {
+                    i += 1
+                    break
+                }
+                buf.push_byte(uri.byte(i))
+                i += 1
+            }
+            end = i
+            let raw_q: str = uri[val_start..if i > val_start { i - 1 } else { val_start }].clone()
+            if raw_q.len() > 0 { out.push(move raw_q) }
+            let unesc: str = buf.to_str() ?? ""
+            if unesc.len() > 0 { out.push(move unesc) }
+        } else {
+            while end < uri.len() && uri.byte(end) > ' ' { end += 1 }
+            let raw_v: str = uri[start..end].clone()
+            if raw_v.len() > 0 { out.push(move raw_v) }
+        }
+        search_from = end
+    }
+    out
+}
+
+/// Builds a deduplicated list of secret strings sorted by descending length for redaction.
+priv fn build_secret_list(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in raw {
+        if s.len() > 0 && !out.contains(s) { out.push(s.clone()) }
+    }
+    out.sort_by { (a: str, b: str) -> Ordering => {
+        if a.len() > b.len() { .Less }
+        else if a.len() < b.len() { .Greater }
+        else { a.cmp(b) }
+    } }
+    out
+}
+
+/// Replaces every secret value in `text` with `***` (longest secrets first).
+priv fn redact_secrets(text: str, secrets: [str]) -> str {
+    if secrets.len() == 0 || text.len() == 0 { return text.clone() }
+    let out: str = text.clone()
+    for s in secrets {
+        if s.len() > 0 && out.contains(s) {
+            out = out.replace(s, "***")
+        }
+    }
+    out
+}
+
+/// Sets or updates key `k` in `opts` in-place while preserving insertion order.
+priv fn put_option(mut opts: Vec<(str, str)>, k: str, v: str) {
+    for i in 0..opts.len() {
+        if opts[i].0 == k {
+            opts[i].1 = v.clone()
+            return
+        }
+    }
+    opts.push((k.clone(), v.clone()))
+}
+
+/// Parses `ATTACH '...' AS name (TYPE adbc, DRIVER '...', ...)` into an unstarted [[Mount]], or `.None` for other types.
+priv fn adbc_mount_of(lake: Lake, raw_place: str, name: str, settings: Vec<sql.Setting>, at: u64, text: str) -> Option<Mount> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let is_adbc: bool = false
+    for s in settings {
+        if s.name != "type" { continue }
+        let v: str = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+        if std.text.lower(v) == "adbc" { is_adbc = true }
+    }
+    if !is_adbc { return .None }
+    if std.os.target() is .Wasm { fail .Unsupported { what: "attaching an ADBC database in WebAssembly" } }
+    if !lake.follows {
+        fail said("a server's databases are set up in its own init.sql, not by its clients")
+    }
+    if !lake.lockdown.external_access {
+        fail said("External access is disabled: cannot attach a database of TYPE adbc")
+    }
+    if name.len() == 0 { fail syntax_error(text, at, "give the database a name: ATTACH '...' AS name (TYPE adbc, DRIVER '...')") }
+
+    let driver: str = ""
+    let driver_at: u64 = at
+    let entrypoint: str = ""
+    let secret_opt: Option<(str, u64)> = .None
+    let explicit_opts: Vec<(str, str)> = []
+    let space: Vec<str> = []
+    let explicit_schema: bool = false
+
+    for s in settings {
+        match s.name {
+            "type" => {}
+            "driver" => {
+                if s.pairs.len() > 0 { fail syntax_error(text, s.at, "DRIVER takes a text value") }
+                driver = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+                driver_at = s.at
+            }
+            "entrypoint" => {
+                if s.pairs.len() > 0 { fail syntax_error(text, s.at, "ENTRYPOINT takes a text value") }
+                entrypoint = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+            }
+            "secret" => {
+                if s.pairs.len() > 0 { fail syntax_error(text, s.at, "SECRET takes a secret name") }
+                let sv: str = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+                secret_opt = .Some((move sv, s.at))
+            }
+            "options" => {
+                for (k, v) in resolve_map_options(s, text)? {
+                    put_option(mut explicit_opts, k, v)
+                }
+            }
+            "default_schema" => {
+                if s.pairs.len() > 0 { fail syntax_error(text, s.at, "DEFAULT_SCHEMA takes a text value") }
+                let v: str = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+                if v.len() == 0 { fail syntax_error(text, s.at, "DEFAULT_SCHEMA can't be empty") }
+                space = v.split(".")
+                explicit_schema = true
+            }
+            "read_only" => {
+                if s.pairs.len() > 0 { fail syntax_error(text, s.at, "READ_ONLY takes true or false") }
+                let v: str = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+                let on: bool = is_true(v, s.at) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+                if !on { fail syntax_error(text, s.at, "tables of TYPE adbc can only be read") }
+            }
+            "read_write" => {
+                if s.pairs.len() > 0 { fail syntax_error(text, s.at, "READ_WRITE takes true or false") }
+                let v: str = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+                let on: bool = is_true(v, s.at) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+                if on { fail syntax_error(text, s.at, "tables of TYPE adbc can only be read") }
+            }
+            _ => fail syntax_error(text, s.at, "ATTACH of TYPE adbc has no setting ${s.name}"),
+        }
+    }
+
+    if driver.len() == 0 {
+        fail syntax_error(text, driver_at, "ATTACH of TYPE adbc requires DRIVER '...'")
+    }
+    if looks_like_driver_path(driver) {
+        driver = lake.lockdown.at_home(driver)
+        check_external_path(lake, driver)?
+    }
+
+    // Merge options: SECRET first, then explicit OPTIONS, then ATTACH place as `uri` if non-empty.
+    let merged: Vec<(str, str)> = []
+    let raw_secrets: Vec<str> = []
+
+    if secret_opt is .Some((sname, sat)) {
+        let .Some(i) = lake.secret_called(sname) else { fail syntax_error(text, sat, "there is no secret called $sname") }
+        if lake.secrets[i].kind != "adbc" { fail syntax_error(text, sat, "a database of TYPE adbc needs a secret of TYPE adbc") }
+        for (k, v) in adbc_secret_options(lake.secrets[i], text, sat)? {
+            put_option(mut merged, k, v)
+            if v.len() > 0 { raw_secrets.push(v.clone()) }
+            if std.text.eq_ignore_ascii_case(k, "uri") {
+                for s in extract_uri_secrets(v) { raw_secrets.push(s.clone()) }
+            }
+        }
+    }
+
+    for (k, v) in explicit_opts {
+        put_option(mut merged, k, v)
+        if v.len() > 0 && is_secret_option_key(k) { raw_secrets.push(v.clone()) }
+        if std.text.eq_ignore_ascii_case(k, "uri") {
+            for s in extract_uri_secrets(v) { raw_secrets.push(s.clone()) }
+        }
+    }
+
+    if raw_place.len() > 0 {
+        let place: str = if starts_at_home(raw_place) { lake.lockdown.at_home(raw_place) } else { raw_place.clone() }
+        if !place.contains("://") && place != ":memory:" {
+            check_disabled_fs(lake, place)?
+        }
+        put_option(mut merged, "uri", place)
+        for s in extract_uri_secrets(place) { raw_secrets.push(s.clone()) }
+    }
+
+    let am = AdbcMount {
+        driver: move driver,
+        entrypoint: move entrypoint,
+        paths: [],
+        options: move merged,
+        secrets: build_secret_list(raw_secrets),
+        program: lake.adbc_program.clone(),
+        child_slot: 0,
+        http_slot: 0,
+        config: client.Config { url: "", token: "" },
+        info: AdbcChildInfo {},
+        explicit_schema: explicit_schema,
+    }
+    .Some(Mount {
+        name: name.clone(),
+        typ: "adbc",
+        target: .Adbc(move am),
+        space: move space,
+        read_only: true,
+    })
+}

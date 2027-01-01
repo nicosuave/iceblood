@@ -1,0 +1,221 @@
+/// Unit tests for ADBC vendor dialects, conservative predicate pushdown, dynamic join-key rules,
+/// layout classification, case-insensitive resolution, and secret redaction.
+namespace engine
+
+test "dialect_for_vendor maps all 14 known vendors and falls back for unknown" {
+    let cases: Vec<(str, str, bool)> = [
+        ("PostgreSQL", "PostgreSQL", true),
+        ("postgresql 17.2", "PostgreSQL", true),
+        ("CockroachDB", "PostgreSQL", true),
+        ("DuckDB", "DuckDB", true),
+        ("iceblood", "iceblood", true),
+        ("SQLite", "SQLite", true),
+        ("sqlite3", "SQLite", true),
+        ("MySQL", "MySQL", false),
+        ("MariaDB", "MariaDB", false),
+        ("Microsoft SQL Server", "SQL Server", false),
+        ("Oracle", "Oracle", false),
+        ("Snowflake", "Snowflake", false),
+        ("BigQuery", "BigQuery", false),
+        ("Databricks", "Databricks", false),
+        ("Spark SQL", "Spark", false),
+        ("ClickHouse", "ClickHouse", false),
+        ("Trino", "Trino", false),
+        ("Presto", "Trino", false),
+        ("", "Unknown", true),
+        ("MysteryDB 9.0", "Unknown", true),
+    ]
+    for (raw, want_name, want_tested) in cases {
+        let d: Dialect = dialect_for_vendor(raw)
+        assert d.name == want_name
+        assert d.tested == want_tested
+    }
+}
+
+test "dialect identifier quoting, text escaping, and LIMIT syntax" {
+    let pg: Dialect = dialect_for_vendor("PostgreSQL")
+    let mysql: Dialect = dialect_for_vendor("MySQL")
+    let mssql: Dialect = dialect_for_vendor("SQL Server")
+    let oracle: Dialect = dialect_for_vendor("Oracle")
+    let unk: Dialect = dialect_for_vendor("MysteryDB")
+
+    // Quoting styles and embedded delimiter doubling
+    assert dialect_quote_ident(pg, "a\"b") == .Some("\"a\"\"b\"")
+    assert dialect_quote_ident(mysql, "a`b") == .Some("`a``b`")
+    assert dialect_quote_ident(mssql, "a]b") == .Some("[a]]b]")
+    assert dialect_quote_ident(pg, "") == .None
+    assert dialect_quote_path(pg, ["public", "orders"]) == .Some("\"public\".\"orders\"")
+    assert dialect_quote_path(mysql, ["shop", "orders"]) == .Some("`shop`.`orders`")
+    assert dialect_quote_path(mssql, ["dbo", "orders"]) == .Some("[dbo].[orders]")
+
+    // Backslash escaping: allowed on PG/MSSQL, rejected on MySQL/Snowflake/Unknown
+    assert dialect_quote_text(pg, "a\\b'c") == .Some("'a\\b''c'")
+    assert dialect_quote_text(mssql, "a\\b") == .Some("'a\\b'")
+    assert dialect_quote_text(mysql, "a\\b") == .None
+    assert dialect_quote_text(mysql, "plain'text") == .Some("'plain''text'")
+    assert dialect_quote_text(unk, "a\\b") == .None
+
+    // LIMIT forms
+    assert format_adbc_select(pg, ["\"a\""], "\"t\"", ["(\"a\" > 1)"], .Some(10)) == "SELECT \"a\" FROM \"t\" WHERE (\"a\" > 1) LIMIT 10"
+    assert format_adbc_select(mssql, ["[a]"], "[t]", [], .Some(10)) == "SELECT TOP (10) [a] FROM [t]"
+    assert format_adbc_select(oracle, ["\"a\""], "\"t\"", [], .Some(10)) == "SELECT \"a\" FROM \"t\" FETCH FIRST 10 ROWS ONLY"
+    assert format_adbc_select(unk, ["\"a\""], "\"t\"", [], .Some(10)) == "SELECT \"a\" FROM \"t\""
+}
+
+priv fn make_test_adbc_table(vendor: str, cols: Vec<(str, exec.Type, bool, str)>) -> (RemoteTable, AdbcTableMeta, Vec<(u64, u64)>) {
+    let types: Vec<exec.Type> = []
+    let said: Vec<str> = []
+    let col_names: Vec<str> = []
+    let converted: Vec<bool> = []
+    let sources: Vec<str> = []
+    let map: Vec<(u64, u64)> = []
+    for i in 0..cols.len() {
+        col_names.push(cols[i].0.clone())
+        types.push(cols[i].1)
+        said.push(cols[i].1.name())
+        converted.push(cols[i].2)
+        sources.push(cols[i].3.clone())
+        map.push((i, i))
+    }
+    let meta = AdbcTableMeta {
+        vendor: vendor.clone(),
+        sql_path: "\"t\"",
+        col_names: move col_names,
+        converted: move converted,
+        source_types: move sources,
+        raw_sql: .None,
+    }
+    let rt = RemoteTable {
+        mount: "ext",
+        path: ["t"],
+        types: move types,
+        said: move said,
+        shapes: [],
+        enums: [],
+        estimated_rows: .None,
+        adbc: .Some(meta.clone()),
+    }
+    (move rt, move meta, move map)
+}
+
+test "adbc_filter_to_sql enforces dialect, NaN, timestamp, converted, Oracle DATE, SQLite, and unknown-vendor rules" {
+    let cols: Vec<(str, exec.Type, bool, str)> = [
+        ("id", .Whole(.I32), false, "int4"),          // 0
+        ("big", .Int, false, "int8"),                  // 1
+        ("x", .Double, false, "float8"),               // 2
+        ("s", .Text, false, "varchar"),                // 3
+        ("s_raw", .Text, false, ""),                   // 4
+        ("d", .Date, false, "date"),                   // 5
+        ("ts", .Timestamp, false, "timestamp"),        // 6
+        ("tstz", .TimestampTz, false, "timestamptz"),  // 7
+        ("b", .Bool, false, "bool"),                   // 8
+        ("conv", .Text, true, "custom"),               // 9
+    ]
+
+    // PostgreSQL
+    let (rt_pg, am_pg, id_map) = make_test_adbc_table("PostgreSQL", cols.clone())
+    let pg: Dialect = dialect_for_vendor("PostgreSQL")
+    // Int32 in bounds vs out of bounds (prevents PG integer overflow)
+    let ok_i32 = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(0, .Int), exec.Ex { op: .Const, typ: .Int, v: 42 }] }
+    let big_i32 = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(0, .Int), exec.Ex { op: .Const, typ: .Int, v: 3_000_000_000 }] }
+    let min_i64 = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(1, .Int), exec.Ex { op: .Const, typ: .Int, v: std.i64.MIN }] }
+    assert adbc_filter_to_sql(pg, rt_pg, am_pg, id_map, [ok_i32.clone(), big_i32, min_i64]) == ["(\"id\" = 42)"]
+
+    // Float on PG (nan_is_largest = true): > and <= push, = and NaN do NOT push
+    let f_gt = exec.Ex { op: .Less, typ: .Bool, args: [exec.Ex { op: .Const, typ: .Double, v: (1.5f64).to_bits().to_i64() }, exec.Ex.col(2, .Double)] }
+    let f_eq = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(2, .Double), exec.Ex { op: .Const, typ: .Double, v: (1.5f64).to_bits().to_i64() }] }
+    let f_nan = exec.Ex { op: .Less, typ: .Bool, args: [exec.Ex.col(2, .Double), exec.Ex { op: .Const, typ: .Double, v: (0.0f64 / 0.0f64).to_bits().to_i64() }] }
+    assert adbc_filter_to_sql(pg, rt_pg, am_pg, id_map, [f_gt.clone(), f_eq, f_nan]) == ["(\"x\" > 1.5)"]
+
+    // Float on SQLite (nan_is_largest = false): standalone > refused, bounded >= AND <= pushed!
+    let (rt_sq, am_sq, _) = make_test_adbc_table("SQLite", cols.clone())
+    let sq: Dialect = dialect_for_vendor("SQLite")
+    assert adbc_filter_to_sql(sq, rt_sq, am_sq, id_map, [f_gt.clone()]) == []
+    let f_le = exec.Ex { op: .LessEq, typ: .Bool, args: [exec.Ex.col(2, .Double), exec.Ex { op: .Const, typ: .Double, v: (9.5f64).to_bits().to_i64() }] }
+    assert adbc_filter_to_sql(sq, rt_sq, am_sq, id_map, [f_gt.clone(), f_le]) == ["(\"x\" > 1.5)", "(\"x\" <= 9.5)"]
+
+    // Text: = pushes, < and <> NEVER push; SQLite dynamic typing rejects numeric literal on untyped column
+    let s_eq_num = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(4, .Text), exec.Ex { op: .Const, typ: .Text, s: "42" }] }
+    let s_eq_word = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(4, .Text), exec.Ex { op: .Const, typ: .Text, s: "alice" }] }
+    let s_eq_typed = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(3, .Text), exec.Ex { op: .Const, typ: .Text, s: "42" }] }
+    let s_lt = exec.Ex { op: .Less, typ: .Bool, args: [exec.Ex.col(3, .Text), exec.Ex { op: .Const, typ: .Text, s: "z" }] }
+    assert adbc_filter_to_sql(sq, rt_sq, am_sq, id_map, [s_eq_num, s_eq_word, s_eq_typed, s_lt]) == ["(\"s_raw\" = 'alice')", "(\"s\" = '42')"]
+
+    // Converted column: NEVER pushed (not even IS NULL)
+    let conv_null = exec.Ex { op: .IsNull, typ: .Bool, args: [exec.Ex.col(9, .Text)] }
+    let conv_eq = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(9, .Text), exec.Ex { op: .Const, typ: .Text, s: "a" }] }
+    assert adbc_filter_to_sql(pg, rt_pg, am_pg, id_map, [conv_null, conv_eq]) == []
+
+    // Timestamp microsecond widening & infinity rejection
+    let ts_eq = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(6, .Timestamp), exec.Ex { op: .Const, typ: .Timestamp, v: 0 }] }
+    let ts_inf = exec.Ex { op: .Less, typ: .Bool, args: [exec.Ex.col(6, .Timestamp), exec.Ex { op: .Const, typ: .Timestamp, v: exec.FAR }] }
+    let tstz_le = exec.Ex { op: .LessEq, typ: .Bool, args: [exec.Ex.col(7, .TimestampTz), exec.Ex { op: .Const, typ: .TimestampTz, v: 0 }] }
+    let ts_res: Vec<str> = adbc_filter_to_sql(pg, rt_pg, am_pg, id_map, [ts_eq, ts_inf, tstz_le])
+    assert ts_res.len() == 2
+    assert ts_res[0] == "(\"ts\" >= TIMESTAMP '1970-01-01 00:00:00' AND \"ts\" < TIMESTAMP '1970-01-01 00:00:00.000001')"
+    assert ts_res[1] == "(\"tstz\" < TIMESTAMP WITH TIME ZONE '1970-01-01 00:00:00.000001+00:00')"
+
+    // Oracle DATE refused, Oracle IN chunking at 1000
+    let (rt_ora, am_ora, _) = make_test_adbc_table("Oracle", cols.clone())
+    let ora: Dialect = dialect_for_vendor("Oracle")
+    let date_eq = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(5, .Date), exec.Ex { op: .Const, typ: .Date, v: 0 }] }
+    assert adbc_filter_to_sql(ora, rt_ora, am_ora, id_map, [date_eq.clone()]) == []
+    assert adbc_filter_to_sql(pg, rt_pg, am_pg, id_map, [date_eq]) == ["(\"d\" = DATE '1970-01-01')"]
+    let many_lits: Vec<str> = ["$i" for i in 0..1005]
+    let .Some(chunked) = format_adbc_in(ora, "\"id\"", many_lits) else { assert false; return }
+    assert chunked.contains(" OR ")
+
+    // Unknown vendor: whole numbers only, text/bool/date/float skipped
+    let (rt_unk, am_unk, _) = make_test_adbc_table("UnknownEngine", cols.clone())
+    let unk: Dialect = dialect_for_vendor("UnknownEngine")
+    let b_eq = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(8, .Bool), exec.Ex { op: .Const, typ: .Bool, v: 1 }] }
+    let s_eq = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(3, .Text), exec.Ex { op: .Const, typ: .Text, s: "ok" }] }
+    assert adbc_filter_to_sql(unk, rt_unk, am_unk, id_map, [ok_i32, b_eq, s_eq]) == ["(\"id\" = 42)"]
+}
+
+test "secret extraction and redaction cover URI passwords, percent-encoding, query tokens, and libpq" {
+    let s1: Vec<str> = extract_uri_secrets("postgresql://alice:s3cr%40t!@db.example.com:5432/shop?token=tok_xyz")
+    assert s1.contains("s3cr%40t!")
+    assert s1.contains("s3cr@t!")
+    assert s1.contains("tok_xyz")
+
+    let s2: Vec<str> = extract_uri_secrets("host=localhost user=me password='my secret pw' dbname=shop")
+    assert s2.contains("my secret pw")
+
+    let ordered: Vec<str> = build_secret_list(["abc", "abcdef", "tok_xyz"])
+    assert redact_secrets("failed for abcdef and abc with tok_xyz", ordered) == "failed for *** and *** with ***"
+}
+
+test "layout classification, case-insensitive resolution, cheap column, and column-types header" {
+    // SQLite-like flat layout
+    assert classify_adbc_layout([(.Some("main"), .Some(""))]) is .Flat { .. }
+    // PostgreSQL-like single catalog with multiple schemas
+    assert classify_adbc_layout([(.Some("shop"), .Some("public")), (.Some("shop"), .Some("sales"))]) is .OneLevel { by_catalog: false, .. }
+    // Multi-catalog with schemas
+    assert classify_adbc_layout([(.Some("a"), .Some("s1")), (.Some("b"), .Some("s2"))]) is .TwoLevel { .. }
+
+    // Case-insensitive unique resolution & ambiguity error
+    assert resolve_ci_unique(["Orders", "Items"], "orders", "table")? == .Some("Orders")
+    assert resolve_ci_unique(["Orders", "orders"], "orders", "table")? == .Some("orders")
+    assert (try resolve_ci_unique(["Orders", "ORDERS"], "orders", "table")) is .Err(_)
+
+    // Cheap column prefers narrow fixed-width types over text/blob and skips unsupported columns
+    assert pick_cheap_adbc_column([.Text, .Blob, .Whole(.I32), .Int]) == .Some(2)
+    assert pick_cheap_adbc_column([.Text, .Bool, .Whole(.I32)]) == .Some(1)
+    assert pick_cheap_adbc_column([.Bool, .Whole(.I32)], ["geometry", ""]) == .Some(1)
+    assert pick_cheap_adbc_column([.Null], ["geometry"]) == .None
+
+    // Column types header JSON encoding
+    assert encode_column_types_header(["INTEGER", "VARCHAR", "DECIMAL(10, 2)"]) == "[\"INTEGER\",\"VARCHAR\",\"DECIMAL(10, 2)\"]"
+
+    // `iceblood:read` CAST type validation
+    assert valid_adbc_read_cast("TEXT")
+    assert valid_adbc_read_cast("DOUBLE PRECISION")
+    assert valid_adbc_read_cast("TEXT[]")
+    assert valid_adbc_read_cast("VARCHAR(255)")
+    assert !valid_adbc_read_cast("")
+    assert !valid_adbc_read_cast("   ")
+    assert !valid_adbc_read_cast("TEXT; DROP TABLE t")
+    assert !valid_adbc_read_cast("TEXT'x")
+    assert !valid_adbc_read_cast("TEXT--comment")
+}

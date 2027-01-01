@@ -3,7 +3,7 @@ found in the files of a manifest is kept for the next statement, and mustn't out
 
     outside.py ICEBLOOD SEED ROUNDS     needs duckdb and pyarrow
 """
-import http.client, os, random, socket, subprocess, sys, tempfile
+import http.client, os, random, re, socket, subprocess, sys, tempfile
 import duckdb, pyarrow as pa
 
 ICE, SEED, ROUNDS = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -111,6 +111,9 @@ for _ in range(ROUNDS):
     for q in again:
         try: want = db.execute(q).fetchall()
         except duckdb.Error: continue
+        # A question from before a column got another type: DuckDB casts a column of numbers to dates and only fails once it has a row, we refuse at once.
+        joined = re.search(r"a\.(\w+) = b\.\1\b|b\.(\w+) = a\.\2\b|in \(select (\w+) from", q)
+        if joined and len({cols[t].get(joined[joined.lastindex]) == "date" for t in "tu"}) > 1 and not re.search(r"from (\w) a\b.* from \1 ", q): continue
         got, why = served(q); asked += 1
         if got is None or text(got) != text(want):
             bad += 1; g, w = text(got or []), text(want)
