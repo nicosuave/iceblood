@@ -142,6 +142,34 @@ def large():
         assert rows(cur, "select count(*), sum(i)::bigint, count(distinct i) from large") == [(40 * n, 40 * n * (n - 1) // 2, n)]
 
 
+def most_memory(f):
+    """Runs `f` and returns by how many MB it raised the process's memory at most, or 0 where Linux doesn't tell."""
+    def told(key):
+        return int(next(line for line in open("/proc/self/status") if line.startswith(key)).split()[1]) // 1000
+
+    if sys.platform != "linux":
+        f()
+        return 0
+    pathlib.Path("/proc/self/clear_refs").write_text("5")
+    before = told("VmRSS")
+    f()
+    return told("VmHWM") - before
+
+
+def small_dictionary():
+    """Decoded, its texts take 500 MB."""
+    n, size = 16_000, 65_536
+    words = pa.DictionaryArray.from_arrays(pa.array([i % 2 for i in range(n)], pa.int32()), pa.array(["x" * size, "y"]))
+    # Nested values are written out, a part of the batch at a time. Uploads to a server have the texts of their rows.
+    nested = pa.table({"i": pa.array(range(n)), "v": pa.StructArray.from_arrays([words], ["s"])})
+    sources = [("words", pa.table({"i": nested["i"], "s": words}), "s", 900 if there else 250), ("nested_words", nested, "v.s", 900), ("nested_batch", nested.to_batches()[0], "v.s", 900)]
+    with inside(memory=200) as conn, conn.cursor() as cur:
+        for name, source, text, most in sources:
+            took = most_memory(lambda: cur.adbc_ingest(name, source))
+            assert took < most, f"{name} took {took} MB"
+            assert rows(cur, f"select count(*), sum(i)::bigint, sum(length({text}))::bigint, sum(case when length({text}) = {size} then i end)::bigint from {name}") == [(n, n * (n - 1) // 2, n // 2 * (size + 1), n * (n - 2) // 4)]
+
+
 def cancelled():
     batch = pa.record_batch({"i": pa.array(range(100_000))})
 
@@ -215,6 +243,7 @@ def all_checks(where):
     check(f"ingestion{where}: names, order of columns, temporary tables", names)
     check(f"ingestion{where}: transactions", in_transaction)
     check(f"ingestion{where}: more than fits into memory", large)
+    check(f"ingestion{where}: a small dictionary of long texts", small_dictionary)
     check(f"ingestion{where}: cancelling", cancelled)
     with inside() as conn:
         check(f"several rows of parameters{where}", lambda: several_rows(conn, "from_client"))

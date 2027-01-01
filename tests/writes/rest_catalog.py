@@ -39,7 +39,7 @@ class Disk:
         with open('/'+Key,'wb') as f: f.write(Body)
 LOCAL=S3.startswith('/'); ROOT=f'{S3}/{BUCKET}' if LOCAL else f's3://{BUCKET}'
 s3=Disk() if LOCAL else boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
-FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0')); DROP_UNKNOWN=bool(os.environ.get('DROP_UNKNOWN'))
+FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); NO_VIEWS=os.environ.get('NO_VIEWS'); MORE=int(os.environ.get('SNAPSHOTS','0')); DROP_UNKNOWN=bool(os.environ.get('DROP_UNKNOWN'))
 def clean_vv(v): return {x:y for x,y in v.items() if x!='storage-table'} if DROP_UNKNOWN else v
 S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; ODD=random.Random(os.environ['ODD']) if 'ODD' in os.environ else None; GZ=ODD and ODD.random()<.5; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
 class Told(dict):
@@ -172,6 +172,7 @@ class H(BaseHTTPRequestHandler):
                 if any(k[:-1]==ns for k in list(T)+list(V)): return s.err(409,'NamespaceNotEmptyException','not empty')
                 del SPACES[ns]; return s.out(204)
             return s.out(200,{'namespace':list(ns),'properties':{}})
+        if NO_VIEWS and p[2]=='views' and len(p)==3: return s.err(403,'ForbiddenException','Authorization failed')
         S=T if p[2]=='tables' else V
         if len(p)==3:
             if m=='GET': return s.out(200,{'identifiers':[{'namespace':list(k[:-1]),'name':k[-1]} for k in S if k[:-1]==ns]})
