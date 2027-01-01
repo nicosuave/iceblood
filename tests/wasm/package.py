@@ -41,12 +41,22 @@ for _ in range(100):
     except OSError: time.sleep(.1)
 # Every way runs what depends on how the package is loaded, and the first one everything.
 some='?only=reading,files,withoutJspi'; bad=0
+# Chromium reports what nothing caught in a worker as the page's own errors do, WebKit and Firefox partly on the console.
+UNCAUGHT=('[JavaScript Error: ','Unhandled Promise Rejection: ')
+# Firefox 162 logs this when a worker ends inside of a call through WebAssembly.promising, also where that handles every rejection. The
+# check `errors`, which only the plain page runs, closes a session during a query.
+ENDED='[JavaScript Error: "uncaught exception: undefined" '
 def playwright():
     import serve as shared; shared.small_stack(); from playwright.sync_api import sync_playwright
     b=shared.browser(sync_playwright().start()); print(b.browser_type.name,b.version)
     def look(url):
-        page=b.new_page(); page.on('console',lambda m: print('     ',m.text) if m.type=='error' else None); page.on('pageerror',lambda e: print('     ',e)); page.goto(url)
-        try: page.wait_for_function('window.done',timeout=40000); return page.evaluate('done')
+        uncaught=[]; page=b.new_page(); page.on('pageerror',lambda e: uncaught.append(str(e)))
+        page.on('console',lambda m: uncaught.append(m.text) if m.text.startswith(UNCAUGHT) else print('     ',m.text) if m.type=='error' else None); page.goto(url)
+        try:
+            page.wait_for_function('window.done',timeout=40000); page.wait_for_timeout(200) # for what the last check leaves
+            known=next((e for e in uncaught if b.browser_type.name=='firefox' and '?only=' not in url and e.startswith(ENDED)),None)
+            if known: uncaught.remove(known)
+            return page.evaluate('done')+[[False,'uncaught error',e] for e in uncaught]
         finally: page.close()
     return look
 def firefox():
