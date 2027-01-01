@@ -57,10 +57,13 @@ with sync_playwright() as pw:
             page.mouse.move(200,790); page.wait_for_timeout(500); check('and closes by '+how,page.screenshot(clip=body)==closed)
         # A file of the user's own, by the button's chooser, and a link to a cell.
         page.set_viewport_size({'width':1360,'height':900}); page.wait_for_timeout(500); done=len(said('Done'))
-        page.on('filechooser',lambda c: c.set_files({'name':'Bus riders.csv','mimeType':'text/csv','buffer':b'city,riders\nMadrid,1000\nNew York,2500\n'})); page.wait_for_timeout(300); page.mouse.click(272,96); until('Done',done+2)
+        page.on('filechooser',lambda c: c.set_files({'name':'Bus riders.csv','mimeType':'text/csv','buffer':b'city,riders\nMadrid,1000\nNew York,2500\n'})); page.mouse.click(236,60); page.wait_for_timeout(300); page.mouse.click(272,136); until('Done',done+2)
         own=said('Done')[-1]['table']; check('a chosen file is a table',own['names']==['city','riders'] and own['rows']==2)
         page.goto(f'http://127.0.0.1:{s.server_port}/#sql='+quote('-- @two\nselect 1 + 1 as a;\nselect a * 21 as b from two;')); page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'b'",timeout=60000)
         check('a link opens its cells',len(said('Done'))==2 and not errors)
+        page.set_viewport_size({'width':1360,'height':900}); page.goto(f'http://127.0.0.1:{s.server_port}/'); until('Done',2); page.mouse.click(120,206); page.wait_for_url('**/a-century-of-television/')
+        check('another notebook of the list has a page of its own',page.title().startswith('A century of television')); page.go_back(); until('Done',2)
+        page.goto(f'http://127.0.0.1:{s.server_port}/#sql='+quote('-- @two\nselect 1 + 1 as a;\nselect a * 21 as b from two;')); page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'b'",timeout=60000)
         check('window ABI rejects incompatible frame sizes',page.evaluate('''async () => {
           const { checkLayout } = await import('/canvas.js')
           try { checkLayout({notebook_stride: () => 0}) } catch (e) { return /layout/.test(e.message) }

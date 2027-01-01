@@ -13,7 +13,8 @@ async function attach() {
   const put = (path, body) => session.addFile(`google/v1/${path}`, new TextEncoder().encode(JSON.stringify(body)))
   put('config', { defaults: {}, overrides: {} })
   put('namespaces', { namespaces: Object.keys(schemas).map((s) => [s]) })
-  for (const [schema, tables] of Object.entries(schemas)) {
+  // The engine looks for a schema `default` when it lists an attached catalog. It is there, but not in the list.
+  for (const [schema, tables] of Object.entries({ default: {}, ...schemas })) {
     put(`namespaces/${schema}`, { namespace: [schema], properties: {} })
     put(`namespaces/${schema}/views`, { identifiers: [] })
     put(`namespaces/${schema}/tables`, { identifiers: Object.keys(tables).map((name) => ({ namespace: [schema], name })) })
