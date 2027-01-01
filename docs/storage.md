@@ -428,7 +428,7 @@ Tables and standalone files can reside in any of the following stores. All excep
 | **Amazon S3 & S3-compatible** (R2, MinIO, etc.) | `s3://bucket/key` | Standard AWS credential chain (see [AWS credentials](#aws-credentials)) |
 | **Google Cloud Storage** | `gs://bucket/key` | `CLOUDSDK_AUTH_ACCESS_TOKEN`; service account or `gcloud` user JSON key (`GOOGLE_APPLICATION_CREDENTIALS` or default `gcloud` path); GCE metadata server |
 | **Azure Blob Storage & ADLS Gen2** | `abfss://container@account.dfs.core.windows.net/key`, `az://container/key` | `AZURE_STORAGE_CONNECTION_STRING`; `AZURE_STORAGE_ACCOUNT` + `AZURE_STORAGE_SAS_TOKEN` or `AZURE_STORAGE_KEY`; `AZURE_STORAGE_TOKEN`; `AZURE_TENANT_ID` + `AZURE_CLIENT_ID` + (`AZURE_CLIENT_SECRET` or `AZURE_FEDERATED_TOKEN_FILE`); Azure Managed Identity |
-| **HTTP / HTTPS** | `https://host/path`, `http://host/path` | Anonymous (requires range-request support; redirects are followed) |
+| **HTTP / HTTPS** | `https://host/path`, `http://host/path` | Anonymous (requires range-request support, with the `Content-Range` that RFC 9110 demands of each `206`; redirects are followed) |
 
 Additional storage settings:
 - **Public buckets**: Anonymous access works when no credentials are configured.
