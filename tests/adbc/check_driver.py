@@ -30,7 +30,9 @@ check("no rows", lambda: query(conn, "select 1::bigint as a, 'x' as b where fals
 
 refuse("bad SQL", lambda: query(conn, "selec 1"), "syntax", "42000")
 for streams in [1, 8]:
-    refuse(f"a result that breaks off, {streams} streams", lambda: query(conn, "big 2000000 breaks", max_streams=streams), "storage fell over", "58030")
+    refuse(f"a result that breaks off, {streams} streams", lambda: query(conn, "from big 2000000 breaks", max_streams=streams), "storage fell over", "58030")
+    # It may be a write that was made, for all that the driver knows.
+    refuse(f"the same of another statement, {streams} streams", lambda: query(conn, "big 2000000 breaks", max_streams=streams), "storage fell over", "08007")
 check("a query after errors", lambda: alive(conn))
 refuse("no server", lambda: connect("http://127.0.0.1:1"), "can't connect")
 refuse("token without uri", lambda: connect("", **{"adbc.iceblood.token": "secret"}), "adbc.iceblood.token")
