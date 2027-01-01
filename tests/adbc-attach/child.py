@@ -302,7 +302,7 @@ def test_sqlite(binary: str, drv_path: str, tmp: Path, run_10m: bool) -> None:
         assert st >= 400, (st, body)
         assert "error" in json.loads(body)
 
-        # Iceblood-Column-Types conversion + exact decimal + NaN rejection
+        # Iceblood-Column-Types conversion + exact decimal + empty SQLite typed schema + NaN rejection
         got_dec, _ = child.query_table(
             "SELECT '123.45' AS d, '99.5' AS f",
             headers={"Iceblood-Column-Types": json.dumps(["DECIMAL(10, 2)", "DOUBLE"])},
@@ -311,6 +311,26 @@ def test_sqlite(binary: str, drv_path: str, tmp: Path, run_10m: bool) -> None:
         assert got_dec.schema.field("f").type == pa.float64()
         assert str(got_dec.column("d")[0].as_py()) == "123.45"
         assert got_dec.column("f")[0].as_py() == 99.5
+
+        got_empty_typed, _ = child.query_table(
+            "SELECT id, price, name, raw, name AS ts FROM items WHERE 1 = 0",
+            headers={"Iceblood-Column-Types": json.dumps(["VARCHAR", "DOUBLE", "DATE", "BLOB", "TIMESTAMPTZ"])},
+        )
+        assert got_empty_typed.num_rows == 0
+        assert got_empty_typed.schema.field(0).type == pa.string(), got_empty_typed.schema
+        assert got_empty_typed.schema.field(1).type == pa.float64(), got_empty_typed.schema
+        assert got_empty_typed.schema.field(2).type == pa.date32(), got_empty_typed.schema
+        assert got_empty_typed.schema.field(3).type == pa.binary(), got_empty_typed.schema
+        assert got_empty_typed.schema.field(4).type == pa.timestamp("us", tz="UTC"), got_empty_typed.schema
+
+        # Verify iceblood's own pkg/client attaches cleanly to adbc-child's /v1/server endpoint
+        r_attach = subprocess.run(
+            [binary, "--no-init", f"ATTACH 'http://127.0.0.1:{child.port}' AS c (TYPE iceblood, TOKEN '{child.token}'); DETACH c;"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r_attach.returncode == 0, f"pkg/client ATTACH failed: {r_attach.stderr!r}"
 
         # Trailing error mid-stream: bad DECIMAL value (NaN) on row 2 -> stream cuts short, GET /v1/query/ID explains
         qid_bad = "sqlite_trailing_nan"
@@ -583,6 +603,17 @@ def test_postgres(binary: str, drv_path: str) -> None:
         assert t1m.num_rows == 1_000_000
         assert t1m.column(0)[0].as_py() == 1 and t1m.column(1)[999_999].as_py() == 3_000_000
         print("  [postgres] 1M rows OK")
+
+        # Secret redaction for URI password on failed PostgreSQL connection
+        uri_secret = "SecretUriPw999xyz"
+        bad_uri = f"postgresql://postgres:{uri_secret}@127.0.0.1:5432/postgres"
+        c_bad_pg = ChildClient(binary, drv_path, {"uri": bad_uri})
+        assert "error" in c_bad_pg.handshake, c_bad_pg.handshake
+        out_txt = json.dumps(c_bad_pg.handshake)
+        err_txt = c_bad_pg.proc.stderr.read().decode("utf-8", "replace") if c_bad_pg.proc.stderr else ""
+        c_bad_pg.proc.wait(timeout=5)
+        assert uri_secret not in out_txt and uri_secret not in err_txt, (out_txt, err_txt)
+        print("  [postgres] URI password redaction OK")
     finally:
         child.close()
         pcn.close()
@@ -661,7 +692,49 @@ def test_duckdb(binary: str, drv_info: dict) -> None:
         tbl_m, _ = child.query_table("SELECT MAP {'a': 1, 'b': 2} AS m")
         assert tbl_m.num_rows == 1
         assert dict(tbl_m.column("m")[0].as_py()) == {"a": 1, "b": 2}
-        print("  [duckdb] DuckDB ADBC query (nested + Map) OK")
+
+        # Test rich scalar & extension types (unsigned, float32, decimal, date, ts, tstz, uuid, interval)
+        tbl_types, _ = child.query_table(
+            "SELECT 250::UTINYINT AS u8, 65000::USMALLINT AS u16, 4000000000::UINTEGER AS u32, "
+            "18000000000000000000::UBIGINT AS u64, 1.25::FLOAT AS f32, 12345.6789::DECIMAL(18, 4) AS dec, "
+            "DATE '2026-06-15' AS dt, TIMESTAMP '2026-06-15 12:34:56' AS ts, "
+            "TIMESTAMPTZ '2026-06-15 12:34:56+00' AS tstz, "
+            "'550e8400-e29b-41d4-a716-446655440000'::UUID AS uid, INTERVAL 2 DAY AS iv",
+            headers={"Iceblood-Types": "sql"},
+        )
+        assert tbl_types.num_rows == 1
+        assert tbl_types.column("u8")[0].as_py() == 250
+        assert tbl_types.column("u16")[0].as_py() == 65000
+        assert tbl_types.column("u32")[0].as_py() == 4000000000
+        assert tbl_types.column("u64")[0].as_py() == 18000000000000000000
+        assert abs(tbl_types.column("f32")[0].as_py() - 1.25) < 1e-6
+        assert str(tbl_types.column("dec")[0].as_py()) == "12345.6789"
+
+        # Test >16 MiB batch splitting: 3000 rows x 10 KB string (~30 MB) must arrive as >= 2 IPC batches
+        st_big, _, raw_big = child.request(
+            "POST",
+            "/v1/query",
+            b"SELECT repeat('x', 10000) AS s FROM range(3000)",
+            timeout=60.0,
+        )
+        assert st_big == 200, st_big
+        rdr_big = ipc.open_stream(raw_big)
+        batches = list(rdr_big)
+        assert len(batches) >= 2, f"expected >= 2 split batches for ~30 MB payload, got {len(batches)}"
+        total_big_rows = sum(b.num_rows for b in batches)
+        assert total_big_rows == 3000, total_big_rows
+        assert batches[0].column(0)[0].as_py() == "x" * 10000
+
+        # Test DuckDB metadata endpoints (/v1/adbc/schemas, /v1/adbc/tables)
+        st_ds, _, body_ds = child.request("POST", "/v1/adbc/schemas", b"{}")
+        assert st_ds == 200, (st_ds, body_ds)
+        d_schemas = json.loads(body_ds)["schemas"]
+        assert len(d_schemas) >= 1, d_schemas
+        st_dt, _, body_dt = child.request(
+            "POST", "/v1/adbc/tables", json.dumps({"catalog": d_schemas[0][0], "schema": d_schemas[0][1]}).encode()
+        )
+        assert st_dt == 200, (st_dt, body_dt)
+        print(f"  [duckdb] DuckDB ADBC query (nested, Map, rich types, {len(batches)} split batches, metadata) OK")
     finally:
         child.close()
 
