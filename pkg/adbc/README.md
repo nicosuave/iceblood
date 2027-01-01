@@ -80,7 +80,7 @@ cur.execute("select count(*) from remote.shop.orders")                          
 | `adbc.iceblood.namespace` | database | Default namespace for unqualified table names (`--namespace`) |
 | `adbc.iceblood.workers` | database | Worker threads per query (`--workers`) |
 | `adbc.iceblood.queries` | database | Concurrent queries (`--queries`). Only with a process of its own |
-| `adbc.iceblood.memory` | database | Total query memory budget in MB (`--total-memory`) |
+| `adbc.iceblood.memory` | database | In the client's process, the most that each statement may take, in MB, [beside open results](#limits). With a process of its own, what all running queries divide (`--total-memory`) |
 | `adbc.iceblood.cache_memory` | database | Shared block cache budget in MB (`--cache-memory`) |
 | `adbc.iceblood.disk_cache` | database | Persistent disk cache directory (`--disk-cache`) |
 | `adbc.iceblood.disk_cache_size` | database | Maximum disk cache size in MB (`--disk-cache-size`) |
@@ -157,8 +157,11 @@ In the client's process:
 - An internal error ends the session of the connection it happened on, with SQLSTATE `XX000`. Other connections and the process go on.
   What that statement had allocated isn't given back.
 - What can't be contained: a crash that the operating system causes, such as a stack overflow, or the system's out-of-memory
-  killer. Either ends the client's process. `adbc.iceblood.memory` limits what the engine takes, by default to a share of the
-  machine's memory. Memory that the client allocates while a statement runs counts towards that statement's limit.
+  killer. Either ends the client's process.
+- `adbc.iceblood.memory` limits each statement, not all that the engine takes. A result that fits in memory stays there until it is closed,
+  and doesn't count towards the limit of later statements, so many open results can take far more than the limit. Memory that the client
+  allocates while a statement runs counts towards that statement's limit. Without the option, a statement may take a share of the machine's
+  memory less what the process already holds, open results included, but at least a quarter of that share.
 - After `fork`, the child can't use an engine that ran before the fork, and is told so. Python's `multiprocessing` needs `spawn` or
   `forkserver`.
 - The library's threads outlive its connections, so it stays loaded until the process ends, also where a driver manager
