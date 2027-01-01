@@ -136,6 +136,30 @@ def overwrite_of_an_empty_table():
     both_ways(run)
 
 
+@case
+def update_of_a_row_that_is_deleted():
+    def run(inline):
+        for mine, want in (("update t set v = 'mine' where k in (select k from KEYS)", ['1,mine', '3,mine', '4,old']),
+                           ("merge into t using KEYS s on t.k = s.k when matched then update set v = 'mine'", ['1,mine', '3,mine', '4,old']),
+                           ('delete from t where k in (select k from KEYS where k < 3)', ['3,old', '4,old'])):
+            ice("create or replace table t (k int, v varchar); insert into t values (1, 'old'), (2, 'old'), (3, 'old'), (4, 'old')")
+            said = overtaken(mine, lambda: duck('delete from t where k = 2', inline))
+            assert not said, said
+            is_now('t', want)
+    both_ways(run)
+
+
+@case
+def merge_beside_a_delete():
+    """The deleted row's key is free again, so MERGE has to insert it."""
+    def run(inline):
+        ice("create or replace table t (k int, v varchar); insert into t values (2, 'old'), (4, 'old')")
+        said = overtaken("merge into t using KEYS s on t.k = s.k when matched then do nothing when not matched then insert values (s.k, 'mine')", lambda: duck('delete from t where k = 2', inline))
+        assert not said, said
+        is_now('t', ['1,mine', '2,mine', '3,mine', '4,old'])
+    both_ways(run)
+
+
 if __name__ == '__main__':
     bad = 0
     for name, f in CASES.items():
