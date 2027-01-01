@@ -443,6 +443,8 @@ def test_sqlite_driver(binary: str, drv_path: str, tmp: Path, quick: bool, seed:
         "SELECT * FROM adbc_query('sq', 'INSERT INTO items VALUES (99, ''x'', 1.0, NULL)');",
         "SELECT * FROM adbc_query('sq', 'WITH d AS (DELETE FROM items) SELECT * FROM d');",
         "SELECT * FROM adbc_query('sq', 'SELECT 1; SELECT 2');",
+        "SELECT * FROM adbc_query('sq', 'PRAGMA user_version = 7');",
+        "SELECT * FROM adbc_query('sq', 'SELECT * INTO made FROM items');",
     ]:
         rc, _, _ = run_iceblood(binary, attach + "\n" + bad_aq, str(folder))
         check(f"sqlite: adbc_query refuses write/multi ({bad_aq[28:55]})", rc != 0)
@@ -795,6 +797,30 @@ def test_postgres_driver(binary: str, drv_path: str, pg_uri: str, tmp: Path, see
     srv_pg_to.wait(timeout=5)
     check("postgres: --query-timeout cancels pg_sleep(20)", r_pgto.status >= 400 and dt < 6.0, f"st={r_pgto.status} dt={dt:.2f}s body={b_pgto}")
 
+    # A database doesn't notice that its client is gone while it works, so the child cancels what runs before it exits.
+    def sleeping() -> int:
+        with pg_dbapi.connect(pg_uri) as c, c.cursor() as cur:
+            cur.execute("SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%pg_sleep(33)%' AND pid <> pg_backend_pid()")
+            return cur.fetchone()[0]
+
+    def wait_sleeping(want: bool) -> bool:
+        until = time.monotonic() + 10
+        while time.monotonic() < until:
+            if (sleeping() > 0) == want:
+                return True
+            time.sleep(0.05)
+        return False
+
+    for how in (["SIGINT", "SIGKILL"] if os.name != "nt" else []):
+        p = subprocess.Popen([binary, "--no-init", attach + " SELECT * FROM adbc_query('pg', 'SELECT pg_sleep(33)')"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        began = wait_sleeping(True)
+        p.send_signal(getattr(signal, how))
+        p.wait(timeout=10)
+        check(f"postgres: {how} to iceblood also ends the query in the database", began and wait_sleeping(False), f"began={began}")
+
+    rc, out, err = run_iceblood(binary, attach + "\nSELECT * FROM adbc_query('pg', 'SELECT * FROM nowhere');", str(folder))
+    check("postgres: adbc_query names the missing table", rc != 0 and "nowhere" in err, err or out)
+
     # 7. Secret redaction: wrong PG password must NOT leak URI password
     bad_uri = pg_uri.replace(CANARIES[1], CANARIES[0])
     rc, out, err = run_iceblood(
@@ -887,6 +913,17 @@ def test_duckdb_driver(binary: str, drv_info: dict, tmp: Path, seed: int, diff_c
         env_extra=env_extra,
     )
     check("duckdb: SELECT * on unsupported column fails naming col & adbc_query", rc != 0 and "u" in err and "adbc_query" in err, f"rc={rc} out={out!r} err={err!r}")
+
+    # EXPLAIN ANALYZE runs the statement that it explains, so a DELETE in it would empty the table.
+    rc, out, err = run_iceblood(
+        binary,
+        attach + "\nSELECT * FROM adbc_query('ddb', 'EXPLAIN ANALYZE DELETE FROM d_items');",
+        str(folder),
+        env_extra=env_extra,
+    )
+    check("duckdb: adbc_query refuses EXPLAIN ANALYZE", rc != 0 and "ANALYZE" in err, err or out)
+    rc, out, err = run_iceblood(binary, attach + "\nSELECT count(*) > 0 FROM ddb.d_items;", str(folder), env_extra=env_extra)
+    check("duckdb: the table still has its rows", rc == 0 and parse_csv_rows(out) == [["true"]], err or out)
 
     # NaN ordering on DuckDB: x > 1.0 keeps 1.5 and NaN
     rc, out, err = run_iceblood(
