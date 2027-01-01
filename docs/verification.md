@@ -1,6 +1,6 @@
 # Verification
 
-Property, differential and model tests built on Blood's [`pkg/verify`](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/verify). They run with `blood test pkg/NAME` and in CI on Linux, macOS and Windows.
+Property, differential and model tests built on Blood's [`pkg/verify`](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/verify). They run with `blood test pkg/NAME` and in CI on Linux, macOS and Windows.
 
 ## Setup
 
