@@ -1,0 +1,705 @@
+/// Catalog introspection, case-insensitive name resolution, table opening (`/v1/adbc/table`),
+/// and `adbc_query(catalog, sql)` for attached ADBC databases.
+namespace engine
+
+/// Normalized namespace layout derived from `POST /v1/adbc/schemas`.
+priv enum AdbcLayout {
+    /// Database has no schemas and at most one catalog (e.g. SQLite).
+    /// Tables live at `mount.table` and `mount.main.table`.
+    Flat { cat: Option<str> }
+    /// One exposed namespace level: either schemas (with optional hidden single catalog, e.g. PostgreSQL)
+    /// or catalogs without schemas (`by_catalog: true`, e.g. MySQL / multi-db SQLite).
+    /// Each entry is `(adbc_catalog, adbc_schema, exposed_name)`.
+    OneLevel { hidden_cat: Option<str>, by_catalog: bool, entries: Vec<(Option<str>, Option<str>, str)> }
+    /// Multiple distinct catalogs that have schemas: `mount.catalog.schema.table`.
+    /// Each entry is `(adbc_catalog, adbc_schema, cat_name, schema_name)`.
+    TwoLevel { entries: Vec<(Option<str>, Option<str>, str, str)> }
+}
+
+priv fn norm_opt_name(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) if v.len() > 0 => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+/// Classifies the raw `(catalog, schema)` list from `/v1/adbc/schemas` into an [[AdbcLayout]].
+priv fn classify_adbc_layout(raw: Vec<(Option<str>, Option<str>)>) -> AdbcLayout {
+    let cats: Vec<str> = []
+    let has_schema: bool = false
+    let clean: Vec<(Option<str>, Option<str>)> = []
+    for (rc, rs) in raw {
+        let c: Option<str> = norm_opt_name(rc)
+        let s: Option<str> = norm_opt_name(rs)
+        if c is .Some(cv) && !cats.contains(cv) { cats.push(cv.clone()) }
+        if s is .Some(_) { has_schema = true }
+        if !clean.contains((c.clone(), s.clone())) { clean.push((move c, move s)) }
+    }
+    if !has_schema {
+        if cats.len() <= 1 {
+            return .Flat { cat: if cats.len() == 1 { .Some(cats[0].clone()) } else { .None } }
+        }
+        let entries: Vec<(Option<str>, Option<str>, str)> = [( .Some(c.clone()), .None, c.clone() ) for c in cats]
+        return .OneLevel { hidden_cat: .None, by_catalog: true, entries: move entries }
+    }
+    if cats.len() <= 1 {
+        let hidden: Option<str> = if cats.len() == 1 { .Some(cats[0].clone()) } else { .None }
+        let entries: Vec<(Option<str>, Option<str>, str)> = []
+        for (c, s) in clean {
+            if s is .Some(sv) {
+                entries.push((c.clone(), .Some(sv.clone()), sv.clone()))
+            }
+        }
+        return .OneLevel { hidden_cat: move hidden, by_catalog: false, entries: move entries }
+    }
+    let entries: Vec<(Option<str>, Option<str>, str, str)> = []
+    for (c, s) in clean {
+        if c is .Some(cv) && s is .Some(sv) {
+            entries.push((.Some(cv.clone()), .Some(sv.clone()), cv.clone(), sv.clone()))
+        }
+    }
+    .TwoLevel { entries: move entries }
+}
+
+/// Exact match first, then unique case-insensitive match. Fails if multiple names match ignoring case.
+priv fn resolve_ci_unique(candidates: [str], want: str, what: str) -> Option<str> fails { Error } {
+    for c in candidates {
+        if c == want { return .Some(c.clone()) }
+    }
+    let matches: Vec<str> = []
+    for c in candidates {
+        if std.text.eq_ignore_ascii_case(c, want) && !matches.contains(c) {
+            matches.push(c.clone())
+        }
+    }
+    if matches.len() == 0 { return .None }
+    if matches.len() == 1 { return .Some(matches[0].clone()) }
+    fail said("$what '$want' is ambiguous (matches ${std.text.join(matches, ", ")}); quote the exact name")
+}
+
+/// Fetches `(catalog, schema)` layout from `/v1/adbc/schemas` on ADBC mount `k`.
+priv fn adbc_fetch_layout(mut lake: Lake, k: u64, pool: objstore.Pool) -> AdbcLayout needs { objstore.Host } fails { Error } {
+    let (lease, ls) = lease_adbc(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+    let res: Result<Vec<(Option<str>, Option<str>)>, client.Error> = try ls.conn.adbc_schemas(|| pool.stopped())
+    restore_server_lease(move lease, move ls)
+    match move res {
+        .Ok(pairs) => classify_adbc_layout(pairs)
+        .Err(ce) => fail stopped_or(adbc_client_error(mut lake, k, ce, []), pool)
+    }
+}
+
+/// Fetches tables in `(cat, sch)` via `/v1/adbc/tables` on ADBC mount `k`.
+priv fn adbc_fetch_tables(mut lake: Lake, k: u64, cat: Option<str>, sch: Option<str>, pool: objstore.Pool) -> Vec<client.AdbcTableEntry> needs { objstore.Host } fails { Error } {
+    let (lease, ls) = lease_adbc(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+    let res: Result<Vec<client.AdbcTableEntry>, client.Error> = try ls.conn.adbc_tables(cat, sch, || pool.stopped())
+    restore_server_lease(move lease, move ls)
+    match move res {
+        .Ok(ts) => move ts
+        .Err(ce) => fail stopped_or(adbc_client_error(mut lake, k, ce, []), pool)
+    }
+}
+
+/// Resolves a local schema path `inner` (without the mount prefix) to `(adbc_catalog, adbc_schema)` under `layout`.
+priv fn resolve_adbc_space(layout: AdbcLayout, inner: [str], cur_cat: str, cur_sch: str) -> Option<(Option<str>, Option<str>)> fails { Error } {
+    match layout {
+        .Flat { cat } => {
+            if inner.len() == 0 { return .Some((cat.clone(), .None)) }
+            if inner.len() == 1 && (std.text.eq_ignore_ascii_case(inner[0], MAIN) || (cat is .Some(c) && std.text.eq_ignore_ascii_case(inner[0], c))) {
+                return .Some((cat.clone(), .None))
+            }
+            .None
+        }
+        .OneLevel { hidden_cat, by_catalog, entries } => {
+            let names: Vec<str> = [e.2.clone() for e in entries]
+            if inner.len() == 0 {
+                let want: str = if by_catalog {
+                    if cur_cat.len() > 0 { cur_cat.clone() } else if names.len() == 1 { names[0].clone() } else { MAIN.clone() }
+                } else {
+                    if cur_sch.len() > 0 { cur_sch.clone() } else if names.len() == 1 { names[0].clone() } else { "public" }
+                }
+                let matched: str = resolve_ci_unique(names, want, "schema")? ?? (if names.len() > 0 { names[0].clone() } else { return .None })
+                for e in entries { if e.2 == matched { return .Some((e.0.clone(), e.1.clone())) } }
+                return .None
+            }
+            if inner.len() == 1 {
+                let .Some(matched) = resolve_ci_unique(names, inner[0], "schema")? else { return .None }
+                for e in entries { if e.2 == matched { return .Some((e.0.clone(), e.1.clone())) } }
+                return .None
+            }
+            // Allow optional hidden catalog prefix (e.g. `shop.shop_db.public`).
+            if inner.len() == 2 && !by_catalog && hidden_cat is .Some(hc) && std.text.eq_ignore_ascii_case(inner[0], hc) {
+                let .Some(matched) = resolve_ci_unique(names, inner[1], "schema")? else { return .None }
+                for e in entries { if e.2 == matched { return .Some((e.0.clone(), e.1.clone())) } }
+            }
+            .None
+        }
+        .TwoLevel { entries } => {
+            if inner.len() == 2 {
+                let cat_names: Vec<str> = []
+                for e in entries { if !cat_names.contains(e.2) { cat_names.push(e.2.clone()) } }
+                let .Some(mc) = resolve_ci_unique(cat_names, inner[0], "catalog")? else { return .None }
+                let sch_names: Vec<str> = [e.3.clone() for e in entries if e.2 == mc]
+                let .Some(ms) = resolve_ci_unique(sch_names, inner[1], "schema")? else { return .None }
+                for e in entries { if e.2 == mc && e.3 == ms { return .Some((e.0.clone(), e.1.clone())) } }
+                return .None
+            }
+            if inner.len() == 1 && cur_cat.len() > 0 {
+                let cat_names: Vec<str> = []
+                for e in entries { if !cat_names.contains(e.2) { cat_names.push(e.2.clone()) } }
+                let .Some(mc) = resolve_ci_unique(cat_names, cur_cat, "catalog")? else { return .None }
+                let sch_names: Vec<str> = [e.3.clone() for e in entries if e.2 == mc]
+                let .Some(ms) = resolve_ci_unique(sch_names, inner[0], "schema")? else { return .None }
+                for e in entries { if e.2 == mc && e.3 == ms { return .Some((e.0.clone(), e.1.clone())) } }
+                return .None
+            }
+            if inner.len() == 0 && cur_cat.len() > 0 && cur_sch.len() > 0 {
+                return resolve_adbc_space(layout, [cur_cat.clone(), cur_sch.clone()], cur_cat, cur_sch)?
+            }
+            .None
+        }
+    }
+}
+
+/// Builds the SQL FROM table path parts for `layout` given canonical `(cat, sch, table)`.
+priv fn adbc_sql_path_parts(layout: AdbcLayout, cat: Option<str>, sch: Option<str>, table: str) -> Vec<str> {
+    match layout {
+        .Flat { .. } => [table.clone()],
+        .OneLevel { by_catalog, .. } => {
+            if by_catalog {
+                if cat is .Some(c) && c.len() > 0 { [c.clone(), table.clone()] } else { [table.clone()] }
+            } else {
+                if sch is .Some(s) && s.len() > 0 { [s.clone(), table.clone()] } else { [table.clone()] }
+            }
+        }
+        .TwoLevel { .. } => {
+            let out: Vec<str> = []
+            if cat is .Some(c) && c.len() > 0 { out.push(c.clone()) }
+            if sch is .Some(s) && s.len() > 0 { out.push(s.clone()) }
+            out.push(table.clone())
+            out
+        }
+    }
+}
+
+/// Lists schemas or tables of ADBC mount `k`, formatted with `space` prefix as [[Lake.list_mount]] expects.
+/// Never fetches per-table schemas.
+priv fn adbc_list_mount(mut lake: Lake, k: u64, path: Vec<str>, space: Vec<str>, tables: bool, pool: objstore.Pool) -> Vec<Vec<str>> needs { objstore.Host } fails { Error } {
+    let m_name: str = lake.mounts[k].name.clone()
+    let (cur_cat, cur_sch): (str, str) = if lake.mounts[k].target is .Adbc(am) { (am.info.catalog.clone(), am.info.schema.clone()) } else { ("", "") }
+    let layout: AdbcLayout = adbc_fetch_layout(mut lake, k, pool)?
+    if !tables {
+        let out: Vec<Vec<str>> = []
+        match layout {
+            .Flat { .. } => {
+                if path.len() == 0 { out.push(joined_path(space, MAIN)) }
+            }
+            .OneLevel { entries, .. } => {
+                if path.len() == 0 {
+                    for e in entries { out.push(joined_path(space, e.2)) }
+                }
+            }
+            .TwoLevel { entries } => {
+                if path.len() == 0 {
+                    let seen: Vec<str> = []
+                    for e in entries {
+                        if !seen.contains(e.2) {
+                            seen.push(e.2.clone())
+                            out.push(joined_path(space, e.2))
+                        }
+                    }
+                } else if path.len() == 1 {
+                    let cat_names: Vec<str> = []
+                    for e in entries { if !cat_names.contains(e.2) { cat_names.push(e.2.clone()) } }
+                    if resolve_ci_unique(cat_names, path[0], "catalog")? is .Some(mc) {
+                        for e in entries {
+                            if e.2 == mc { out.push(joined_path(space, e.3)) }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+    let at: Vec<str> = if path.len() == 0 {
+        if space.len() > 0 { lake.mounts[k].space.clone() } else { lake.here() }
+    } else { path.clone() }
+    let front: Vec<str> = if path.len() == 0 {
+        let f: Vec<str> = [move m_name]
+        f.append_cloned(at)
+        f
+    } else { space.clone() }
+    let .Some((cat, sch)) = resolve_adbc_space(layout, at, cur_cat, cur_sch)? else { return [] }
+    let found: Vec<client.AdbcTableEntry> = adbc_fetch_tables(mut lake, k, cat, sch, pool)?
+    [joined_path(front, t.name) for t in found if !is_adbc_view_type(t.typ)]
+}
+
+/// Lists views of ADBC mount `k` in `space` (for `SHOW TABLES` / `Lake.views`).
+priv fn adbc_list_mount_views(mut lake: Lake, k: u64, path: Vec<str>, space: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { objstore.Host } fails { Error } {
+    let m_name: str = lake.mounts[k].name.clone()
+    let (cur_cat, cur_sch): (str, str) = if lake.mounts[k].target is .Adbc(am) { (am.info.catalog.clone(), am.info.schema.clone()) } else { ("", "") }
+    let layout: AdbcLayout = adbc_fetch_layout(mut lake, k, pool)?
+    let at: Vec<str> = if path.len() == 0 {
+        if space.len() > 0 { lake.mounts[k].space.clone() } else { lake.here() }
+    } else { path.clone() }
+    let front: Vec<str> = if path.len() == 0 {
+        let f: Vec<str> = [move m_name]
+        f.append_cloned(at)
+        f
+    } else { space.clone() }
+    let .Some((cat, sch)) = resolve_adbc_space(layout, at, cur_cat, cur_sch)? else { return [] }
+    let found: Vec<client.AdbcTableEntry> = adbc_fetch_tables(mut lake, k, cat, sch, pool)?
+    [joined_path(front, t.name) for t in found if is_adbc_view_type(t.typ)]
+}
+
+priv fn is_adbc_view_type(typ: str) -> bool {
+    std.text.lower(typ).contains("view")
+}
+
+/// Walks every schema (and optionally its tables, when `with_tables` is true) on ADBC mount `k`.
+/// Never fetches per-table column schemas.
+priv fn adbc_walk_mount(mut lake: Lake, k: u64, from: Vec<str>, with_tables: bool, pool: objstore.Pool) -> Vec<(Vec<str>, scan.Contents)> needs { objstore.Host } fails { Error } {
+    let layout: AdbcLayout = adbc_fetch_layout(mut lake, k, pool)?
+    let targets: Vec<(Vec<str>, Option<str>, Option<str>)> = []
+    match layout {
+        .Flat { cat } => {
+            if from.len() == 0 || (from.len() == 1 && std.text.eq_ignore_ascii_case(from[0], MAIN)) {
+                targets.push(([MAIN.clone()], cat.clone(), .None))
+            }
+        }
+        .OneLevel { entries, .. } => {
+            for e in entries {
+                if from.len() == 0 || (from.len() == 1 && std.text.eq_ignore_ascii_case(from[0], e.2)) {
+                    targets.push(([e.2.clone()], e.0.clone(), e.1.clone()))
+                }
+            }
+        }
+        .TwoLevel { entries } => {
+            for e in entries {
+                let sp: Vec<str> = [e.2.clone(), e.3.clone()]
+                let keep: bool = if from.len() == 0 { true }
+                    else if from.len() == 1 { std.text.eq_ignore_ascii_case(from[0], e.2) }
+                    else if from.len() == 2 { std.text.eq_ignore_ascii_case(from[0], e.2) && std.text.eq_ignore_ascii_case(from[1], e.3) }
+                    else { false }
+                if keep { targets.push((move sp, e.0.clone(), e.1.clone())) }
+            }
+        }
+    }
+    let out: Vec<(Vec<str>, scan.Contents)> = []
+    if !with_tables {
+        for (sp, _, _) in targets { out.push((sp.clone(), scan.Contents {})) }
+        out.sort_by { (a: (Vec<str>, scan.Contents), b: (Vec<str>, scan.Contents)) -> Ordering => a.0.cmp(b.0) }
+        return out
+    }
+    let (lease, ls) = lease_adbc(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+    for (sp, cat, sch) in targets {
+        let res: Result<Vec<client.AdbcTableEntry>, client.Error> = try ls.conn.adbc_tables(cat, sch, || pool.stopped())
+        match move res {
+            .Ok(ts) => {
+                let tbls: Vec<str> = []
+                let views: Vec<str> = []
+                for t in ts {
+                    if is_adbc_view_type(t.typ) { views.push(t.name.clone()) } else { tbls.push(t.name.clone()) }
+                }
+                out.push((sp.clone(), scan.Contents { tables: move tbls, views: move views }))
+            }
+            .Err(ce) => {
+                if ce.status == 404 || ce.sqlstate == "3F000" {
+                    out.push((sp.clone(), scan.Contents {}))
+                } else {
+                    restore_server_lease(move lease, move ls)
+                    fail stopped_or(adbc_client_error(mut lake, k, ce, []), pool)
+                }
+            }
+        }
+    }
+    restore_server_lease(move lease, move ls)
+    out.sort_by { (a: (Vec<str>, scan.Contents), b: (Vec<str>, scan.Contents)) -> Ordering => a.0.cmp(b.0) }
+    out
+}
+
+/// Builds a `TableInfo` from an Arrow IPC schema message returned by `/v1/adbc/table` or `/v1/schema`.
+priv fn adbc_table_info_from_schema(
+    path: Vec<str>,
+    origin: TableOrigin,
+    mount_name: str,
+    vendor: str,
+    sql_path: str,
+    logical_path: Vec<str>,
+    raw_schema: Vec<u8>,
+    est_rows: Option<u64>,
+    raw_sql: Option<str>,
+) -> TableInfo fails { Error } {
+    let reader: exec.ArrowReader = exec.ArrowReader.start(raw_schema, false) catch { e => fail located("", e) }
+    let (col_names, col_types, col_shapes) = reader.columns()
+    let col_enums: Vec<Vec<str>> = reader.enums()
+    let col_nullable: Vec<bool> = reader.nullable()
+    let col_converted: Vec<bool> = reader.converted()
+    let col_sources: Vec<str> = reader.source_types()
+    let col_unsupported: Vec<str> = reader.unsupported()
+    let col_said: Vec<str> = exec.format_said_types(col_types, col_shapes, col_enums)
+    for c in 0..col_said.len() {
+        if c < col_unsupported.len() && col_unsupported[c].len() > 0 {
+            col_said[c] = col_unsupported[c].clone()
+        }
+    }
+    let fields: Vec<tabular.Field> = []
+    for c in 0..col_names.len() {
+        let nested: Vec<tabular.Part> = if col_types[c] is .Nested(si) { col_shapes[si.to_u64()].clone() } else { [] }
+        let required: bool = c < col_nullable.len() && !col_nullable[c]
+        let is_unsup: bool = c < col_unsupported.len() && col_unsupported[c].len() > 0
+        fields.push(tabular.Field {
+            id: (c + 1).to_i32(),
+            name: col_names[c].clone(),
+            typ: if is_unsup { .Other } else { remote_tabular_type(col_types[c]) },
+            required: required,
+            initial: .Null,
+            nested: move nested,
+            label: col_said[c].clone(),
+        })
+    }
+    let tab = tabular.Table {
+        location: "adbc://$mount_name/${std.text.join(logical_path, ".")}",
+        version: 2,
+        fields: move fields,
+        past: [],
+        specs: [],
+        snapshot: .None,
+        aliases: [],
+    }
+    let adbc_meta = AdbcTableMeta {
+        vendor: vendor.clone(),
+        sql_path: sql_path.clone(),
+        col_names: move col_names,
+        converted: move col_converted,
+        source_types: move col_sources,
+        unsupported: move col_unsupported,
+        raw_sql: raw_sql.clone(),
+    }
+    TableInfo {
+        path: path.clone(),
+        table: move tab,
+        remote: .Some(RemoteTable {
+            mount: mount_name.clone(),
+            path: logical_path.clone(),
+            types: move col_types,
+            said: move col_said,
+            shapes: move col_shapes,
+            enums: move col_enums,
+            estimated_rows: est_rows,
+            adbc: .Some(move adbc_meta),
+        }),
+        origin: origin.clone(),
+    }
+}
+
+/// Opens tables on attached ADBC mounts via `POST /v1/adbc/table` (never via an empty SELECT).
+/// Enforces local access rules and rejects `AT`/version and Iceberg metadata functions before contacting the child.
+priv fn open_adbc_tables(asks: Vec<Wanted>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if asks.len() == 0 { return }
+    for a in asks {
+        check_table_right(lake, a.name, .Select)?
+        if a.version.len() > 0 { fail lake.only_iceberg(a.of, a.name) }
+        if a.name.len() > 0 && is_duck_iceberg_fn(std.text.lower(a.name[a.name.len() - 1])) {
+            fail lake.only_iceberg(a.of, a.name[0..a.name.len() - 1].to_vec())
+        }
+    }
+    let done: Vec<bool> = [false for _ in asks]
+    for i in 0..asks.len() {
+        if done[i] { continue }
+        let k: u64 = asks[i].of
+        let mount_name: str = lake.mounts[k].name.clone()
+        let group: Vec<u64> = []
+        for j in i..asks.len() {
+            if !done[j] && asks[j].of == k {
+                done[j] = true
+                group.push(j)
+            }
+        }
+        let layout: AdbcLayout = adbc_fetch_layout(mut lake, k, pool)?
+        let (vendor, cur_cat, cur_sch): (str, str, str) = if lake.mounts[k].target is .Adbc(am) {
+            (am.info.vendor.clone(), am.info.catalog.clone(), am.info.schema.clone())
+        } else { ("", "", "") }
+        let dialect: Dialect = dialect_for_vendor(vendor)
+        for gi in group {
+            let a: view Wanted = asks[gi]
+            if a.inner.len() == 0 { fail .Catalog { error: .NoTable { name: a.name.clone() } } }
+            let sch_parts: Vec<str> = a.inner[0..a.inner.len() - 1].to_vec()
+            let tbl_want: str = a.inner[a.inner.len() - 1].clone()
+            let .Some((cat, sch)) = resolve_adbc_space(layout, sch_parts, cur_cat, cur_sch)? else {
+                fail .Catalog { error: .NoTable { name: a.name.clone() } }
+            }
+            let (canon_name, raw_schema, est_rows): (str, Vec<u8>, Option<u64>) = fetch_adbc_table_ci(mut lake, k, cat.clone(), sch.clone(), tbl_want, a.name, pool)?
+            let path_parts: Vec<str> = adbc_sql_path_parts(layout, cat, sch, canon_name)
+            let .Some(sql_path) = dialect_quote_path(dialect, path_parts) else {
+                fail said("table name ${std.text.join(a.name, ".")} can't be quoted")
+            }
+            out.push(adbc_table_info_from_schema(
+                a.path.clone(),
+                .Relation { path: a.name.clone() },
+                mount_name.clone(),
+                vendor.clone(),
+                sql_path,
+                path_parts,
+                raw_schema,
+                est_rows,
+                .None,
+            )?)
+        }
+    }
+}
+
+/// Fetches `/v1/adbc/table` matching `want` exactly first, falling back to `/v1/adbc/tables` for a unique case-insensitive match.
+priv fn fetch_adbc_table_ci(
+    mut lake: Lake,
+    k: u64,
+    cat: Option<str>,
+    sch: Option<str>,
+    want: str,
+    shown_name: Vec<str>,
+    pool: objstore.Pool,
+) -> (str, Vec<u8>, Option<u64>) needs { objstore.Host } fails { Error } {
+    let (lease, ls) = lease_adbc(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+    let first: Result<(Vec<u8>, Option<u64>), client.Error> = try ls.conn.adbc_table(cat.clone(), sch.clone(), want.clone(), || pool.stopped())
+    restore_server_lease(move lease, move ls)
+    match move first {
+        .Ok((bytes, est)) => return (want.clone(), move bytes, est),
+        .Err(ce) => {
+            if !(ce.status == 404 || ce.sqlstate == "42P01") {
+                fail stopped_or(adbc_client_error(mut lake, k, ce, [shown_name.clone()]), pool)
+            }
+        }
+    }
+    // Exact match missed (404/42P01): list tables in (cat, sch) and look for a unique case-insensitive match.
+    let listed: Vec<client.AdbcTableEntry> = adbc_fetch_tables(mut lake, k, cat.clone(), sch.clone(), pool)?
+    let names: Vec<str> = [t.name.clone() for t in listed]
+    let .Some(matched) = resolve_ci_unique(names, want, "table")? else {
+        fail .Catalog { error: .NoTable { name: shown_name.clone() } }
+    }
+    let (lease2, ls2) = lease_adbc(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+    let second: Result<(Vec<u8>, Option<u64>), client.Error> = try ls2.conn.adbc_table(cat, sch, matched.clone(), || pool.stopped())
+    restore_server_lease(move lease2, move ls2)
+    match move second {
+        .Ok((bytes, est)) => (move matched, move bytes, est),
+        .Err(ce) => fail stopped_or(adbc_client_error(mut lake, k, ce, [shown_name.clone()]), pool),
+    }
+}
+
+/// Runs `DESCRIBE` for an attached ADBC table directly via `/v1/adbc/table` when `q` is a bare table reference.
+priv fn try_describe_adbc(q: sql.Query, mut lake: Lake, pool: objstore.Pool) -> Option<Vec<Vec<sql.Expr>>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let .Some(name) = whole_table(q) else { return .None }
+    let .Some((k, inner)) = lake.mounted(name) else { return .None }
+    if !mount_is_adbc(lake.mounts[k]) { return .None }
+    let out: Vec<TableInfo> = []
+    open_adbc_tables([Wanted { path: name.clone(), name: name.clone(), of: k, inner: move inner }], mut lake, pool, mut out)?
+    if out.len() != 1 { return .None }
+    let .Some(rt) = out[0].remote else { return .None }
+    let rows: Vec<Vec<sql.Expr>> = []
+    for i in 0..out[0].table.fields.len() {
+        let f: view tabular.Field = out[0].table.fields[i]
+        let nul: str = if f.required { "NO" } else { "YES" }
+        let typ: str = if i < rt.said.len() { rt.said[i].clone() } else { field_type_text(f) }
+        rows.push([word(f.name), word(typ), word(nul), sql.Expr.Null, sql.Expr.Null, sql.Expr.Null])
+    }
+    .Some(move rows)
+}
+
+// ---- Table function `adbc_query(catalog, sql)` ----
+
+priv const ADBC_QUERY_FN: str = "adbc_query"
+
+priv fn is_sql_word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn is_sql_word_part(c: u8) -> bool { is_sql_word_start(c) || (c >= '0' && c <= '9') }
+priv fn is_sql_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 12 || c == 11 }
+
+/// Checks that `sql_text` for `adbc_query` is a single reading statement:
+/// - After whitespace, comments (`--`, `/* ... */`), and opening `(`, the first word must be
+///   `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`, or `PRAGMA`.
+/// - A `WITH` statement must not contain `INSERT`, `UPDATE`, `DELETE`, or `MERGE` as a word outside quotes/comments.
+/// - More than one statement (any non-comment token after `;`) is refused.
+pub fn validate_adbc_query_sql(sql_text: str) fails { Error } {
+    let b: [u8] = std.bytes.of_str(sql_text)
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let first_word: str = ""
+    let seen_semi: bool = false
+
+    while i < n {
+        let c: u8 = b[i]
+        // Whitespace
+        if is_sql_space(c) {
+            i += 1
+            continue
+        }
+        // Line comment `-- ...`
+        if c == '-' && i + 1 < n && b[i + 1] == '-' {
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        // Block comment `/* ... */` (supports nesting)
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                if b[i] == '/' && i + 1 < n && b[i + 1] == '*' {
+                    depth += 1
+                    i += 2
+                } else if b[i] == '*' && i + 1 < n && b[i + 1] == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if depth > 0 { fail said("$ADBC_QUERY_FN SQL has an unterminated block comment") }
+            continue
+        }
+        // Any non-comment token after `;` means more than one statement.
+        if seen_semi {
+            fail said("$ADBC_QUERY_FN only runs one statement at a time")
+        }
+        // Semicolon ends the single statement (trailing whitespace/comments allowed).
+        if c == ';' {
+            seen_semi = true
+            i += 1
+            continue
+        }
+        // Opening brackets before the leading keyword are allowed.
+        if c == '(' && first_word.len() == 0 {
+            i += 1
+            continue
+        }
+        // Single-quoted string literal `'...'` (with `''`)
+        if c == '\'' {
+            if first_word.len() == 0 { fail said("$ADBC_QUERY_FN only runs reading statements (SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, DESC, EXPLAIN, PRAGMA)") }
+            i += 1
+            while i < n {
+                if b[i] == '\'' {
+                    i += 1
+                    if i < n && b[i] == '\'' { i += 1 } else { break }
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        // Double-quoted or backtick-quoted identifier
+        if c == '"' || c == '`' {
+            if first_word.len() == 0 { fail said("$ADBC_QUERY_FN only runs reading statements (SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, DESC, EXPLAIN, PRAGMA)") }
+            let q: u8 = c
+            i += 1
+            while i < n {
+                if b[i] == q {
+                    i += 1
+                    if i < n && b[i] == q { i += 1 } else { break }
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        // Bracket-quoted identifier `[...]` (with `]]`)
+        if c == '[' {
+            if first_word.len() == 0 { fail said("$ADBC_QUERY_FN only runs reading statements (SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, DESC, EXPLAIN, PRAGMA)") }
+            i += 1
+            while i < n {
+                if b[i] == ']' {
+                    i += 1
+                    if i < n && b[i] == ']' { i += 1 } else { break }
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        // Dollar-quoted string `$$...$$` or `$tag$...$tag$`
+        if c == '$' {
+            let j: u64 = i + 1
+            while j < n && is_sql_word_part(b[j]) { j += 1 }
+            if j < n && b[j] == '$' {
+                if first_word.len() == 0 { fail said("$ADBC_QUERY_FN only runs reading statements (SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, DESC, EXPLAIN, PRAGMA)") }
+                let tag: str = sql_text[i..j + 1].clone()
+                let rest: str = sql_text[j + 1..n].clone()
+                if (try rest.find(tag)) is .Ok(pos) {
+                    i = j + 1 + pos + tag.len()
+                    continue
+                }
+                fail said("$ADBC_QUERY_FN SQL has an unterminated dollar-quoted string")
+            }
+            if first_word.len() == 0 { fail said("$ADBC_QUERY_FN only runs reading statements (SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, DESC, EXPLAIN, PRAGMA)") }
+            i += 1
+            continue
+        }
+        // Bare identifier / keyword word
+        if is_sql_word_start(c) {
+            let start: u64 = i
+            while i < n && is_sql_word_part(b[i]) { i += 1 }
+            let word: str = std.text.upper(sql_text[start..i])
+            if first_word.len() == 0 {
+                if !(word is "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "PRAGMA") {
+                    fail said("$ADBC_QUERY_FN only runs reading statements (SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, DESC, EXPLAIN, PRAGMA)")
+                }
+                first_word = move word
+            } else if first_word == "WITH" && (word is "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+                fail said("$ADBC_QUERY_FN WITH statement cannot contain $word")
+            }
+            continue
+        }
+        // Any other punctuation before the leading keyword is invalid.
+        if first_word.len() == 0 {
+            fail said("$ADBC_QUERY_FN only runs reading statements (SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, DESC, EXPLAIN, PRAGMA)")
+        }
+        i += 1
+    }
+    if first_word.len() == 0 {
+        fail said("$ADBC_QUERY_FN SQL cannot be empty")
+    }
+}
+
+/// Opens calls to `adbc_query(catalog, sql)` via `POST /v1/schema` on the named ADBC child.
+/// Enforces access rules and reading-only SQL validation before contacting the child:
+/// - With access rules configured (`lake.access.enabled`), only an unrestricted/admin role may call it.
+/// - Without access rules, clients of a read-only server (`!lake.writes`) cannot call it.
+priv fn open_adbc_queries(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    for c in calls {
+        let .Function { name, args, named, at, .. } = c else { continue }
+        if !std.text.eq_ignore_ascii_case(name, ADBC_QUERY_FN) { continue }
+        if lake.access.enabled {
+            check_admin_only(lake, ADBC_QUERY_FN)?
+        } else if !lake.writes {
+            fail .Forbidden { what: "$ADBC_QUERY_FN is disabled on a read-only server (start with --allow-writes)" }
+        }
+        if named.len() > 0 { fail located(text, at_error(at, "$ADBC_QUERY_FN takes no named arguments")) }
+        if args.len() != 2 { fail located(text, at_error(at, "$ADBC_QUERY_FN takes two arguments: catalog name and SQL")) }
+        let b: Binder = new_binder([], known)
+        let cat_name: str = one_text(mut b, args[0], at) catch { e => fail located(text, e) }
+        let raw_sql: str = one_text(mut b, args[1], at) catch { e => fail located(text, e) }
+        validate_adbc_query_sql(raw_sql)?
+        let .Some(k) = lake.mount_called(cat_name) else {
+            fail located(text, at_error(at, "there is no attached ADBC catalog called '$cat_name'"))
+        }
+        if !mount_is_adbc(lake.mounts[k]) {
+            fail located(text, at_error(at, "'$cat_name' is not attached with TYPE adbc"))
+        }
+        let mount_name: str = lake.mounts[k].name.clone()
+        let vendor: str = if lake.mounts[k].target is .Adbc(am) { am.info.vendor.clone() } else { "" }
+        let (lease, ls) = lease_adbc(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+        let res: Result<Vec<u8>, client.Error> = try ls.conn.schema_of(raw_sql, [], "", || pool.stopped(), true)
+        restore_server_lease(move lease, move ls)
+        let raw_schema: Vec<u8> = match move res {
+            .Ok(b) => move b
+            .Err(ce) => fail stopped_or(adbc_client_error(mut lake, k, ce, []), pool)
+        }
+        out.push(adbc_table_info_from_schema(
+            call_path(at, view),
+            .AdminOnly { what: ADBC_QUERY_FN },
+            mount_name,
+            vendor,
+            "",
+            [ADBC_QUERY_FN],
+            raw_schema,
+            .None,
+            .Some(raw_sql),
+        )?)
+    }
+}

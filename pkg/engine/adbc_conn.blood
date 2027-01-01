@@ -1,0 +1,443 @@
+/// Child process lifecycle (`iceblood adbc-child`), loopback HTTP client pooling, crash detection,
+/// restart on next statement, and secret redaction for attached ADBC databases.
+namespace engine
+
+/// Maximum time to wait for `iceblood adbc-child` to load its driver and report its loopback port.
+priv const ADBC_START_NS: u64 = 60_000_000_000
+
+/// Graceful shutdown wait after closing the child's stdin before killing and reaping it.
+priv const ADBC_STOP_NS: u64 = 3_000_000_000
+
+/// Linear child process handle kept in `std.hot` so copies of `Lake` never duplicate pipes or zombies.
+priv struct AdbcProcess {
+    priv child: std.sys.IoChild,
+    priv owner_pid: u32,
+    priv child_pid: u32,
+    priv port: u16,
+    priv token: str,
+}
+
+priv struct AdbcSlot {
+    priv proc: Vec<AdbcProcess>,
+}
+
+priv enum AdbcReply {
+    Ready(AdbcChildInfo)
+    Error { message: str, sqlstate: str, code: i64 }
+    Invalid
+}
+
+/// Closes stdin, waits up to `timeout_ns`, then aborts and reaps the child.
+priv fn reap_adbc_io(move child: std.sys.IoChild, timeout_ns: u64) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    child.close_stdin()
+    let exited: Option<std.sys.Exit> = (try child.wait_within(timeout_ns)).ok() ?? .None
+    if exited is .Some(code) { return .Some((try child.close_exit()).ok() ?? code) }
+    child.abort()
+    .None
+}
+
+priv fn drop_adbc_process(move p: AdbcProcess) needs { std.sys.Process } {
+    let AdbcProcess { child, owner_pid, .. } = move p
+    if std.sys.Process.pid() != owner_pid {
+        match move child.detach() {
+            .Ok(_) => ()
+            .Err(err) => {
+                let std.sys.IoDetachError { child: c, .. } = move err
+                c.abort()
+            }
+        }
+        return
+    }
+    let _ = reap_adbc_io(move child, ADBC_STOP_NS)
+}
+
+/// Stores `p` in a new shared `std.hot` slot and returns its handle, or `.None` if the slot table is full.
+priv fn create_adbc_slot(move p: AdbcProcess) -> Option<u64> needs { std.sys.Process } {
+    let v: Vec<AdbcProcess> = Vec.new_linear<AdbcProcess>()
+    v.push_linear(move p)
+    match std.hot.try_box_new_shared<AdbcSlot>(AdbcSlot { proc: move v }) {
+        .Ok(h) => .Some(h)
+        .Err(back) => {
+            let AdbcSlot { proc: rem } = move back
+            rem.drain_with(drop_adbc_process)
+            .None
+        }
+    }
+}
+
+/// Closes stdin and reaps the child held by `slot`, if still live. Idempotent across copies of `Lake`.
+priv fn close_adbc_slot(slot: u64) needs { std.sys.Process } {
+    if slot == 0 { return }
+    let key: std.hot.BoxKey<AdbcSlot> = std.hot.box_key<AdbcSlot>()
+    if move (std.hot.try_box_lease<AdbcSlot>(slot, key)) is .Claimed { value: held } {
+        let (lease, box_val) = move held
+        let AdbcSlot { proc } = move box_val
+        proc.drain_with(drop_adbc_process)
+        std.hot.box_retire(move lease)
+    }
+}
+
+/// Polls whether the child in `slot` has exited. Returns `.Some(exit)` if dead or invalid, `.None` if alive.
+priv fn poll_adbc_exit(slot: u64) -> Option<Option<std.sys.Exit>> needs { std.sys.Process } {
+    if slot == 0 { return .Some(.None) }
+    let key: std.hot.BoxKey<AdbcSlot> = std.hot.box_key<AdbcSlot>()
+    match move (std.hot.try_box_lease<AdbcSlot>(slot, key)) {
+        .Claimed { value: held } => {
+            let (lease, box_val) = move held
+            let AdbcSlot { proc } = move box_val
+            let gone: Option<Option<std.sys.Exit>> = if proc.len_linear() == 0 {
+                .Some(.None)
+            } else if std.sys.Process.pid() != proc[0].owner_pid {
+                let pid: u32 = proc[0].child_pid
+                if pid > 0 && (try std.sys.Process.kill(pid.to_u64(), 0)) is .Err(_) { .Some(.None) } else { .None }
+            } else {
+                match try proc[0].child.try_wait() {
+                    .Ok(.Some(exit)) => .Some(.Some(exit))
+                    _ => .None
+                }
+            }
+            std.hot.box_restore(move lease, AdbcSlot { proc: move proc })
+            gone
+        }
+        .Busy => .None
+        .Invalid => .Some(.None)
+    }
+}
+
+/// Stops and reaps all ADBC child processes owned by `l`.
+pub fn Lake.close_adbc(mut l: Lake) needs { std.sys.Process } {
+    let gone: Vec<u64> = std.mem.take(mut l.retired_adbc)
+    for slot in gone { close_adbc_slot(slot) }
+    for i in 0..l.mounts.len() {
+        let old_child: u64 = if l.mounts[i].target is .Adbc(am) { am.child_slot } else { 0 }
+        let old_http: u64 = if l.mounts[i].target is .Adbc(am) { am.http_slot } else { 0 }
+        if old_child != 0 { close_adbc_slot(old_child) }
+        if old_http != 0 { l.retired_servers.push(old_http) }
+        if old_child != 0 || old_http != 0 {
+            if l.mounts[i].target is .Adbc(am) {
+                let next: AdbcMount = am.clone()
+                next.child_slot = 0
+                next.http_slot = 0
+                l.mounts[i].target = .Adbc(move next)
+            }
+        }
+    }
+}
+
+/// Reaps any retired ADBC child handles.
+priv fn reap_adbc(mut l: Lake) needs { std.sys.Process } {
+    if l.retired_adbc.len() == 0 { return }
+    let gone: Vec<u64> = std.mem.take(mut l.retired_adbc)
+    for slot in gone { close_adbc_slot(slot) }
+}
+
+priv fn describe_adbc_exit(exit: Option<std.sys.Exit>) -> str {
+    match exit {
+        .Some(.Code { code }) => "exited with code $code"
+        .Some(.Signal { number }) => "killed by signal $number"
+        _ => "ended unexpectedly"
+    }
+}
+
+/// Encodes the single-line JSON startup payload sent to `iceblood adbc-child` on stdin.
+priv fn encode_adbc_handshake(token: str, am: AdbcMount) -> str {
+    let paths_json: str = "[${std.text.join([std.json.encode<str>(p) for p in am.paths], ",")}]"
+    let opt_pairs: Vec<str> = []
+    for (k, v) in am.options {
+        opt_pairs.push("${std.json.encode<str>(k)}:${std.json.encode<str>(v)}")
+    }
+    let opts_json: str = "{${std.text.join(opt_pairs, ",")}}"
+    "{\"token\":${std.json.encode<str>(token)},\"driver\":${std.json.encode<str>(am.driver)},\"entrypoint\":${std.json.encode<str>(am.entrypoint)},\"paths\":$paths_json,\"options\":$opts_json}\n"
+}
+
+/// Parses the single-line JSON reply from `iceblood adbc-child` stdout.
+priv fn parse_adbc_reply(line: str) -> AdbcReply {
+    let trimmed: str = line.trim().clone()
+    if !trimmed.starts_with("{") { return .Invalid }
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    if (try cur.field("error")) is .Ok(ec) {
+        let msg_opt: Option<str> = if (try ec.field("message")) is .Ok(mc) { (try mc.as_str()).ok() } else { (try ec.as_str()).ok() }
+        if msg_opt is .Some(msg) {
+            let sqlstate: str = if (try ec.field("sqlstate")) is .Ok(sc) { (try sc.as_str()).ok() ?? "" } else { "" }
+            let code: i64 = if (try ec.field("code")) is .Ok(cc) { (try cc.as_i64()).ok() ?? 0 } else { 0 }
+            return .Error { message: move msg, sqlstate: move sqlstate, code: code }
+        }
+    }
+    if (try cur.field("port")) is .Ok(pc) {
+        if (try pc.as_u64()) is .Ok(p) && p > 0 && p <= 65535 {
+            let vendor: str = if (try cur.field("vendor")) is .Ok(c) { (try c.as_str()).ok() ?? "" } else { "" }
+            let vendor_version: str = if (try cur.field("vendor_version")) is .Ok(c) { (try c.as_str()).ok() ?? "" } else { "" }
+            let driver: str = if (try cur.field("driver")) is .Ok(c) { (try c.as_str()).ok() ?? "" } else { "" }
+            let driver_version: str = if (try cur.field("driver_version")) is .Ok(c) { (try c.as_str()).ok() ?? "" } else { "" }
+            let catalog: str = if (try cur.field("catalog")) is .Ok(c) { (try c.as_str()).ok() ?? "" } else { "" }
+            let schema: str = if (try cur.field("schema")) is .Ok(c) { (try c.as_str()).ok() ?? "" } else { "" }
+            return .Ready(AdbcChildInfo {
+                port: p.to_u16(),
+                vendor: move vendor,
+                vendor_version: move vendor_version,
+                driver: move driver,
+                driver_version: move driver_version,
+                catalog: move catalog,
+                schema: move schema,
+            })
+        }
+    }
+    .Invalid
+}
+
+/// Resolves the executable used to launch `adbc-child`.
+priv fn resolve_adbc_program(configured: str) -> str needs { std.sys.Process } fails { Error } {
+    if configured.len() > 0 { return configured.clone() }
+    std.sys.Process.self_path() catch { _ => fail said("can't locate the iceblood executable to launch adbc-child") }
+}
+
+/// Spawns `iceblood adbc-child` for `mount_name`, performs the stdin/stdout handshake, and updates `am`.
+priv fn start_adbc_child(mount_name: str, mut am: AdbcMount) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    let program: str = resolve_adbc_program(am.program)?
+    let raw_tok: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail said("the system gave no random numbers") }
+    let token: str = std.enc.hex_str(raw_tok)
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = ["adbc-child"]
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }) catch { e => {
+        if e.kind is .NotFound {
+            fail said("can't find the iceblood program to start ADBC driver for $mount_name")
+        }
+        fail said("can't start ADBC child for $mount_name: ${std.sys.IoKind.message(e.kind)}")
+    } }
+    let payload: str = encode_adbc_handshake(token, am)
+    child.write_all(std.bytes.of_str(payload)) catch { e => if !(e.kind is .BrokenPipe) {
+        child.abort()
+        fail said("can't send startup options to ADBC child for $mount_name: ${std.sys.IoKind.message(e.kind)}")
+    } }
+    let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    let until: u64 = std.sys.Clock.now() + ADBC_START_NS
+    let line_end: u64 = 0
+    let got_line: bool = false
+    let timed_out: bool = false
+    while !got_line {
+        let at: u64 = std.bytes.find_byte(heard.view_of(), 0, heard.len(), '\n')
+        if at < heard.len() {
+            line_end = at
+            got_line = true
+            break
+        }
+        if heard.len() > 65536 { break }
+        let now: u64 = std.sys.Clock.now()
+        if now >= until {
+            timed_out = true
+            break
+        }
+        match try child.read_stdout_within(mut heard, until - now) {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(e) => {
+                if e.kind is .TimedOut { timed_out = true }
+                break
+            }
+        }
+    }
+    if timed_out {
+        child.abort()
+        fail said("the ADBC driver for $mount_name didn't start within 60 s")
+    }
+    if got_line {
+        let line: str = std.text.from_utf8_lossy(heard.view_range(0, line_end)).clone()
+        match parse_adbc_reply(line) {
+            .Ready(info) => {
+                let child_pid: u32 = child.pid()
+                let proc = AdbcProcess { child: move child, owner_pid: std.sys.Process.pid(), child_pid: child_pid, port: info.port, token: token.clone() }
+                let .Some(slot) = create_adbc_slot(move proc) else {
+                    fail said("too many open ADBC child processes")
+                }
+                am.child_slot = slot
+                am.http_slot = 0
+                am.config = client.Config { url: "http://127.0.0.1:${info.port}", token: move token }
+                am.info = move info
+                return
+            }
+            .Error { message, sqlstate, .. } => {
+                let _ = reap_adbc_io(move child, 1_000_000_000)
+                let clean: str = redact_secrets(message, am.secrets)
+                if sqlstate.len() == 5 {
+                    fail .Raised { code: move sqlstate, what: move clean }
+                }
+                fail said(clean)
+            }
+            .Invalid => ()
+        }
+    }
+    let exit: Option<std.sys.Exit> = reap_adbc_io(move child, 1_000_000_000)
+    fail said("the ADBC child for $mount_name ${describe_adbc_exit(exit)} without reporting its port")
+}
+
+/// Ensures the ADBC child process for mount `k` is running, restarting it if it previously exited.
+priv fn ensure_adbc_alive(mut lake: Lake, k: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Error } {
+    reap_adbc(mut lake)
+    lake.reap_servers()
+    let mount_name: str = lake.mounts[k].name.clone()
+    let .Adbc(am_view) = lake.mounts[k].target else { fail said("$mount_name is not an attached ADBC database") }
+    if am_view.child_slot != 0 && poll_adbc_exit(am_view.child_slot) is .None {
+        return
+    }
+    let am: AdbcMount = am_view.clone()
+    if am.http_slot != 0 {
+        close_server_slot(am.http_slot)
+        am.http_slot = 0
+    }
+    if am.child_slot != 0 {
+        close_adbc_slot(am.child_slot)
+        am.child_slot = 0
+    }
+    start_adbc_child(mount_name, mut am)?
+    lake.mounts[k].target = .Adbc(move am)
+}
+
+/// Leases the pooled loopback HTTP client for ADBC mount `k`, starting/restarting the child if dead.
+priv fn lease_adbc(mut lake: Lake, k: u64, pool: objstore.Pool) -> (std.hot.BoxLease<exec.ServerSlot>, exec.LiveServer) needs { objstore.Host } fails { Error } {
+    ensure_adbc_alive(mut lake, k)?
+    let mount_name: str = lake.mounts[k].name.clone()
+    let .Adbc(am_view) = lake.mounts[k].target else { fail said("$mount_name is not an attached ADBC database") }
+    let http_slot: u64 = am_view.http_slot
+    let cfg: client.Config = am_view.config.clone()
+    let secrets: Vec<str> = am_view.secrets.clone()
+    if http_slot != 0 {
+        match move exec.try_lease_server_slot(http_slot) {
+            .Claimed { lease, live } => return (move lease, move live)
+            .Busy => fail said("attached ADBC database $mount_name is busy with another request")
+            .Invalid => {}
+        }
+    }
+    let (conn, info): (client.Client, client.ServerInfo) = client.Client.connect_interruptible(cfg, || pool.stopped()) catch { e => {
+        fail adbc_client_error(mut lake, k, e, [])
+    } }
+    let ls = exec.LiveServer { conn: move conn, info: move info }
+    let .Some(handle) = exec.create_server_slot(move ls) else {
+        fail said("too many open attached database connections")
+    }
+    if lake.mounts[k].target is .Adbc(am_cur) {
+        let next: AdbcMount = am_cur.clone()
+        next.http_slot = handle
+        lake.mounts[k].target = .Adbc(move next)
+    }
+    let _ = secrets
+    match move exec.try_lease_server_slot(handle) {
+        .Claimed { lease, live } => (move lease, move live)
+        .Busy | .Invalid => fail said("can't lease newly created ADBC connection")
+    }
+}
+
+/// Ensures ADBC mount `k` is alive and connected, returning its [[RemoteEndpoint]] for `Plan.Remote`.
+priv fn ensure_adbc_endpoint(mut lake: Lake, k: u64, pool: objstore.Pool) -> RemoteEndpoint needs { objstore.Host } fails { Error } {
+    let (lease, ls) = lease_adbc(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+    restore_server_lease(move lease, move ls)
+    let .Adbc(am) = lake.mounts[k].target else { fail said("${lake.mounts[k].name} is not an attached ADBC database") }
+    RemoteEndpoint {
+        mount: lake.mounts[k].name.clone(),
+        config: am.config.clone(),
+        pool_slot: am.http_slot,
+        transaction: "",
+        max_streams: 1,
+    }
+}
+
+/// Checks whether the ADBC child for mount `k` has exited (briefly waiting for kernel reapability after socket EOF).
+/// If dead, clears `child_slot` and `http_slot` so the next statement starts a fresh child, and returns the exit description.
+priv fn check_adbc_dead(mut lake: Lake, k: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let .Adbc(am_view) = lake.mounts[k].target else { return .None }
+    let cslot: u64 = am_view.child_slot
+    if cslot == 0 { return .Some("ended unexpectedly") }
+    for i in 0..20 {
+        if poll_adbc_exit(cslot) is .Some(exit) {
+            let desc: str = describe_adbc_exit(exit)
+            let next: AdbcMount = am_view.clone()
+            if next.http_slot != 0 {
+                close_server_slot(next.http_slot)
+                next.http_slot = 0
+            }
+            close_adbc_slot(cslot)
+            next.child_slot = 0
+            lake.mounts[k].target = .Adbc(move next)
+            return .Some(move desc)
+        }
+        if i + 1 < 20 { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    .None
+}
+
+/// Translates a `client.Error` from ADBC mount `k`, checking for mid-query child death and redacting all secrets.
+priv fn adbc_client_error(mut lake: Lake, k: u64, e: client.Error, known_tables: Vec<Vec<str>>) -> Error needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let mount_name: str = lake.mounts[k].name.clone()
+    let secrets: Vec<str> = if lake.mounts[k].target is .Adbc(am) { am.secrets.clone() } else { [] }
+    if e.kind == .Io && e.status == 0 {
+        if check_adbc_dead(mut lake, k) is .Some(desc) {
+            return .Query { line: 0, column: 0, what: "the ADBC driver process for $mount_name $desc" }
+        }
+    }
+    let scrubbed = client.Error {
+        kind: e.kind,
+        message: redact_secrets(e.message, secrets),
+        sqlstate: e.sqlstate.clone(),
+        status: e.status,
+        line: e.line,
+        column: e.column,
+    }
+    client_error(scrubbed, mount_name, "", "", [], known_tables, [])
+}
+
+/// Scrubs all ADBC secrets from `e` and detects mid-query ADBC child crashes when an execution error occurs.
+priv fn finish_adbc_error(mut l: Lake, e: Error) -> Error needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let any_adbc: bool = false
+    for m in l.mounts { if mount_is_adbc(m) { any_adbc = true; break } }
+    if !any_adbc { return e.clone() }
+    // Check if any ADBC child died during the failed statement.
+    for k in 0..l.mounts.len() {
+        if !mount_is_adbc(l.mounts[k]) { continue }
+        let cslot: u64 = if l.mounts[k].target is .Adbc(am) { am.child_slot } else { 0 }
+        if cslot == 0 { continue }
+        // On a connection/IO error from loopback, wait briefly for exit status just like `adbc_client_error`.
+        let io_like: bool = match e {
+            .Query { what, .. } => what.contains("connection") || what.contains("127.0.0.1") || what.contains("lost") || what.contains("ended") || what.contains("closed") || what.contains("broken") || what.contains("reset"),
+            .Disk { .. } => true,
+            _ => false,
+        }
+        if io_like {
+            if check_adbc_dead(mut l, k) is .Some(desc) {
+                return .Query { line: 0, column: 0, what: "the ADBC driver process for ${l.mounts[k].name} $desc" }
+            }
+        } else if poll_adbc_exit(cslot) is .Some(exit) {
+            let desc: str = describe_adbc_exit(exit)
+            if l.mounts[k].target is .Adbc(am) {
+                let next: AdbcMount = am.clone()
+                if next.http_slot != 0 {
+                    close_server_slot(next.http_slot)
+                    next.http_slot = 0
+                }
+                close_adbc_slot(cslot)
+                next.child_slot = 0
+                l.mounts[k].target = .Adbc(move next)
+            }
+            return .Query { line: 0, column: 0, what: "the ADBC driver process for ${l.mounts[k].name} $desc" }
+        }
+    }
+    let all_secrets: Vec<str> = []
+    for m in l.mounts {
+        if m.target is .Adbc(am) {
+            for s in am.secrets { all_secrets.push(s.clone()) }
+        }
+    }
+    let secs: Vec<str> = build_secret_list(all_secrets)
+    if secs.len() == 0 { return e.clone() }
+    match e {
+        .Query { line, column, what } => .Query { line: line, column: column, what: redact_secrets(what, secs) },
+        .Unsupported { what } => .Unsupported { what: redact_secrets(what, secs) },
+        .Overflow { what } => .Overflow { what: redact_secrets(what, secs) },
+        .Value { what } => .Value { what: redact_secrets(what, secs) },
+        .Disk { what } => .Disk { what: redact_secrets(what, secs) },
+        .Memory { what } => .Memory { what: redact_secrets(what, secs) },
+        .Forbidden { what } => .Forbidden { what: redact_secrets(what, secs) },
+        .Raised { code, what } => .Raised { code: code.clone(), what: redact_secrets(what, secs) },
+        other => other.clone(),
+    }
+}
