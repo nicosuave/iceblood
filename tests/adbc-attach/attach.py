@@ -895,6 +895,7 @@ def test_duckdb_driver(binary: str, drv_info: dict, tmp: Path, seed: int, diff_c
         INSERT INTO d_types VALUES
             (1, '2024-03-31 02:30:00+02', ['1969-12-31 23:59:59.999999+00', NULL], '0101', '123456789012345678901234567890123456789012345', '12:00:00+02', 42, ['1', '00'], [1.5, 2, -3]),
             (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        CREATE TABLE d_dec38 AS SELECT unnest([1, 2, 3]) AS id, unnest(['.12345678901234567890123456789012345677', '.12345678901234567890123456789012345678', '.12345678901234567890123456789012345679'])::DECIMAL(38, 38) AS a;
         CREATE TABLE d_huge AS SELECT 1 AS id, 340282366920938463463374607431768211455::UHUGEINT AS u;
     """)
     con.close()
@@ -977,6 +978,16 @@ def test_duckdb_driver(binary: str, drv_info: dict, tmp: Path, seed: int, diff_c
     check("duckdb: filters on such columns", rc == 0 and parse_csv_rows(out) == [["1"]], f"out={out!r} err={err!r}")
     rc, out, err = run_iceblood(binary, attach + "\nSELECT u FROM ddb.d_huge;", str(folder), env_extra=env_extra)
     check("duckdb: an UHUGEINT over 38 digits is refused", rc != 0 and "-1" not in out, f"out={out!r} err={err!r}")
+
+    # DuckDB reads 0.ddd with 38 decimals as DOUBLE.
+    for cond, want in [("<", "1"), (">", "3"), ("=", "2")]:
+        rc, out, err = run_iceblood(
+            binary,
+            attach + f"\nSELECT id FROM ddb.d_dec38 WHERE a {cond} '0.12345678901234567890123456789012345678'::DECIMAL(38, 38);",
+            str(folder),
+            env_extra=env_extra,
+        )
+        check(f"duckdb: DECIMAL(38,38) {cond} a literal", rc == 0 and parse_csv_rows(out) == [[want]], f"out={out!r} err={err!r}")
 
     # EXPLAIN ANALYZE runs the statement that it explains, so a DELETE in it would empty the table.
     rc, out, err = run_iceblood(
