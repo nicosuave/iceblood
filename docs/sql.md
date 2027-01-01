@@ -299,6 +299,7 @@ What a DuckDB user may notice. See [Functions](functions.md#intentional-differen
 - **`HUGEINT` in files**: `COPY` writes `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Errors in pruned rows**: Files, row groups, and rows that a filter, a top-N query, `MIN`, or `MAX` rules out are not evaluated, so an expression that would fail for them raises no error.
 - **`MERGE`**: Raises an error if several source rows match one target row. DuckDB takes one of them.
+- **`MAP_KEY_VALUE` in Parquet files**: A group without an annotation around one of `MAP_KEY_VALUE` is the map itself. DuckDB reads a struct with the map in it.
 
 ### Different results
 
