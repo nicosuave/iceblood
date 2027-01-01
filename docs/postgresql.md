@@ -44,6 +44,7 @@ Both take the formats `text`, `csv` and `binary`, and the options `DELIMITER`, `
 ## Differences from PostgreSQL
 
 - `LISTEN`, `NOTIFY`, `PREPARE TRANSACTION`, replication, and `SCROLL`/`WITH HOLD` cursors don't exist. Forward-only `DECLARE`/`FETCH`/`CLOSE` cursors inside a transaction and portals with a row limit (`fetch_size`) do.
+- Outside `BEGIN`, the statements of one simple query, or of one pipeline up to its `Sync`, commit one by one, so those before one that fails stay. PostgreSQL undoes them all.
 - [`DO` blocks](sql.md#do-blocks) return command tag `DO`, emit `RAISE NOTICE`/`INFO`/`WARNING`/`DEBUG`/`LOG` as `NoticeResponse` and `RAISE EXCEPTION` as `P0001`, and commit each statement individually outside an explicit transaction.
 - Rows of a portal that are fetched in parts wait in the server: 64 MiB for each client, 256 MiB together. Beyond that the statement fails with `53200`.
 - A message has 16 MiB at most, a row in `COPY` 48 MiB, and a connection keeps 4,096 prepared statements.
