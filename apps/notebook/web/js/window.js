@@ -260,12 +260,17 @@ chooser.onchange = () => {
 // The notebook in the page's address: `#sql=`, which servers don't see, or `?sql=`.
 const linked = () => new URLSearchParams(location.hash.slice(1)).get('sql') ?? new URLSearchParams(location.search).get('sql')
 const linkTo = (text) => `${location.origin}${location.pathname}#sql=${encodeURIComponent(text)}`
+// The first notebook is at the address of the demo itself.
+const visit = ({ slug }) => location.assign(new URL(slug ? `./${slug}/` : './', import.meta.url))
 const copy = (text) => navigator.clipboard?.writeText(text).catch(console.error)
 
 async function open() {
   // The text has to be measured with the fonts that it is drawn in.
   await document.fonts.ready
-  const [{ notebook, setup }, module] = await Promise.all([load('./sample.json', 'json'), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
+  const [{ notebook: first, setup, waits = [] }, notebooks, module] = await Promise.all([load('./sample.json', 'json'), load('./notebooks.json', 'json').catch(() => []), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
+  // The page of a notebook says which one it is.
+  const own = notebooks.find((n) => n.slug === document.documentElement.dataset.notebook)
+  const notebook = own?.file ?? first
   const given = linked()
   const text = given ?? load(notebook, 'text')
   const env = {
@@ -276,6 +281,7 @@ async function open() {
     notebook_link: (p, n) => copy(linkTo(decoder.decode(bytesAt(p, n)))),
     notebook_keep: (p, n) => engine.setup.push(decoder.decode(bytesAt(p, n))),
     notebook_pick: () => chooser.click(),
+    notebook_visit: (p, n) => visit(notebooks.find((x) => x.file === decoder.decode(bytesAt(p, n)))),
   }
   api = (await WebAssembly.instantiate(module, { env })).exports
   api.__wasm_call_ctors?.()
@@ -283,7 +289,10 @@ async function open() {
   surface.fit(1)
   const dark = matchMedia('(prefers-color-scheme: dark)').matches
   const [name, body] = [encoder.encode(given === null ? notebook : 'query.sql'), encoder.encode(await text)]
-  page = lend(name, (a, n) => lend(body, (b, m) => api.notebook_open(surface.width, surface.height, dark, a, n, b, m)))
+  // What reads hundreds of MB isn't downloaded unasked. `?run` asks.
+  const wait = given === null && waits.includes(notebook) && !new URLSearchParams(location.search).has('run')
+  const names = encoder.encode(notebooks.map((n) => n.file).join('\n'))
+  page = lend(name, (a, n) => lend(body, (b, m) => lend(names, (c, l) => api.notebook_open(surface.width, surface.height, dark, a, n, b, m, c, l, wait))))
   listen()
   send(13, 0, 0, 0)
   draw.now()
