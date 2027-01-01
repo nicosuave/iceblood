@@ -115,7 +115,7 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 The engine waits for the network synchronously. With [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) (JSPI) the browser suspends the module meanwhile and requests run concurrently. Without JSPI, requests are synchronous `XMLHttpRequest`s in the worker, one at a time: same answers, about three times slower on cold queries. WebAssembly SIMD is required.
 
-The package is tested in Chromium 159 and Firefox 162, not in Safari.
+The package is tested in Chromium 161, Firefox 162, and WebKit 27.2, Safari's engine, but not in the Safari app. The WebKit tests run TPC-H at SF1 over Iceberg, the demo page, and the package with and without a bundler, with the 512 KB of stack that a worker has on macOS.
 
 ## Notebook
 
