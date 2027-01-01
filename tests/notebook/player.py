@@ -8,7 +8,7 @@ from playwright.sync_api import sync_playwright
 SANDBOX='allow-popups allow-same-origin allow-scripts allow-presentation'; ALLOW='autoplay; fullscreen; web-share'
 # The names of the engine's messages to the window.
 LISTEN="""window.said=[]; const W=Worker; window.Worker=class extends W { constructor(...a){ super(...a); this.addEventListener('message',({data})=>{
-  if(data.module) return; if(!data.said) return said.push(['Broken']); const t=new TextDecoder().decode(data.said); const n=t.indexOf('\\n')
+  if(data.module||data.over) return; if(!data.said) return said.push(['Broken']); const t=new TextDecoder().decode(data.said); const n=t.indexOf('\\n')
   said.push(Object.entries(JSON.parse(new TextDecoder().decode(data.said.subarray(n+1,n+1+Number(t.slice(0,n).split(' ')[0])))))[0]) }) } }"""
 # What X adds to the address.
 ADDED='autoplay=1&auto_play=true'
