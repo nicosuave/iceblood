@@ -51,6 +51,35 @@ def shapes():
         assert rows(cur, "select t::varchar from shapes") == [("23:59:59.999999999",), ("00:00:00",), (None,), ("23:59:59.999999999",)]
 
 
+def under_nulls():
+    """Keys of dictionaries inside of nulls. pyarrow leaves 0 there, which an empty dictionary doesn't have."""
+    word = pa.dictionary(pa.int32(), pa.string())
+    f = pa.struct([("f", word)])
+    columns = {
+        "struct": pa.array([None], f),
+        "struct and value": pa.array([None, {"f": None}], f),
+        "list": pa.array([[None]], pa.list_(f)),
+        "large list": pa.array([[None], None, []], pa.large_list(f)),
+        "fixed list": pa.array([None, [None, None]], pa.list_(f, 2)),
+        "two levels": pa.array([None, {"g": None}, {"g": {"f": None}}], pa.struct([("g", f)])),
+        "some values": pa.array([{"f": "a"}, None, {"f": "b"}, {"f": None}], f),
+    }
+    keys = pa.DictionaryArray.from_arrays(pa.array([1, 50_000_000, -1, 0], pa.int32()), pa.array(["a", "b"]), safe=False)
+    hidden = pa.array([False, True, True, False])
+    columns["far key in a struct"] = pa.StructArray.from_arrays([keys], ["f"], mask=hidden)
+    columns["far keys in a list"] = pa.ListArray.from_arrays(pa.array([0, 1, 3, 4], pa.int32()), keys, mask=pa.array([False, True, False]))
+    want = {"far key in a struct": [{"f": "b"}, None, None, {"f": "a"}], "far keys in a list": [["b"], None, ["a"]]}
+    with inside() as conn, conn.cursor() as cur:
+        for name, column in columns.items():
+            table = pa.table({"v": column})
+            assert cur.adbc_ingest("under_nulls", table, mode="replace") == len(column), name
+            got = query(conn, "select v from under_nulls").column(0).to_pylist()
+            assert got == (want.get(name) or column.to_pylist()), (name, got)
+        shown = pa.StructArray.from_arrays([keys], ["f"], mask=pa.array([False, True, False, False]))
+        refuse("ingestion: a key outside its dictionary that shows", lambda: cur.adbc_ingest("outside", pa.table({"v": shown})), "dictionary")
+        refuse("ingestion: a key outside its dictionary", lambda: cur.adbc_ingest("outside", pa.table({"v": keys})), "dictionary")
+
+
 def failures_leave_nothing():
     def broken():
         yield pa.record_batch({"a": [1, 2]})
@@ -181,6 +210,7 @@ def rows_for_a_query():
 
 def all_checks(where):
     check(f"ingestion{where}: nested, dictionary and other columns", shapes)
+    check(f"ingestion{where}: dictionaries under nulls", under_nulls)
     check(f"ingestion{where}: failures leave nothing behind", failures_leave_nothing)
     check(f"ingestion{where}: names, order of columns, temporary tables", names)
     check(f"ingestion{where}: transactions", in_transaction)

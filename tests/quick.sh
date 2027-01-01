@@ -73,6 +73,7 @@ ducklake/hostile.py
 ducklake/writes.py 1 25
 ducklake/writes.py 3 25 --mixed
 ducklake/writers.py 1 10
+ducklake/transactions.py
 mcp/pipe.py 1 8 2
 pgwire/run.py
 pgwire/differential.py
@@ -181,6 +182,7 @@ sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100
 sql-compare/few_valid.py 1 100
 sql-compare/delta_pages.py 1 100
+page-cache/kept_deltas.py 1 40
 sql-compare/lists_apart.py 1 100
 nested/short_lists.py 1 150
 nested/struct_keys.py 1 200
