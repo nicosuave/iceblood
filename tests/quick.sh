@@ -74,6 +74,7 @@ ducklake/writes.py 1 25
 ducklake/writes.py 3 25 --mixed
 ducklake/writers.py 1 10
 ducklake/transactions.py
+ducklake/races.py
 mcp/pipe.py 1 8 2
 pgwire/run.py
 pgwire/differential.py
@@ -114,6 +115,7 @@ sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
 sql-compare/edge_shapes.py 1 3000
 sql-compare/window_keys.py 1 100
+sql-compare/wanted_partitions.py 1 40
 sql-compare/stacked_windows.py 1 40
 sql-compare/laid_windows.py 1 40
 sql-compare/split_windows.py 1 8

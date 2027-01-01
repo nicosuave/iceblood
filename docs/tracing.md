@@ -31,7 +31,7 @@ Attributes follow the OpenTelemetry [database](https://opentelemetry.io/docs/spe
 
 - **HTTP clients**: `iceblood serve` reads the W3C `traceparent` and `tracestate` request headers, so its spans join the caller's trace.
 - **ADBC**: set `adbc.telemetry.trace_parent` on a database, connection, or statement.
-- **CLI**: set `TRACEPARENT` (and `TRACESTATE`) in the environment.
+- **CLI, notebook engine**: set `TRACEPARENT` (and `TRACESTATE`) in the environment.
 
 With the default sampler, a caller that marks its trace as not sampled turns tracing off for that request.
 

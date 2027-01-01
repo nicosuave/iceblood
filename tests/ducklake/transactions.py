@@ -206,6 +206,22 @@ try:
         at = time.monotonic(); assert S.commit(turn) is None
         assert time.monotonic() - at > 1.5
         print('COMMIT waits for the lock of another connection')
+    else:
+        # One that loses the next snapshot for 30 seconds gives up, and can be run again.
+        if POSTGRES:
+            by_server('postgres', POSTGRES, f'create function {SPACE}.lose() returns trigger language plpgsql as $$begin raise unique_violation; end$$')
+            by_server('postgres', POSTGRES, f'create trigger lose before insert on {SPACE}.ducklake_snapshot for each row execute function {SPACE}.lose()')
+        else: by_server('mysql', MYSQL, f"create trigger {SPACE}.lose before insert on {SPACE}.ducklake_snapshot for each row signal sqlstate ''23000''")
+        rows = ice(BOTH); before = files(); said = {}
+        def loses(q): status, data = S.ask('query', q); said[q] = json.loads(data)['error']['sqlstate'] if status != 200 else status
+        both = [threading.Thread(target=loses, args=(q,)) for q in ("insert into lake.orders values (800, 'l')", 'create table lake.lost (i int)')]
+        for t in both: t.start()
+        for t in both: t.join()
+        if POSTGRES: by_server('postgres', POSTGRES, f'drop function {SPACE}.lose() cascade')
+        else: by_server('mysql', MYSQL, f'drop trigger {SPACE}.lose')
+        assert set(said.values()) == {'40001'}, said
+        same(rows); assert files() == before
+        print('a statement that always loses: 40001')
     if POSTGRES:
         # Without an answer to COMMIT nobody knows whether the catalog names the files, so they stay.
         at = dict(re.findall(r'(\w+)=(\S+)', POSTGRES)); cut = Cut(at['host'], int(at.get('port', 5432)))
@@ -219,6 +235,11 @@ try:
                 assert said == '08007', (how, said)
                 assert files() == before
                 same(rows if how == 'before' else [str(int(r) + 1) for r in rows])
+                # A statement outside of a transaction says so too.
+                rows = ice(BOTH); cut.how = how
+                status, data = other.ask('query', "insert into lake.orders values (901, 'u')"); cut.how = None
+                assert json.loads(data)['error']['sqlstate'] == '08007', (how, data)
+                same(rows if how == 'before' else [str(int(rows[0]) + 1), rows[1]])
         finally: other.p.terminate(); other.p.wait(20)
         print('unknown outcome: 08007, and the files stay')
 finally:

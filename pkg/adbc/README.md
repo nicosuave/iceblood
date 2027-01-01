@@ -139,7 +139,9 @@ cur.adbc_ingest("events", table_or_reader, mode="create")   # or append, replace
 - **Columns** are matched by name. A new table has the closest types: fields that aren't nullable become `NOT NULL`, dictionaries are decoded, seconds and
   milliseconds become microseconds, half floats `FLOAT`, and decimals with a negative scale `NUMERIC(p, 0)`.
 - **Transactions**: all rows are one transaction, or part of the connection's if autocommit is off. A failure or a cancel leaves nothing behind.
-- **Memory**: rows are gathered up to an eighth of the memory limit, 16 to 512 MiB, and each such portion is written as an `INSERT`.
+- **Memory**: rows are gathered up to an eighth of the memory limit, 16 to 512 MiB, and each such portion is written as an `INSERT`. The texts of a
+  dictionary column count once for each batch, however many rows have them. Dictionaries inside of lists and structs are decoded, a part of the
+  batch at a time.
 - **Refused**: maps, unions, durations and decimals of 256 bits.
 
 With `uri`, the rows are uploaded to the server, or go into a temporary table or an attached catalog of the session. With a process of its own, there is no bulk ingestion.

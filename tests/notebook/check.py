@@ -5,14 +5,16 @@ Arrow.
 """
 import json, os, subprocess, sys, tempfile, threading, time
 import ipc
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tracing"))
+import sink
 
 BIN = os.path.abspath(sys.argv[1])
 SLOW = "select count(*) from range(200000) a, range(200000) b where a.range * b.range % 7 = 3"
 
 
 class Engine:
-    def __init__(self, folder):
-        self.p = subprocess.Popen([BIN, "notebook", "--engine", "--no-init", "--folder", folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def __init__(self, folder, **env):
+        self.p = subprocess.Popen([BIN, "notebook", "--engine", "--no-init", "--folder", folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=os.environ | env)
         self.ready = self.hear("Ready")
 
     def say(self, kind, **fields):
@@ -162,6 +164,24 @@ def beside(e):
     same(e.hear("Failed")["id"], 15)
 
 
+def traced(folder, lanes):
+    """An exporter takes the spans of all lanes, which follow TRACEPARENT alike."""
+    for sampled in "01", "00":
+        to = sink.Sink()
+        trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+        e = Engine(folder, OTEL_EXPORTER_OTLP_ENDPOINT=to.url, ICEBLOOD_TRACE_SQL="full", TRACEPARENT=f"00-{trace}-00f067aa0ba902b7-{sampled}")
+        same(e.ready["lanes"], lanes)
+        beside(e)
+        for id in range(20, 60): e.start(id, f"select {id} as lane_{id}")
+        same(sorted(e.hear("Done")["id"] for _ in range(20, 60)), list(range(20, 60)))
+        e.p.stdin.close()
+        e.p.wait(10)
+        sent = b"".join(body for _, _, body in to.got)
+        same([id for id in range(20, 60) if f"as lane_{id}".encode() in sent], list(range(20, 60)) if sampled == "01" else [])
+        same(bytes.fromhex(trace) in sent, sampled == "01")
+        to.http.shutdown()
+
+
 def overfull(folder):
     """A client that keeps queueing commands while a query runs gets a definite end."""
     e = Engine(folder)
@@ -280,6 +300,7 @@ def main():
         time.sleep(0.3)
         e.p.stdin.close()
         e.p.wait(10)
+        traced(folder, e.ready["lanes"])
     print("notebook engine: all as expected")
 
 
