@@ -5,6 +5,25 @@ import { Host, canSuspend } from './host.js'
 const MB = 1_000_000
 const NOTHING = new Uint8Array()
 
+// A function with 16 locals, which most of the module's have, that counts in `n` how often it gets to call itself:
+// (module (global $n (export "n") (mut i32) (i32.const 0)) (func $f (export "f") (local i64 x 16)
+//   (global.set $n (i32.add (global.get $n) (i32.const 1))) (call $f) (global.set $n (global.get $n))))
+const COUNTER = 'AGFzbQEAAAABBAFgAAADAgEABgYBfwFBAAsHCQIBZgAAAW4DAAoTAREBEH4jAEEBaiQAEAAjACQACw=='
+
+// How many calls the engine may take for nested SQL. A page can't ask for the size of the stack or change it. WebKit's workers have
+// room for 230 to 1,090 calls of the counter, depending on how far it has compiled that, and for 420 of the engine's, compiled or not.
+// Chromium's have room for 2,900, and the engine's take a little more. Firefox's have room for 4,300, with which the parser's own
+// limits come first.
+function callsLeft() {
+  const counter = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob(COUNTER), (c) => c.charCodeAt(0)))).exports
+  try {
+    counter.f()
+  } catch {
+    const n = counter.n.value
+    return n < 2000 ? 410 : Math.floor(n * 0.9)
+  }
+}
+
 // Host already made independent copies of these slices before the engine reused its buffers.
 function join(rows) {
   const arrow = new Uint8Array(rows.reduce((n, row) => n + row.length, 0))
@@ -40,7 +59,7 @@ export class Session {
     instance.exports.__wasm_call_ctors?.()
     s.#run = suspend ? WebAssembly.promising(instance.exports.web_run) : instance.exports.web_run
     s.#ask = suspend ? WebAssembly.promising(instance.exports.web_ask) : instance.exports.web_ask
-    s.#handle = s.#lend(folder, (at, n) => s.#exports.web_session(memory * MB, cache * MB, connections, at, n))
+    s.#handle = s.#lend(folder, (at, n) => s.#exports.web_session(memory * MB, cache * MB, connections, at, n, callsLeft()))
     if (!s.#handle) throw new QueryError(s.#host.answer.error)
     return s
   }

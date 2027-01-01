@@ -374,15 +374,16 @@ COMMIT;
 
 `COMMIT` makes all changes in one step, and `ROLLBACK` removes the files that were written for them. A CLI invocation that ends without `COMMIT`, or fails, rolls back. Over HTTP and ADBC, transactions are [separate requests](protocol.md#transactions) and [`commit()` / `rollback()`](server.md#transactions).
 
-- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. With `SET immediate_transaction_mode = true`, `BEGIN` reads the metadata of all tables in the current schema, so that they keep the snapshots of that moment. Other sessions see nothing before `COMMIT`. `SHOW TABLES`, `information_schema`, and `duckdb_tables()` include tables that the transaction created.
+- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. An attached DuckLake catalog keeps one snapshot for all its tables. With `SET immediate_transaction_mode = true`, `BEGIN` reads the metadata of all tables in the current schema, so that they keep the snapshots of that moment. Other sessions see nothing before `COMMIT`. `SHOW TABLES`, `information_schema`, and `duckdb_tables()` include tables that the transaction created.
 - **Conflicts**: New rows, and row changes that don't conflict by the rules [above](#concurrent-writers), are committed on top of what other writers did. After a conflict, if another writer changed a table that the transaction altered, or if another writer added rows to a format version 3 table and the transaction updated rows that it had inserted itself (their `_row_id`s are taken), `COMMIT` fails, nothing is changed, and the transaction has to be run again. Changing a table that the transaction has read fails at once if another writer has changed its columns or partitioning since.
-- **History**: Each statement adds a snapshot, as it does outside a transaction.
+- **History**: Each statement adds a snapshot, as it does outside a transaction. In DuckLake, the whole transaction is one snapshot.
 - **Errors**: After a failed statement, only `ROLLBACK` is possible.
 
 | Tables | Changes to several tables |
 |---|---|
 | REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
 | [SQL catalog](storage.md#iceberg-sql-catalogs-postgresql) in PostgreSQL | Atomic, within one catalog |
+| [DuckLake catalog](storage.md#ducklake) | Atomic, within one catalog; only changes of rows |
 | REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error, except by [triggers](sql.md#triggers) in a folder, where the tables are committed one after another |
 
 Transactions support `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
