@@ -18,3 +18,6 @@ changes the line beside it, and GitHub ignores `merge=union`. `run.py --tidy` dr
 its own. If main fails the check, wait for its repair instead of allowing the finding in your branch.
 
 Run `python3 tests/lint/test_run.py` to test the comparison without the compiler.
+
+`python3 tests/lint/notices.py` fails if the notices of the installed Blood list a project that `THIRD_PARTY_NOTICES.md` doesn't name.
+An upgrade of Blood can add one.

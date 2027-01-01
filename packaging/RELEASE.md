@@ -58,7 +58,7 @@ Set `BLOOD_NO_RELR=1` on Linux: by default Blood packs relocations, and glibc be
 ```sh
 export BLOOD_NO_RELR=1
 pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
-pkg/version/stamp.sh blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so
+pkg/version/stamp.sh packaging/driver.sh libadbc_driver_iceblood.so --release
 packaging/archive.sh ./iceblood ./libadbc_driver_iceblood.so linux-x86_64    # dist/iceblood-VERSION-linux-x86_64.tar.gz
 packaging/linux.sh ./iceblood ./libadbc_driver_iceblood.so                   # dist/*.deb and dist/*.rpm
 packaging/check.sh dist                                                      # installs them in Docker containers

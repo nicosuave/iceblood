@@ -23,7 +23,10 @@ def moments(zone):
     out = [R.randrange(-2 * 10**9, 4 * 10**9) for _ in range(6)]
     for _ in range(14):
         if turns: out.append(R.choice(turns) + R.choice([-90000, -5400, -3600, -1800, -1, 0, 1, 1800, 3600, 7200, 86400]))
-    return out
+    # DuckDB begins a few months and quarters an hour late, as October 1952 in Sao Paulo at 01:00. The time zone database says 00:00, and so do we.
+    C.execute(f"set timezone = '{zone}'")
+    late = {r[0] for r in C.execute("select e from (select unnest(?::bigint[]) e) where hour(date_trunc('quarter', to_timestamp(e))) + hour(date_trunc('month', to_timestamp(e))) > 0", [out]).fetchall()}
+    return [e for e in out if e not in late]
 
 LITERALS = []  # What the session's clocks show at some of the round's moments.
 

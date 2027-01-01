@@ -76,10 +76,11 @@ pub struct PgConn {
     priv sess: Option<pgwire.SessionState>
     priv tx_id: str
     priv tx_slot: Option<u64>
-    priv pending_portal: Option<PgPendingPortal>
+    /// One for each suspended portal of `sess`.
+    priv pending: Vec<PgPendingPortal>
     priv cursors: Vec<PgNamedCursor>
     priv copy_in: Option<PgCopyIn>
-    /// Bytes of [[pending_portal]] and [[cursors]] as [[PgShared.kept]] counts them.
+    /// Bytes of [[pending]] and [[cursors]] as [[PgShared.kept]] counts them.
     priv kept: u64
     /// The settings as the session began, for RESET.
     priv first: Vec<(str, str)>
@@ -104,7 +105,7 @@ pub fn PgConn.new(handshake_held: bool) -> PgConn {
         sess: .None,
         tx_id: "",
         tx_slot: .None,
-        pending_portal: .None,
+        pending: [],
         cursors: [],
         copy_in: .None,
         kept: 0,
@@ -114,12 +115,24 @@ pub fn PgConn.new(handshake_held: bool) -> PgConn {
 }
 
 /// Has [[PgShared.kept]] count what this session holds now.
-priv fn PgConn.count_kept(mut pg: PgConn, s: Site) {
-    let now: u64 = if pg.pending_portal is .Some(p) { p.rows.len() } else { 0 }
+fn PgConn.count_kept(mut pg: PgConn, s: Site) {
+    let now: u64 = 0
+    for p in pg.pending { now += p.rows.len() }
     for cur in pg.cursors { now += cur.rows.len() }
     if now > pg.kept { let _ = s.pg.kept.fetch_add(now - pg.kept, .AcqRel) }
     if now < pg.kept { let _ = s.pg.kept.fetch_sub(pg.kept - now, .AcqRel) }
     pg.kept = now
+}
+
+/// Takes out the rows that portal `name` has left.
+priv fn PgConn.take_pending(mut pg: PgConn, name: str) -> Option<PgPendingPortal> {
+    for i in 0..pg.pending.len() {
+        if pg.pending[i].portal_name == name {
+            pg.pending.swap(i, pg.pending.len() - 1)
+            return pg.pending.try_pop()
+        }
+    }
+    .None
 }
 
 /// Bytes of a COPY that wait to be inserted.
@@ -197,7 +210,7 @@ priv fn pg_disconnect(s: Site, mut c: Conn)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Host }
 {
     let .Some(pg) = std.mem.replace(mut c.pg, .None) else { return }
-    pg.pending_portal = .None
+    pg.pending = []
     pg.cursors = []
     pg.count_kept(s)
     if pg.handshake_held {
@@ -503,6 +516,7 @@ priv fn pg_handle_frame(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, msg: 
     let keep: bool = pg_handle_ready_msg(mut c, mut pg, mut sess, mut d, s, msg)?
     let ready: bool = msg is .Sync || msg is .Query { .. } | .CopyDone | .CopyFail { .. } && !sess.copy_in_active && !sess.awaiting_sync
     if ready { s.pg.cancels.with(|mut reg: PgCancels| { reg.note_ready(pg.conn_id) }) }
+    pg.pending.retain { p => sess.is_suspended(p.portal_name) }
     pg.sess = .Some(move sess)
     keep
 }
@@ -615,7 +629,6 @@ priv fn pg_handle_simple_query(mut c: Conn, mut pg: PgConn, mut sess: pgwire.Ses
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
 {
     sess.begin_simple_query()
-    pg.pending_portal = .None
     let stmts: Vec<(u64, str)> = sql.split(raw_sql) catch { sql.SyntaxError { what, .. } => {
         sess.handle_error(pgwire.ErrorInfo.error("42601", what), false, mut pg.tx_buf)
         pg_flush_out(mut c, mut pg, mut d)?
@@ -713,12 +726,10 @@ priv fn pg_exec_one_stmt(
             if deallocate_name is .Some(nm) { sess.close_statement(nm) }
             if close_all_portals {
                 sess.clear_portals()
-                pg.pending_portal = .None
                 pg.cursors = []
             }
             if close_portal_name is .Some(nm) {
                 sess.close_portal(nm)
-                if pg.pending_portal is .Some(pp) && pp.portal_name == nm { pg.pending_portal = .None }
                 pg.cursors = [cur.clone() for cur in pg.cursors if cur.name != nm]
             }
             pgwire.encode_command_complete(tag, mut pg.tx_buf)
@@ -996,7 +1007,7 @@ priv fn pg_emit_part(mut pg: PgConn, mut sess: pgwire.SessionState, move p: PgPe
     if max_rows > 0 && n == max_rows.to_u64() {
         pgwire.encode_portal_suspended(mut pg.tx_buf)
         sess.set_portal_phase(p.portal_name, .Suspended)
-        pg.pending_portal = .Some(move p)
+        pg.pending.push(move p)
         return
     }
     pgwire.encode_command_complete(if p.counted { "${p.tag} $n" } else { p.tag.clone() }, mut pg.tx_buf)
@@ -1273,9 +1284,6 @@ priv fn pg_handle_bind(
             return
         }
     }
-    if pg.pending_portal is .Some(pp) && pp.portal_name == portal {
-        pg.pending_portal = .None
-    }
     match (try sess.bind_portal(portal, statement, param_formats.clone(), params.clone(), result_formats.clone())) {
         .Ok(_) => pgwire.encode_bind_complete(mut pg.tx_buf),
         .Err(we) => sess.handle_error(we.to_error_info(), true, mut pg.tx_buf),
@@ -1319,14 +1327,17 @@ priv fn pg_handle_execute(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionS
     }
 
     if portal.phase == .Suspended {
-        let pend_opt: Option<PgPendingPortal> = std.mem.replace(mut pg.pending_portal, .None)
-        if move pend_opt is .Some(pp) {
-            if pp.portal_name == portal_name {
-                pg_emit_part(mut pg, mut sess, move pp, max_rows)
-                return
-            }
-            pg.pending_portal = .Some(move pp)
+        if sess.tx_status == .Failed {
+            sess.handle_error(pgwire.WireError.AbortedTransaction.to_error_info(), true, mut pg.tx_buf)
+            return
         }
+        if pg.take_pending(portal_name) is .Some(rest) {
+            pg_emit_part(mut pg, mut sess, move rest, max_rows)
+            return
+        }
+        // Its statement has run, and may have changed something: it must not run again.
+        sess.handle_error(pgwire.ErrorInfo.error("55000", "the remaining rows of portal \"$portal_name\" are gone: bind it again"), true, mut pg.tx_buf)
+        return
     }
 
     if portal.kind == .Empty {
@@ -1348,7 +1359,7 @@ priv fn pg_handle_execute(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionS
     )?
     if entered_copy {
         pg_flush_out(mut c, mut pg, mut d)?
-    } else if pg.pending_portal is .None {
+    } else if !sess.is_suspended(portal_name) {
         sess.set_portal_phase(portal_name, .Finished)
     }
 }
@@ -1358,9 +1369,6 @@ priv fn pg_handle_close(mut pg: PgConn, mut sess: pgwire.SessionState, target: p
         .Statement => sess.close_statement(name),
         .Portal => {
             sess.close_portal(name)
-            if pg.pending_portal is .Some(pp) && pp.portal_name == name {
-                pg.pending_portal = .None
-            }
             pg.cursors = [cur.clone() for cur in pg.cursors if cur.name != name]
         }
     }

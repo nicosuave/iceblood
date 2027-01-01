@@ -4,6 +4,7 @@ import struct
 import sys
 
 from wire import (
+    OID_INT2,
     OID_INT4,
     OID_INT8,
     OID_TEXT,
@@ -37,6 +38,30 @@ def run(binary: str):
         with srv.connect() as c:
             c.query("CREATE OR REPLACE TABLE t_ext (id INT, val VARCHAR)")
             c.query("INSERT INTO t_ext VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')")
+
+            # UINT8 is eight bits. An explicit parameter OID takes precedence over cast inference.
+            c.sendall(
+                make_parse("widths", "SELECT $1::UINT8, $2::UINT8", [0, OID_INT8])
+                + make_describe(b"S", "widths")
+                + make_sync()
+            )
+            msgs = c.read_until_rfq()
+            assert tags_of(msgs) == [b"1", b"t", b"T", b"Z"], msgs
+            assert parse_param_description(msgs[1][1]) == [OID_INT2, OID_INT8]
+            assert [f["type_oid"] for f in parse_row_description(msgs[2][1])] == [OID_INT2, OID_INT2]
+
+            # The largest UINT128 has 39 digits, more than a numeric parameter can hold.
+            most = str(2**128 - 1).encode()
+            c.sendall(
+                make_parse("vast", "SELECT $1::UINT128")
+                + make_describe(b"S", "vast")
+                + make_bind("", "vast", params=[most])
+                + make_execute("")
+                + make_sync()
+            )
+            msgs = c.read_until_rfq()
+            assert parse_param_description(msgs[1][1]) == [OID_TEXT]
+            assert [parse_data_row(b) for t, b in msgs if t == b"D"] == [[most]], msgs
 
             # 1. Empty / whitespace / comment-only SQL in Extended Query (named & unnamed)
             for idx, empty_sql in enumerate(["", "   \n\t ", "-- only comment", "/* outer /* inner */ done */"]):
