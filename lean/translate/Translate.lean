@@ -270,6 +270,11 @@ def step (e : Env) (row : Row) : M (Option Step) := do
   | .SliceLen d p | .BufLen d (.place p) =>
     let (value, regs) ← readPlace e p
     bind d (slot p.slot :: regs) s!"length {value}"
+  | .BufSet p i a mode false =>
+    let (value, regs) ← readPlace e p
+    unless regs.isEmpty do throw "a store through an index"
+    let new ← updated e (← slotType p.slot) (slot p.slot) s!"(← store {← unproved mode.1} {value} {reg i} {reg a})" p.path
+    return some ⟨[slot p.slot, reg i, reg a], [slot p.slot], s!"let {slot p.slot} := {new}"⟩
   | .BufPush p a =>
     let (value, regs) ← readPlace e p
     unless regs.isEmpty do throw "push through an index"

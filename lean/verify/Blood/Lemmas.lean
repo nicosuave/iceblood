@@ -101,3 +101,24 @@ theorem slice_all {α : Type} {t : Trap} {xs : List α} (h : xs.length < 2^64) :
   simp [slice, a, b]
 
 end Blood
+
+namespace Blood
+
+theorem toNat_ofNat64 {n : Nat} (h : n < 2^64) : (UInt64.ofNat n).toNat = n := by
+  simp [UInt64.toNat_ofNat']; omega
+
+theorem store_eq {α : Type} {t : Trap} {xs : List α} {i : UInt64} {x : α} (h : i.toNat < xs.length) :
+    store t xs i x = pure (xs.set i.toNat x) := by simp only [store, if_pos h]
+
+theorem index_some {α : Type} {t : Trap} {xs : List α} {i : UInt64} {a : α} (h : xs[i.toNat]? = some a) : index t xs i = pure a := by
+  simp [index, h]
+
+/-- A count of 64 bits cut to 32 keeps its value below 2^32. -/
+theorem cast32 {a : UInt64} (h : a.toNat < 2^32) : (cast a : UInt32).toNat = a.toNat := by
+  simp only [cast, Machine.wrap, Machine.value, UInt32.ofInt, UInt32.toNat_ofNat']; omega
+
+theorem cast64 (a : UInt32) : (cast a : UInt64).toNat = a.toNat := by
+  have := a.toNat_lt
+  simp only [cast, Machine.wrap, Machine.value, UInt64.ofInt, UInt64.toNat_ofNat']; omega
+
+end Blood

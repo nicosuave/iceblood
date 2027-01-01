@@ -74,9 +74,6 @@ theorem skipCorrect : SkipCorrect := by
     · rw [known] at a; exact absurd a (by simp)
     · exact .inr ⟨a.1, by simp, a.2⟩
 
-theorem index_some {α : Type} {t : Trap} {xs : List α} {i : UInt64} {a : α} (h : xs[i.toNat]? = some a) : index t xs i = pure a := by
-  simp [index, h]
-
 /-- An INT64 bound is read as written, or as nothing if it is negative in a column without signs. -/
 theorem int64_bound {bytes : List UInt8} {v : Int64} {leaf : S11} (kind : leaf.phys_type = .Int64) (h : Int64Bytes bytes v) :
     whole_bound.run bytes leaf = pure (.Some v) ∨ whole_bound.run bytes leaf = pure .None := by

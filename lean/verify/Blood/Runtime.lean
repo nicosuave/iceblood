@@ -50,6 +50,9 @@ def index {α : Type} (t : Trap) (xs : List α) (i : UInt64) : Result α :=
   | some x => pure x
   | none => trap t
 
+def store {α : Type} (t : Trap) (xs : List α) (i : UInt64) (x : α) : Result (List α) :=
+  if i.toNat < xs.length then pure (xs.set i.toNat x) else trap t
+
 def length {α : Type} (xs : List α) : Result UInt64 :=
   if xs.length < 2^64 then pure (UInt64.ofNat xs.length) else trap .undefined
 
