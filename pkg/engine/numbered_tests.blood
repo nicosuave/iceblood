@@ -84,6 +84,32 @@ test "sequences in transactions" {
     }
 }
 
+test "a statement that only reads leaves the sequences alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, objstore.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(objstore.slashed(dir.path()))
+        for q in ["create sequence ids", "create temp sequence own", "create macro next() as nextval('ids')"] { let _ = rows_of(q, mut lake, pool)? }
+        for open in [false, true] {
+            if open { let _ = rows_of("begin", mut lake, pool)? }
+            lake.only_reads = true
+            assert rows_of("select nextval('own') > 0", mut lake, pool)? == "true"
+            for q in ["select nextval('ids')", "select setval('ids', 500)", "with x as (select nextval('ids') n) from x", "select next()"] {
+                assert (try run_text(mut lake, pool, q)) is .Err(.Raised { code: "25006", .. })
+                if open {
+                    let _ = rows_of("rollback", mut lake, pool)?
+                    let _ = rows_of("begin", mut lake, pool)?
+                }
+            }
+            lake.only_reads = false
+            if open { let _ = rows_of("rollback", mut lake, pool)? }
+        }
+        assert rows_of("select nextval('ids')", mut lake, pool)? == "1"
+    }
+}
+
 test "two sessions with one sequence" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
         let d: str = files_dir()
@@ -98,6 +124,86 @@ test "two sessions with one sequence" {
         // As far as the first one knows it is there still.
         let _ = rows_of("drop sequence ids", mut b, pool)?
         assert failure("select nextval('ids')", mut a, pool) == "there is no sequence called ids"
+    }
+}
+
+/// The sessions `a` and `b` of one folder in turn: each statement starts with the session that runs it. Returns what the last one answers.
+priv fn in_turns(script: str, mut a: Lake, mut b: Lake, pool: objstore.Pool) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let out: str = ""
+    for one in script.split("; ") {
+        let text: str = one[2..].clone()
+        let got: Result<str, Error> = try { if one.starts_with("a") { rows_of(text, mut a, pool)? } else { rows_of(text, mut b, pool)? } }
+        out = match got { .Ok(x) => x.clone(), .Err(.Query { what, .. }) => what.clone(), .Err(e) => reason(e) }
+    }
+    out
+}
+
+/// How another session puts a sequence of its own in the place of `s`.
+priv const THEIRS: [str; 2] = ["b create or replace sequence s start 500", "b drop sequence s; b create sequence s start 500"]
+
+test "COMMIT drops no sequence that another session made since, and changes nothing then" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer std.sys.Fs.remove_tree(d) ?? ()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let (a, b): (Lake, Lake) = (Lake.folder(d), Lake.folder(d))
+        let _ = in_turns("a create table t (i int)", mut a, mut b, pool)
+        for theirs in THEIRS {
+            let said: str = in_turns("a create or replace sequence s; a begin; a insert into t values (1); a create sequence q; a drop sequence s; $theirs; a commit", mut a, mut b, pool)
+            assert said == "another writer changed s at the same time, so nothing was changed"
+            assert in_turns("b select nextval('s')", mut a, mut b, pool) == "500"
+            assert in_turns("a select count(*) from t", mut a, mut b, pool) == "0"
+            assert in_turns("b select nextval('q')", mut a, mut b, pool) == "there is no sequence called q"
+        }
+        // One that is gone already is a conflict as well, as for a table.
+        assert in_turns("a begin; a drop sequence s; b drop sequence s; a commit", mut a, mut b, pool).contains("another writer changed s")
+        assert in_turns("a select count(*) from t", mut a, mut b, pool) == "0"
+    }
+}
+
+test "ROLLBACK leaves a sequence that another session put in the place of the transaction's own" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer std.sys.Fs.remove_tree(d) ?? ()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let (a, b): (Lake, Lake) = (Lake.folder(d), Lake.folder(d))
+        for theirs in THEIRS {
+            assert in_turns("a begin; a create sequence s; $theirs; a rollback; b select nextval('s')", mut a, mut b, pool) == "500"
+            let _ = in_turns("b drop sequence s", mut a, mut b, pool)
+            // A session that ends rolls back.
+            let c: Lake = Lake.folder(d)
+            let _ = in_turns("a begin; a create sequence s; $theirs", mut c, mut b, pool)
+            assert c.leave(pool)
+            assert in_turns("b select nextval('s')", mut a, mut b, pool) == "500"
+            let _ = in_turns("b drop sequence s", mut a, mut b, pool)
+            // A DROP in the same transaction isn't of its own one either, so it waits for COMMIT.
+            assert in_turns("a begin; a create sequence s; $theirs; a drop sequence s; b select nextval('s')", mut a, mut b, pool) == "500"
+            assert in_turns("a commit; b select nextval('s')", mut a, mut b, pool) == "there is no sequence called s"
+        }
+    }
+}
+
+test "a sequence that others only took numbers from is still the one that a transaction made or dropped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer std.sys.Fs.remove_tree(d) ?? ()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let (a, b): (Lake, Lake) = (Lake.folder(d), Lake.folder(d))
+        // More moves than the table keeps old metadata files for.
+        let moves: str = std.text.join(["b select nextval('s')" for _ in 0..12], "; ")
+        for script in ["a create sequence s; a begin; a drop sequence s; $moves; a commit", "a begin; a create sequence s; $moves; a rollback"] {
+            assert in_turns(script, mut a, mut b, pool) == ""
+            assert in_turns("b select nextval('s')", mut a, mut b, pool) == "there is no sequence called s"
+        }
+        // USE doesn't lead to another sequence.
+        let _ = in_turns("a create schema x; a create sequence x.s start 70; a create sequence s; a begin; a drop sequence s", mut a, mut b, pool)
+        assert set_up("use x", mut a)?
+        assert in_turns("a commit", mut a, mut b, pool) == ""
+        assert in_turns("b select nextval('x.s')", mut a, mut b, pool) == "70"
+        assert in_turns("b select nextval('s')", mut a, mut b, pool) == "there is no sequence called s"
     }
 }
 

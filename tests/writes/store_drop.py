@@ -44,6 +44,18 @@ must("drop view v")
 assert keys("v/") == []
 must("create table t (z int)")
 assert "0" in must("select count(*) from t")
+# Table t and schema t are the same directory.
+must("create view v as select a from t2")
+for name in ("t.b", "v.b"):
+    must(f"create table {name} as select 7 as i")
+for what in ("table t", "view v"):
+    code, _, err = run(f"drop {what}")
+    assert code != 0 and "which is also a schema with b in it" in err, (what, err)
+    assert must(f"select count(*) from {what.split()[1]}")
+for name in ("t.b", "v.b"):
+    assert "7" in must(f"select * from {name}")
+    must(f"drop table {name}")
+must("drop view v")
 for name in ("t", "t2", "s.t"):
     must(f"drop table {name}")
 assert keys("") == [], keys("")
