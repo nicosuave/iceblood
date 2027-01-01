@@ -23,6 +23,34 @@ priv const MAX_SEMI_PART_SHARE: f64 = 0.25
 priv const MIN_SAMPLE_ROWS: f64 = 500_000.0
 /// Factor by which per-column scan keys may exceed the wanted row count before adding a full semi join on `P`.
 priv const SEMI_OVERSHOOT: f64 = 2.0
+/// Minimum ratio of saved windowed rows to effective held rows (`rows + bytes / 64`) for a 2-pass non-partition join.
+/// Calibrated on SF10 `orders` x `lineitem`: windowing costs ~23 ns/row while holding costs ~2-4 ns/row narrow and ~10 ns/row wide;
+/// an 8x margin covers key extraction, Pass 1 abort risk when `rpp` is assumed, and estimate error.
+priv const HOLD_ROW_RATIO: f64 = 8.0
+/// Minimum ratio for a direct 1-pass partition-key join, which drops rows during the scan with no Pass 1 abort risk.
+priv const HOLD_PART_RATIO: f64 = 4.0
+/// Maximum share of `--memory` that an input held early for a window may occupy.
+priv const MAX_HOLD_MEM_SHARE: f64 = 0.25
+/// Windowed-row equivalent cost of adding a Pass 1 scan when the window had no selective filter of its own.
+priv const PASS1_ROW_WEIGHT: f64 = 0.1
+/// Selectivity below which a window's own filter is trusted to already shrink partitions even when `rpp` is assumed.
+priv const PROVEN_TINY_FILTER: f64 = 0.005
+
+/// Summary of a hung window input computed once in [[start_region]] so [[left_first]] can weigh holding the left side
+/// against the windowed rows its keys save.
+@derive(Copy)
+priv struct WindowHint {
+    priv base_rows: f64,
+    priv reads: f64,
+    priv s_filter: f64,
+    priv has_filter: bool,
+    priv rpp: f64,
+    priv certain: bool,
+    priv part_key: bool,
+    priv key_dom: f64,
+    priv key_assumed: bool,
+    priv max_hold_bytes: f64,
+}
 
 /// A chain of optional projections, one or more windows with overlapping `PARTITION BY`, and an eligible base.
 priv struct WantedChain {
@@ -166,27 +194,324 @@ priv fn wanted_windowed(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<ex
     result?
 }
 
-/// Runs a filtered, much smaller scan `k` before a blocking window input `i` in a region so its join keys reach the window.
+/// Runs a scan `k` before a blocking window input `i` in a region when holding `k`'s rows costs less than
+/// the window work its join keys save. Only inner parts and semi-joined scans may thin an outer window;
+/// never anti, left, or mark inputs.
 priv fn before_window(mut r: Runner, w: Work, i: u64) -> Option<u64> {
     if !r.opt.takes(.Keys) || !r.opt.takes(.WantedPartitions) || w.inputs[i].join is .Some(_) { return .None }
     let plan: Plan = w.inputs[i].plan.clone()
-    if !has_wanted_window(r, plan) { return .None }
-    let reads: f64 = reading(mut r, plan)
-    let _ = estimate(mut r, plan)
-    for id in w.inputs[i].ids {
-        let .Some(s) = r.known.lookup(id) else { continue }
-        for k in 0..w.inputs.len() {
-            let x: view Input = w.inputs[k]
-            if k == i || x.table is .Some(_) || !scans(x.plan) || blocks(r, x.plan) || waits(r, x.plan) { continue }
-            if x.raw * 4.0 > reads || x.rows >= x.raw || x.rows >= s.distinct { continue }
-            let same: Vec<u64> = match x.join {
-                .None => if class_of(w, id) is .Some(c) { w.classes[c].clone() } else { [] },
-                .Some(j) => if j.kind == .Semi { tied(j.on, id) } else { [] },
+    let .Some(info) = analyze_window_input(mut r, plan, w.keys) else { return .None }
+    let max_hold: f64 = if r.ctx.memory() == std.u64.MAX { 0.0 } else { r.ctx.memory().to_f64() * MAX_HOLD_MEM_SHARE }
+    let pick: Option<u64> = .None
+    let best_hold: f64 = std.f64.INFINITY
+    for k in 0..w.inputs.len() {
+        let x: view Input = w.inputs[k]
+        if k == i || x.gone || x.table is .Some(_) || !scans(x.plan) || blocks(r, x.plan) || waits(r, x.plan) { continue }
+        let is_semi: bool = match x.join {
+            .None => false,
+            .Some(j) => if j.kind == .Semi && !j.null_aware { true } else { continue },
+        }
+        let hold_bytes: f64 = scan_hold_bytes(r, x)
+        let hold_units: f64 = x.rows + hold_bytes / 64.0
+        if hold_units >= best_hold { continue }
+        let matched: bool = for (top_id, base_id, dom, assumed) in info.col_stats {
+            let same: Vec<u64> = if !is_semi {
+                if class_of(w, top_id) is .Some(c) { w.classes[c].clone() } else { [] }
+            } else if x.join is .Some(j) {
+                tied(j.on, top_id)
+            } else { [] }
+            if !x.ids.any(|y: u64| -> bool { same.contains(y) }) { continue }
+            let part_key: bool = info.shared_p.contains(base_id)
+            if window_worth_keys(info.eff_rows, info.reads, info.s_filter, info.has_filter, info.rpp, info.certain, part_key, dom, assumed, x.rows, x.raw, hold_bytes, max_hold) {
+                break true
             }
-            if x.ids.any(|y: u64| -> bool { same.contains(y) }) { return .Some(k) }
+        } else { false }
+        if matched {
+            best_hold = hold_units
+            pick = .Some(k)
         }
     }
-    .None
+    pick
+}
+
+/// Computes a [[WindowHint]] for a hung window input so [[left_first]] can run the outer/left side before it
+/// on semi, anti, left, and mark joins (never when `null_aware` or right-preserving).
+priv fn hung_window_hint(mut r: Runner, plan: Plan, j: JoinInfo, mine: Vec<u64>, ks: Vec<Keys>) -> Option<WindowHint> {
+    if j.null_aware || j.keeps_right() || !(j.kind is .Semi | .Anti | .Left | .Mark) { return .None }
+    let .Some(info) = analyze_window_input(mut r, plan, ks) else { return .None }
+    let best_part: Option<(f64, bool)> = .None
+    let best_other: Option<(f64, bool)> = .None
+    for e in j.on {
+        let .Some((a, z)) = column_pair(e) else { continue }
+        if mine.contains(a) == mine.contains(z) { continue }
+        let top_id: u64 = if mine.contains(a) { a } else { z }
+        for (tid, base_id, dom, assumed) in info.col_stats {
+            if tid != top_id { continue }
+            if info.shared_p.contains(base_id) {
+                if best_part is .None || dom > (best_part ?? (0.0, false)).0 { best_part = .Some((dom, assumed)) }
+            } else {
+                if best_other is .None || dom > (best_other ?? (0.0, false)).0 { best_other = .Some((dom, assumed)) }
+            }
+        }
+    }
+    let (part_key, key_dom, key_assumed): (bool, f64, bool) = match best_part {
+        .Some((d, a)) => (true, d, a),
+        .None => match best_other {
+            .Some((d, a)) => (false, d, a),
+            .None => return .None,
+        },
+    }
+    let max_hold: f64 = if r.ctx.memory() == std.u64.MAX { 0.0 } else { r.ctx.memory().to_f64() * MAX_HOLD_MEM_SHARE }
+    .Some(WindowHint {
+        base_rows: info.eff_rows,
+        reads: info.reads,
+        s_filter: info.s_filter,
+        has_filter: info.has_filter,
+        rpp: info.rpp,
+        certain: info.certain,
+        part_key: part_key,
+        key_dom: key_dom,
+        key_assumed: key_assumed,
+        max_hold_bytes: max_hold,
+    })
+}
+
+/// Whether the left side `ls` (estimated `most` rows) should materialize before hung window `i` so its keys thin the window.
+priv fn window_wants_left(w: Work, i: u64, j: JoinInfo, ls: u64, most: f64) -> bool {
+    let .Some(h) = w.inputs[i].window_hint else { return false }
+    if j.null_aware || j.keeps_right() || !(j.kind is .Semi | .Anti | .Left | .Mark) { return false }
+    let hold_raw: f64 = 1.0
+    let meta_bytes: f64 = 0.0
+    for k in 0..w.inputs.len() {
+        if (ls >> k) & 1 == 0 { continue }
+        let x: view Input = w.inputs[k]
+        if x.join is .None { hold_raw = std.num.max(hold_raw, x.raw) }
+        if x.table is .None && x.raw_bytes > 0.0 {
+            meta_bytes += x.raw_bytes * std.num.min(most / std.num.max(x.raw, 1.0), 1.0)
+        }
+    }
+    let hold_bytes: f64 = std.num.max(most * left_width(w, ls).to_f64() * 8.0, meta_bytes)
+    window_worth_keys(h.base_rows, h.reads, h.s_filter, h.has_filter, h.rpp, h.certain, h.part_key, h.key_dom, h.key_assumed, most, hold_raw, hold_bytes, h.max_hold_bytes)
+}
+
+/// Whether semi-joined hung window `i` should skip `next_early` so the outer side builds first and feeds it keys.
+priv fn window_waits_left(w: Work, i: u64) -> bool {
+    if w.inputs[i].window_hint is .None { return false }
+    let .Some(j) = w.inputs[i].join else { return false }
+    if j.kind != .Semi || j.null_aware { return false }
+    let parts: u64 = 0
+    for k in 0..w.inputs.len() {
+        if w.inputs[k].join is .None && !w.inputs[k].gone { parts = parts | (1u64 << k) }
+    }
+    parts != 0 && left_first(w, i, j, parts)
+}
+
+/// Compares the cost of holding `hold_rows` / `hold_bytes` against the windowed rows saved by the resulting keys.
+priv fn window_worth_keys(
+    eff_rows: f64,
+    reads: f64,
+    s_filter: f64,
+    has_filter: bool,
+    rpp: f64,
+    certain: bool,
+    part_key: bool,
+    key_dom: f64,
+    key_assumed: bool,
+    hold_rows: f64,
+    hold_raw: f64,
+    hold_bytes: f64,
+    max_hold_bytes: f64,
+) -> bool {
+    if max_hold_bytes > 0.0 && hold_bytes > max_hold_bytes { return false }
+    let dom: f64 = if key_assumed && hold_raw * MOST_REFERENCES >= eff_rows { std.num.min(key_dom, hold_raw) } else { key_dom }
+    let k_share: f64 = std.num.clamp(hold_rows / std.num.max(dom, 1.0), 0.0, 1.0)
+    if k_share >= 1.0 { return false }
+    let hold_units: f64 = hold_rows + hold_bytes / 64.0
+    if part_key {
+        let saved: f64 = eff_rows * (1.0 - k_share)
+        return saved > hold_units * HOLD_PART_RATIO
+    }
+    if eff_rows < MIN_WANTED_ROWS || eff_rows * MAX_READ_PER_ROW < reads || k_share > MAX_EST_PART_SHARE { return false }
+    let s_with: f64 = std.num.clamp(s_filter * k_share, 0.0, 1.0)
+    if s_with >= MAX_EST_PART_SHARE { return false }
+    let part_with: f64 = 1.0 - std.f64.pow(1.0 - s_with, rpp)
+    if part_with > MAX_EST_PART_SHARE { return false }
+    let trust_without: bool = has_filter && (certain || s_filter < PROVEN_TINY_FILTER) && s_filter < MAX_EST_PART_SHARE
+    let part_without: f64 = if trust_without {
+        let p0: f64 = 1.0 - std.f64.pow(1.0 - s_filter, rpp)
+        if p0 <= MAX_EST_PART_SHARE { p0 } else { 1.0 }
+    } else { 1.0 }
+    let pass1_cost: f64 = if part_without < 1.0 { 0.0 } else { reads * PASS1_ROW_WEIGHT }
+    let saved: f64 = eff_rows * (part_without - part_with) - pass1_cost
+    saved > hold_units * HOLD_ROW_RATIO
+}
+
+/// Unpacked byte size of the columns read by `p` before filtering, from file metadata only (0 if unknown).
+priv fn raw_unpacked_bytes(r: Runner, p: Plan) -> f64 {
+    match p {
+        .Scan { table, fields, extra, .. } => {
+            let wanted: Vec<i32> = [r.tables[table].table.fields[f].id for f in fields if f != PLACE]
+            for (_, f) in extra { if f != PLACE { wanted.push(r.tables[table].table.fields[f].id) } }
+            let sum: f64 = 0.0
+            for f in r.stats[table].files { for (id, n) in f.sizes { if wanted.contains(id) { sum += n.to_f64() } } }
+            sum * UNPACKED
+        }
+        .Filter { input, .. } | .Project { input, .. } => raw_unpacked_bytes(r, input),
+        _ => 0.0,
+    }
+}
+
+/// Estimated unpacked bytes of holding scan input `x`'s surviving rows in memory.
+priv fn scan_hold_bytes(r: Runner, x: Input) -> f64 {
+    let rb: f64 = if x.raw_bytes > 0.0 { x.raw_bytes } else { raw_unpacked_bytes(r, x.plan) }
+    let meta: f64 = if rb > 0.0 { rb * std.num.min(x.rows / std.num.max(x.raw, 1.0), 1.0) } else { 0.0 }
+    std.num.max(x.rows * x.ids.len().to_f64() * 8.0, meta)
+}
+
+/// Metadata-only summary of a blocking window input for region ordering (no sampling I/O, restores `r.known`).
+priv struct WindowInputInfo {
+    priv eff_rows: f64,
+    priv reads: f64,
+    priv s_filter: f64,
+    priv has_filter: bool,
+    priv rpp: f64,
+    priv certain: bool,
+    priv shared_p: Vec<u64>,
+    /// `(top_id, base_id, distinct, assumed)` for each output column that maps directly to `base`.
+    priv col_stats: Vec<(u64, u64, f64, bool)>,
+}
+
+/// Extracts metadata-only window structure and column statistics for `plan`, accounting for already-known keys `existing_ks`.
+priv fn analyze_window_input(mut r: Runner, plan: Plan, existing_ks: Vec<Keys>) -> Option<WindowInputInfo> {
+    let cur: Plan = plan.clone()
+    let cur_all: Vec<exec.Ex> = []
+    let cur_ks: Vec<Keys> = existing_ks.clone()
+    // Maps each surviving top output column id to its current column id as we descend.
+    let top_map: Vec<(u64, u64)> = [(id, id) for id in plan.outputs()]
+    while true {
+        match cur {
+            .Filter { input, all } => {
+                for e in all { e.conjuncts(mut cur_all) }
+                cur = input.clone()
+            }
+            .Project { input, items } => {
+                let pids: Vec<u64> = [id for (id, _) in items]
+                let pex: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+                cur_all = push_exprs_through(cur_all, pids, pex)
+                cur_ks = keys_through(r, cur_ks, pids, pex)
+                let next_map: Vec<(u64, u64)> = []
+                for (top_id, cid) in top_map {
+                    let .Some(idx) = place_in(pids, cid) else { continue }
+                    if pex[idx].op == .Col { next_map.push((top_id, pex[idx].v.to_u64())) }
+                }
+                top_map = move next_map
+                cur = input.clone()
+            }
+            .Window { .. } => { break }
+            _ => { return .None }
+        }
+    }
+    cur_all = [e.clone() for e in cur_all if !can_fail(e) && !e.draws() && !e.counts()]
+    let (levels, base) = window_chain(cur)
+    if levels.len() == 0 || !is_near_scan(base) || is_upload_base(r, base) || draws_in(base) || base_can_fail(base) { return .None }
+    let part_cols: Vec<u64> = dedup_ids(common_keys(levels))
+    if part_cols.len() == 0 { return .None }
+    let base_outs: Vec<u64> = base.outputs()
+    for p in part_cols { if !base_outs.contains(p) || !part_type_ok(r.columns[p].typ) { return .None } }
+
+    for lv in levels {
+        match lv {
+            .Window { calls, .. } => {
+                let call_ids: Vec<u64> = [c.id for c in calls]
+                cur_all = [e.clone() for e in cur_all if !e.touches(call_ids)]
+                top_map = [(tid, cid) for (tid, cid) in top_map if !call_ids.contains(cid)]
+            }
+            .Project { items, .. } => {
+                let pids: Vec<u64> = [id for (id, _) in items]
+                let pex: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+                cur_all = push_exprs_through(cur_all, pids, pex)
+                cur_ks = keys_through(r, cur_ks, pids, pex)
+                let next_map: Vec<(u64, u64)> = []
+                for (top_id, cid) in top_map {
+                    let .Some(idx) = place_in(pids, cid) else { continue }
+                    if pex[idx].op == .Col { next_map.push((top_id, pex[idx].v.to_u64())) }
+                }
+                top_map = move next_map
+            }
+            _ => {}
+        }
+    }
+
+    let shared_p: Vec<u64> = equal_below(base, part_cols)
+    let w_filters: Vec<exec.Ex> = [e.clone() for e in cur_all if e.column_list().len() > 0 && e.within(base_outs) && !e.within(shared_p)]
+    let kept_ks: Vec<Keys> = [k.clone() for k in cur_ks if shared_p.contains(k.id)]
+    let prev_w_keys: Vec<Keys> = [k.clone() for k in cur_ks if !shared_p.contains(k.id) && base_outs.contains(k.id)]
+
+    let saved_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (base_rows, _) = estimate(mut r, base)
+    let base_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let eff_rows: f64 = base_rows
+    for k in kept_ks { eff_rows = eff_rows * std.num.clamp(k.share, 0.0, 1.0) }
+    let reads: f64 = quiet_reading(mut r, base)
+
+    let s_filter: f64 = if w_filters.len() > 0 {
+        let filtered: Plan = push_into_near(base, w_filters)
+        let (n, _) = estimate(mut r, filtered)
+        r.known = base_known.clone()
+        std.num.clamp(n / std.num.max(base_rows, 1.0), 0.0, 1.0)
+    } else { 1.0 }
+    for k in prev_w_keys { s_filter = s_filter * std.num.clamp(k.share, 0.0, 1.0) }
+    let has_filter: bool = w_filters.len() > 0 || prev_w_keys.len() > 0
+
+    let (parts, certain) = estimate_parts_meta(r, base, part_cols, base_rows, eff_rows, kept_ks)
+    let rpp: f64 = std.num.max(eff_rows / std.num.max(parts, 1.0), 1.0)
+
+    let col_stats: Vec<(u64, u64, f64, bool)> = []
+    for (top_id, base_id) in top_map {
+        if !base_outs.contains(base_id) { continue }
+        if base_known.lookup(base_id) is .Some(cs) {
+            col_stats.push((top_id, base_id, std.num.max(cs.distinct, 1.0), cs.assumed))
+        }
+    }
+    r.known = move saved_known
+    .Some(WindowInputInfo {
+        eff_rows: eff_rows,
+        reads: reads,
+        s_filter: s_filter,
+        has_filter: has_filter,
+        rpp: rpp,
+        certain: certain,
+        shared_p: move shared_p,
+        col_stats: move col_stats,
+    })
+}
+
+/// Metadata-only partition count estimate (no sampling I/O), used during region ordering.
+priv fn estimate_parts_meta(r: Runner, base: Plan, part_cols: Vec<u64>, base_rows: f64, eff_rows: f64, kept_ks: Vec<Keys>) -> (f64, bool) {
+    let stat_parts: f64 = 1.0
+    let assumed: bool = false
+    for id in part_cols {
+        if r.known.lookup(id) is .Some(c) {
+            stat_parts = stat_parts * std.num.max(c.distinct, 1.0)
+            if c.assumed { assumed = true }
+        } else if r.columns[id].typ == .Bool {
+            stat_parts = stat_parts * 3.0
+        } else {
+            stat_parts = stat_parts * base_rows
+            assumed = true
+        }
+    }
+    if part_cols.len() > 1 && stat_parts > base_rows {
+        let keys: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for id in part_cols]
+        let comb: f64 = combinations(r, base, keys)
+        stat_parts = std.num.min(stat_parts, std.num.max(comb, 1.0))
+        assumed = true
+    }
+    stat_parts = std.num.min(std.num.max(stat_parts, 1.0), base_rows)
+    let certain: bool = !assumed && stat_parts < base_rows * 0.8
+    let scaled: f64 = stat_parts
+    for k in kept_ks { scaled = scaled * std.num.clamp(k.share, 0.0, 1.0) }
+    (std.num.min(std.num.max(scaled, 1.0), eff_rows), certain)
 }
 
 /// Whether `p` is a window (possibly under filters and projections) over a near-scan base with common partition keys.

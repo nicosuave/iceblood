@@ -2,7 +2,8 @@
 # against DuckDB and `--without wanted-partitions`.
 # Covers skewed partitions, NULL keys, 1..3 keys of int/date/text/collated text/decimal/double (-0.0, +0.0, NaN),
 # row_number/rank/lag/lead/first_value/sum/min/avg/count, moving frames, multi-PARTITION BY, OR filters,
-# inner/left/semi/anti joins above windows, CTEs read twice, 1/4/16 workers, and `--memory 200`.
+# inner/left/semi/anti joins (window on outer or inner/right side, EXISTS/NOT EXISTS/IN/NOT IN/LEFT JOIN),
+# correlated EXISTS with <>, NULL join keys, CTEs read twice, 1/4/16 workers, and `--memory 100` / `--memory 200`.
 import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
 
@@ -19,7 +20,9 @@ TMP = tempfile.TemporaryDirectory()
 base_a = f"{TMP.name}/base_0.parquet"
 base_b = f"{TMP.name}/base_1.parquet"
 dim_p = f"{TMP.name}/dim.parquet"
+outer_p = f"{TMP.name}/outer.parquet"
 half = ROWS // 2
+OUTER_ROWS = max(ROWS // 3, 80_000)  # OUTER_ROWS * 4 > ROWS so old `x.raw * 4 <= reads` would skip it
 
 for idx, (path, lo, hi) in enumerate([(base_a, 0, half), (base_b, half, ROWS)]):
     db.execute(
@@ -63,7 +66,7 @@ for idx, (path, lo, hi) in enumerate([(base_a, 0, half), (base_b, half, ROWS)]):
                 case when hash(i, 14) % 15 = 0 then null else (hash(i, 15) % 500)::int - 100 end as val,
                 ((hash(i, 16) % 10000) / 100.0)::decimal(10, 2) as amt,
                 repeat('w' || (i % 17), 4) as note,
-                (hash(i, 17) % 2000)::bigint as jkey
+                case when hash(i, 17) % 40 = 0 then null else (hash(i, 17) % {OUTER_ROWS})::bigint end as jkey
             from range({lo}, {hi}) t(i)
         ) to '{path}' (row_group_size 32768)
         """
@@ -82,10 +85,26 @@ db.execute(
     """
 )
 
+db.execute(
+    f"""
+    copy (
+        select
+            i::bigint as oid,
+            case when i % 25 = 0 then null else i::bigint end as jkey,
+            (i % 50)::int as ocat,
+            (i % 200)::int - 50 as oval,
+            'o' || i as olabel
+        from range(0, {OUTER_ROWS}) t(i)
+    ) to '{outer_p}' (row_group_size 16384)
+    """
+)
+
 BASE_GLOB = f"'{TMP.name}/base_*.parquet'"
 DIM_FILE = f"'{dim_p}'"
+OUTER_FILE = f"'{outer_p}'"
 db.execute(f"create view base as from {BASE_GLOB}")
 db.execute(f"create view dim as from {DIM_FILE}")
+db.execute(f"create view outer_t as from {OUTER_FILE}")
 
 PLAIN_KEYS = ["ki", "ks", "kd", "kdec", "kdbl"]
 ALL_KEYS = PLAIN_KEYS + ["ks collate nocase", "ki % 400"]
@@ -184,15 +203,18 @@ def gen_query(idx):
 
     shape = C([
         "filter_w",
-        "filter_w",
-        "filter_both",
         "filter_both",
         "filter_or",
         "filter_win_only",
         "inner_join_nonpart",
-        "inner_join_nonpart",
+        "inner_join_large_outer",
         "left_join",
+        "left_join_right_window",
         "semi_join",
+        "exists_inner_window",
+        "in_inner_window",
+        "not_exists_inner_window",
+        "not_in_inner_window",
         "anti_join",
         "cte_twice",
     ])
@@ -226,11 +248,28 @@ def gen_query(idx):
             f"from ({win_sub}) t join {{DIM}} d on t.jkey = d.jkey where {dcond}{extra_w}"
         )
         out_floats = {3 + c for c in float_cols}
+    elif shape == "inner_join_large_outer":
+        ocond = C(["o.ocat = 1", "o.ocat in (2, 3)", "o.oid < 800"])
+        extra_w = f" and t.{win_pred}" if R.random() < 0.5 else ""
+        sql = (
+            f"select t.id, t.ki, o.olabel, {', '.join(f't.w{i}' for i in range(ncalls))} "
+            f"from ({win_sub}) t join {{OUTER}} o on t.jkey = o.jkey where {ocond}{extra_w}"
+        )
+        out_floats = {3 + c for c in float_cols}
     elif shape == "left_join":
         sql = (
             f"select t.id, t.ki, d.dlabel, {', '.join(f't.w{i}' for i in range(ncalls))} "
             f"from ({win_sub}) t left join (select jkey, dlabel from {{DIM}} where dcat < 5) d on t.jkey = d.jkey "
             f"where t.{w_pred}"
+        )
+        out_floats = {3 + c for c in float_cols}
+    elif shape == "left_join_right_window":
+        ocond = C(["o.ocat = 1", "o.oid < 500"])
+        extra_on = f" and t.{win_pred}" if R.random() < 0.5 else ""
+        sql = (
+            f"select o.oid, o.jkey, t.id, {', '.join(f't.w{i}' for i in range(ncalls))} "
+            f"from {{OUTER}} o left join ({win_sub}) t on t.jkey = o.jkey{extra_on} "
+            f"where {ocond}"
         )
         out_floats = {3 + c for c in float_cols}
     elif shape == "semi_join":
@@ -245,6 +284,33 @@ def gen_query(idx):
                 f"where exists (select 1 from {{DIM}} d where d.jkey = t.jkey and d.dcat = 1)"
             )
         out_floats = {3 + c for c in float_cols}
+    elif shape == "exists_inner_window":
+        ocond = C(["o.ocat = 1", "o.oid < 600"])
+        ne_pred = " and t.val <> o.oval" if R.random() < 0.5 else ""
+        sql = (
+            f"select o.oid, o.jkey, o.oval from {{OUTER}} o "
+            f"where {ocond} and exists (select 1 from ({win_sub}) t where t.jkey = o.jkey and t.{win_pred}{ne_pred})"
+        )
+    elif shape == "in_inner_window":
+        ocond = C(["o.ocat = 1", "o.oid < 600"])
+        sql = (
+            f"select o.oid, o.jkey, o.oval from {{OUTER}} o "
+            f"where {ocond} and o.jkey in (select t.jkey from ({win_sub}) t where t.{win_pred})"
+        )
+    elif shape == "not_exists_inner_window":
+        ocond = C(["o.ocat = 1", "o.oid < 600"])
+        sql = (
+            f"select o.oid, o.jkey, o.oval from {{OUTER}} o "
+            f"where {ocond} and not exists (select 1 from ({win_sub}) t where t.jkey = o.jkey and t.{win_pred})"
+        )
+    elif shape == "not_in_inner_window":
+        ocond = C(["o.ocat = 1", "o.oid < 400"])
+        # Half keep NULLs in subquery jkey (NOT IN must yield 0 rows), half exclude NULLs.
+        nonnull = " and t.jkey is not null" if R.random() < 0.5 else ""
+        sql = (
+            f"select o.oid, o.jkey, o.oval from {{OUTER}} o "
+            f"where {ocond} and o.jkey not in (select t.jkey from ({win_sub}) t where t.{win_pred}{nonnull})"
+        )
     elif shape == "anti_join":
         sql = (
             f"select id, ki, tag, {w_out} from ({win_sub}) t "
@@ -299,11 +365,132 @@ def run_iceblood(sql, workers, mem_args, extra_args=()):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
 
 
-ok = bad = skipped = used = semi_used = empty_used = 0
+def outer_before_base(stderr):
+    """True when outer.parquet was scanned before base_*.parquet in `--stats` trace."""
+    oi = stderr.find("outer.parquet:")
+    bi = stderr.find("base_*.parquet:")
+    return oi != -1 and bi != -1 and oi < bi
+
+
+# Deterministic checks proving the new join-before-window order ran across inner, EXISTS, IN, NOT EXISTS,
+# and RIGHT side of LEFT JOIN (with `--memory 100`), plus soundness traps (NOT IN with NULLs, LEFT side of
+# LEFT JOIN, OUTER side of NOT EXISTS, all-NULL outer keys, correlated EXISTS with <>, CTE read twice).
+DET_WIN = (
+    "select id, ki, ks, val, flag, jkey, "
+    "lag(val) over (partition by ki, ks order by id) as pv "
+    "from {BASE}"
+)
+DET_CASES = [
+    (
+        "det_inner_large_outer",
+        True,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select o.oid, h.id, h.pv from h join {{OUTER}} o on h.jkey = o.jkey where o.ocat = 1 and h.flag = 'cold' and h.pv is not null",
+    ),
+    (
+        "det_exists_inner_corr_ne",
+        True,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select o.oid, o.jkey from {{OUTER}} o where o.ocat = 1 and exists (select 1 from h where h.jkey = o.jkey and h.val <> o.oval and h.pv is not null)",
+    ),
+    (
+        "det_in_inner",
+        True,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select o.oid, o.jkey from {{OUTER}} o where o.ocat = 1 and o.jkey in (select h.jkey from h where h.pv is not null)",
+    ),
+    (
+        "det_not_exists_inner",
+        True,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select o.oid, o.jkey from {{OUTER}} o where o.ocat = 1 and not exists (select 1 from h where h.jkey = o.jkey and h.pv > 0)",
+    ),
+    (
+        "det_left_join_right_window",
+        True,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select o.oid, o.jkey, h.id, h.pv from {{OUTER}} o left join h on h.jkey = o.jkey and h.pv > 0 where o.ocat = 1",
+    ),
+    (
+        "det_not_in_with_nulls",
+        False,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select o.oid, o.jkey from {{OUTER}} o where o.ocat = 1 and o.jkey not in (select h.jkey from h where h.pv > 0)",
+    ),
+    (
+        "det_not_in_without_nulls",
+        False,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select o.oid, o.jkey from {{OUTER}} o where o.ocat = 1 and o.jkey not in (select h.jkey from h where h.pv > 0 and h.jkey is not null)",
+    ),
+    (
+        "det_left_join_left_window",
+        False,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select count(*), count(o.oid), sum(coalesce(h.pv, 0)) from h left join (select oid, jkey from {{OUTER}} where ocat = 1) o on o.jkey = h.jkey where h.flag = 'hot'",
+    ),
+    (
+        "det_not_exists_outer_window",
+        False,
+        [],
+        f"with h as ({DET_WIN}) select count(*), sum(coalesce(h.pv, 0)) from h where h.flag = 'hot' and not exists (select 1 from {{OUTER}} o where o.jkey = h.jkey and o.ocat = 1)",
+    ),
+    (
+        "det_all_null_outer_left",
+        False,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select o.oid, h.id from {{OUTER}} o left join h on h.jkey = o.jkey and h.pv > 0 where o.ocat = 1 and o.jkey is null",
+    ),
+    (
+        "det_cte_twice",
+        False,
+        ["--memory", "100"],
+        f"with h as ({DET_WIN}) select (select count(*) from {{OUTER}} o where o.ocat = 1 and exists (select 1 from h where h.jkey = o.jkey and h.pv > 0)) + (select count(*) from {{OUTER}} o where o.ocat = 2 and exists (select 1 from h where h.jkey = o.jkey and h.pv < 0))",
+    ),
+]
+
+ok = bad = skipped = used = semi_used = empty_used = new_order_used = 0
+
+for name, expect_new_order, mem_args, tmpl in DET_CASES:
+    duck_sql = tmpl.format(BASE="base", DIM="dim", OUTER="outer_t")
+    ice_sql = tmpl.format(BASE=BASE_GLOB, DIM=DIM_FILE, OUTER=OUTER_FILE)
+    want = norm_rows(db.execute(duck_sql).fetchall(), set())
+    p = run_iceblood(ice_sql, 4, mem_args, ("--stats",))
+    if p.returncode != 0:
+        bad += 1
+        print(f"BAD DET rc={p.returncode} {name}\n  {ice_sql}\n  {p.stderr[-500:]}", flush=True)
+        continue
+    got = norm_rows([r for r in list(csv.reader(io.StringIO(p.stdout)))[1:] if r], set())
+    if got != want:
+        bad += 1
+        print(f"BAD DET MISMATCH {name}: got({len(got)}) vs want({len(want)})\n  {ice_sql}", flush=True)
+        continue
+    fired = "wanted partitions:" in p.stderr
+    ordered = outer_before_base(p.stderr)
+    if expect_new_order:
+        if not (ordered and fired):
+            bad += 1
+            print(f"BAD DET ORDER {name}: outer_before_base={ordered} wanted_fired={fired}\n  {p.stderr[-800:]}", flush=True)
+            continue
+        new_order_used += 1
+    if fired:
+        used += 1
+    p2 = run_iceblood(ice_sql, 4, mem_args, ("--without", "wanted-partitions"))
+    if p2.returncode != 0:
+        bad += 1
+        print(f"BAD DET --without rc={p2.returncode} {name}\n  {p2.stderr[-400:]}", flush=True)
+        continue
+    got2 = norm_rows([r for r in list(csv.reader(io.StringIO(p2.stdout)))[1:] if r], set())
+    if got2 != want:
+        bad += 1
+        print(f"BAD DET --without MISMATCH {name}: got2({len(got2)}) vs want({len(want)})", flush=True)
+        continue
+    ok += 1
+
 for i in range(N):
     tmpl, float_cols, shape = gen_query(i)
-    duck_sql = tmpl.format(BASE="base", DIM="dim")
-    ice_sql = tmpl.format(BASE=BASE_GLOB, DIM=DIM_FILE)
+    duck_sql = tmpl.format(BASE="base", DIM="dim", OUTER="outer_t")
+    ice_sql = tmpl.format(BASE=BASE_GLOB, DIM=DIM_FILE, OUTER=OUTER_FILE)
     try:
         want = norm_rows(db.execute(duck_sql).fetchall(), float_cols)
     except duckdb.Error:
@@ -311,7 +498,7 @@ for i in range(N):
         continue
 
     workers = C([1, 4, 16])
-    mem_args = C([[], [], ["--memory", "200"]])
+    mem_args = C([[], ["--memory", "100"], ["--memory", "200"]])
     p = run_iceblood(ice_sql, workers, mem_args, ("--stats",))
     if p.returncode != 0:
         bad += 1
@@ -321,6 +508,8 @@ for i in range(N):
     fired = "wanted partitions:" in p.stderr
     if fired:
         used += 1
+        if outer_before_base(p.stderr):
+            new_order_used += 1
         if "(semi join)" in p.stderr:
             semi_used += 1
         if "wanted partitions: 0 of" in p.stderr:
@@ -353,8 +542,10 @@ for i in range(N):
 
     ok += 1
 
-print(f"seed={SEED} ok={ok} bad={bad} skipped={skipped} wanted_used={used} semi={semi_used} empty={empty_used}")
-if bad > 0 or (ok >= 10 and used == 0):
+print(f"seed={SEED} ok={ok} bad={bad} skipped={skipped} wanted_used={used} new_order={new_order_used} semi={semi_used} empty={empty_used}")
+if bad > 0 or (ok >= 10 and used == 0) or new_order_used < 5:
     if ok >= 10 and used == 0:
         print("FAIL: wanted partitions never ran!", flush=True)
+    if new_order_used < 5:
+        print(f"FAIL: new join-before-window order ran only {new_order_used} times!", flush=True)
     sys.exit(1)
