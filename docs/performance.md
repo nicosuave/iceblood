@@ -345,6 +345,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
 | `unique-keys` | A grouping by a column with another value in every row is left out, where one pass over a sorted column shows that |
 | `unread-keys` | Text keys that nothing above a grouping reads are only compared, not put in one table |
+| `wanted-partitions` | Windows followed by non-partition filters or dropped join keys first read only the partition and filter columns to collect distinct surviving partitions, then rerun the window with those partition keys pushed into the scan (plus a null-safe semi join when per-column keys overshoot or for NULLs, doubles, computed keys, or stored inputs) when few partitions survive |
 | `whole-windows` | Windows over whole partitions become groupings, which are joined to the rows where these are needed one by one |
 | `window-limit` | A top-N on a partition key is pushed below the window, with a fallback to the full window |
 | `winners` | The first rows of an order are found before their other columns are read, over one table |

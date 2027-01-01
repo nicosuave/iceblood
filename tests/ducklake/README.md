@@ -35,6 +35,9 @@ python3 writers.py ./iceblood 1 20 --mysql 'host=127.0.0.1 port=3306 user=root p
 `transactions.py ICEBLOOD` holds transactions over several tables open in an iceblood server while other processes write to the catalog, and has
 DuckDB read what they commit. It takes the same servers.
 
+`races.py ICEBLOOD [NAME..]` lets another writer commit while one statement runs, after it has read the table and before its own commit. The
+statement waits for a file over HTTP meanwhile, so the order is the same each time. It takes the same servers.
+
 `live.py ICEBLOOD` reads a catalog while DuckDB commits to it, with SQLite's rollback journal, with its write-ahead log and on PostgreSQL.
 Each snapshot has 10 rows in succession, so an answer that mixes two of them shows.
 

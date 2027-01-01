@@ -67,7 +67,13 @@ priv fn bind_batch(h: u64, array: u64, schema: u64) needs { std.sys.Clock, C, Fo
     let a: arrow_c.ArrowArray = arrow_c.ArrowArray.read(array)
     let b = Bound {}
     if loads_table(h)? {
-        b.batches = [read_batch(a, schema)?]
+        let from: u64 = 0
+        loop {
+            let n: u64 = rows_at_once(a, schema, from)?
+            b.batches.push(read_batch(a, schema, from, n)?)
+            from += n
+            if from >= a.length.to_u64() { break }
+        }
         b.required = required_columns(schema)
     } else { read_rows(a, schema, mut b)? }
     keep_bound(h, move b)?
@@ -244,8 +250,8 @@ priv fn read_key(format: str, from: u64, i: u64, place: u64) -> u64 needs { std.
     }
 }
 
-/// All of a struct array as an Arrow stream, whose fields are those of the schema.
-priv fn read_batch(a: arrow_c.ArrowArray, schema: u64) -> Vec<u8> needs { C, std.Unsafe } fails { client.Error } {
+/// Rows `from` to `from + n` of a struct array as an Arrow stream, whose fields are those of the schema.
+priv fn read_batch(a: arrow_c.ArrowArray, schema: u64, from: u64, n: u64) -> Vec<u8> needs { C, std.Unsafe } fails { client.Error } {
     let s: arrow_c.ArrowSchema = batch_schema(a, schema)?
     let fields: Vec<arrow.Field> = []
     let columns: Vec<arrow.Array> = []
@@ -253,14 +259,121 @@ priv fn read_batch(a: arrow_c.ArrowArray, schema: u64) -> Vec<u8> needs { C, std
     for i in 0..a.n_children.to_u64() {
         let kind: u64 = at<u64>(s.children + i * 8).read()
         let kid: arrow_c.ArrowArray = arrow_c.ArrowArray.read(at<u64>(a.children + i * 8).read())
-        let (f, v) = arrow_c.import_column(kid, kind, a.offset.to_u64(), a.length.to_u64(), false, IMPORT_OPTIONS, mut ids) catch { e => {
+        let (f, v) = arrow_c.import_column(kid, kind, a.offset.to_u64() + from, n, false, IMPORT_OPTIONS, mut ids) catch { e => {
             fail map_import_error("column ${i + 1}", e)
         } }
         // Which columns must have values is the table's business.
         fields.push(arrow.Field { nullable: true, ..f })
         columns.push(move v)
     }
-    stream_of(arrow.Schema.new(fields), [move columns], a.length.to_u64())?
+    stream_of(arrow.Schema.new(fields), [move columns], n)?
+}
+
+/// What nested values may take that the engine writes out at once.
+priv const MAX_WRITTEN_OUT: u64 = 16_777_216
+/// Rows whose size is looked at together.
+priv const MEASURED_ROWS: u64 = 1_024
+
+/// How many rows of a struct array from `from` on are loaded at once: all of them, unless there are dictionaries inside of nested values. The
+/// engine keeps each of those values whole, with the texts, so that a small batch can become gigabytes.
+priv fn rows_at_once(a: arrow_c.ArrowArray, schema: u64, from: u64) -> u64 needs { C, std.Unsafe } fails { client.Error } {
+    let s: arrow_c.ArrowSchema = batch_schema(a, schema)?
+    let left: u64 = a.length.to_u64() - from
+    let parts: Vec<(arrow_c.ArrowArray, arrow_c.ArrowSchema)> = []
+    // Each time the dictionaries are sent again, which may not take longer than what they are for.
+    let most: u64 = MAX_WRITTEN_OUT
+    for i in 0..a.n_children.to_u64() {
+        let kind: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(at<u64>(s.children + i * 8).read())
+        let nested: bool = if kind.dictionary != 0 { arrow_c.ArrowSchema.read(kind.dictionary).n_children > 0 } else { arrow_c.holds_dictionary(kind) }
+        if !nested { continue }
+        let kid: arrow_c.ArrowArray = arrow_c.ArrowArray.read(at<u64>(a.children + i * 8).read())
+        most = std.num.max(most, dictionaries_size(kid, kind)?)
+        parts.push((kid, kind))
+    }
+    if parts.len() == 0 { return left }
+    let first: u64 = a.offset.to_u64() + from
+    let (rows, sum): (u64, u64) = (0, 0)
+    while rows < left {
+        let n: u64 = std.num.min(MEASURED_ROWS, left - rows)
+        sum += sizes_written(parts, first + rows, n)?
+        if sum > most { break }
+        rows += n
+    }
+    if rows > 0 || left == 0 { return rows }
+    rows = std.num.min(MEASURED_ROWS, left)
+    while rows > 1 && sizes_written(parts, first, rows)? > most { rows /= 2 }
+    rows
+}
+
+priv fn sizes_written(parts: Vec<(arrow_c.ArrowArray, arrow_c.ArrowSchema)>, from: u64, n: u64) -> u64 needs { C, std.Unsafe } fails { client.Error } {
+    let sum: u64 = 0
+    for (a, s) in parts { sum += written_size(a, s, from, n)? }
+    sum
+}
+
+/// What the values of all dictionaries in a column take.
+priv fn dictionaries_size(a: arrow_c.ArrowArray, s: arrow_c.ArrowSchema) -> u64 needs { C, std.Unsafe } fails { client.Error } {
+    if s.dictionary != 0 {
+        let values: arrow_c.ArrowArray = arrow_c.ArrowArray.read(a.dictionary)
+        return written_size(values, arrow_c.ArrowSchema.read(s.dictionary), 0, std.num.max(values.length, 0).to_u64())?
+    }
+    let sum: u64 = 0
+    for k in 0..s.n_children.to_u64() { sum += dictionaries_size(arrow_c.ArrowArray.read(at<u64>(a.children + k * 8).read()), arrow_c.ArrowSchema.read(at<u64>(s.children + k * 8).read()))? }
+    sum
+}
+
+/// About what values `from` to `from + n` of a column take when nothing is shared. What can't be read counts as nothing here, and is refused
+/// when it is copied.
+priv fn written_size(a: arrow_c.ArrowArray, s: arrow_c.ArrowSchema, from: u64, n: u64) -> u64 needs { C, std.Unsafe } fails { client.Error } {
+    if n == 0 { return 0 }
+    let i: u64 = a.offset.to_u64() + from
+    let format: str = need_text(s.format, "a type")?
+    let sum: u64 = n
+    if s.dictionary != 0 {
+        let values: arrow_c.ArrowArray = arrow_c.ArrowArray.read(a.dictionary)
+        let kind: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(s.dictionary)
+        let (nulls, keys): (arrow.NullBuffer, u64) = (nulls_of(a, i, n)?, at<u64>(a.buffers + 8).read())
+        for r in 0..n {
+            if !nulls.is_valid(r) { continue }
+            let k: u64 = read_key(format, keys, i + r, 0) catch { client.Error { .. } => continue }
+            if values.length > 0 && k < values.length.to_u64() { sum += written_size(values, kind, k, 1)? }
+        }
+        return sum
+    }
+    if format.starts_with("+") && format != "+s" && s.n_children != 1 { return sum }
+    match format {
+        "+s" => { for k in 0..s.n_children.to_u64() { sum += written_size(arrow_c.ArrowArray.read(at<u64>(a.children + k * 8).read()), arrow_c.ArrowSchema.read(at<u64>(s.children + k * 8).read()), i, n)? } }
+        "+l" | "+L" => {
+            let (first, end) = span_of(a, i, n, format == "+L")
+            sum += written_size(arrow_c.ArrowArray.read(at<u64>(a.children).read()), arrow_c.ArrowSchema.read(at<u64>(s.children).read()), first, end - first)?
+        }
+        "u" | "z" | "U" | "Z" => {
+            let (first, end) = span_of(a, i, n, format is "U" | "Z")
+            sum += end - first
+        }
+        "vu" | "vz" => {
+            let nulls: arrow.NullBuffer = nulls_of(a, i, n)?
+            for r in 0..n { if nulls.is_valid(r) { sum += at<u32>(at<u64>(a.buffers + 8).read() + (i + r) * 16).read().to_u64() } }
+        }
+        f => {
+            if f.starts_with("+w:") {
+                let size: u64 = std.text.parse_u64(f[3..f.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                sum += written_size(arrow_c.ArrowArray.read(at<u64>(a.children).read()), arrow_c.ArrowSchema.read(at<u64>(s.children).read()), i * size, n * size)?
+            } else { sum += n * 8 }
+        }
+    }
+    sum
+}
+
+/// Where the items of `n` lists or texts from place `i` on start and end.
+priv fn span_of(a: arrow_c.ArrowArray, i: u64, n: u64, large: bool) -> (u64, u64) needs { std.Unsafe } {
+    let ends: u64 = at<u64>(a.buffers + 8).read()
+    let (first, end): (u64, u64) = if large { (at<u64>(ends + i * 8).read(), at<u64>(ends + (i + n) * 8).read()) } else { (at<u32>(ends + i * 4).read().to_u64(), at<u32>(ends + (i + n) * 4).read().to_u64()) }
+    (first, std.num.max(first, end))
+}
+
+priv fn nulls_of(a: arrow_c.ArrowArray, i: u64, n: u64) -> arrow.NullBuffer needs { std.Unsafe } fails { client.Error } {
+    arrow_c.read_nulls(a, i, n) catch { e => fail wrong("the values can't be read: $e") }
 }
 
 /// The schema at `schema` as an Arrow stream without rows.

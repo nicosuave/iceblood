@@ -139,7 +139,7 @@ apps/notebook/web/build.sh dist/demo
 
 ## Current limitations
 
-- **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`.
+- **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`. `CREATE TEMP TABLE .. AS` and `DROP TABLE` work on temporary tables, other changes to them don't.
 - **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
 - **Nesting**: A page can't enlarge its worker's stack, so SQL that nests too deeply for it fails with "this query is nested too deeply": in Safari from 25 nested parentheses, function calls, or `CASE` expressions, 17 nested subqueries in expressions, or 36 in `FROM`; in Chromium from about 170 parentheses. Firefox has room for all that the engine's own limits allow, such as 197 parentheses. Long chains of operators aren't checked: in Safari, 200 `+` in a row end the connection with SQLSTATE `08006`.
