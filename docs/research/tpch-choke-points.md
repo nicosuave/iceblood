@@ -39,7 +39,7 @@ On unsorted tables (dbgen's order) the range prunes no row group and only saves 
 
 SQL Server has this as [`DATE_CORRELATION_OPTIMIZATION`](https://learn.microsoft.com/nl-be/previous-versions/sql/sql-server-2008-r2/ms177416(v=sql.105)), off by default: an indexed view per foreign key keeps how the two date columns relate, and the optimizer adds the implied range after checking that it holds for the current data.
 
-**Sketch for iceblood:** the least and greatest difference of two date columns over the pairs that join, kept with the snapshot ids of both tables. It is exact for those snapshots, and needs no declared foreign key, since an inner or semi join never asks about rows without a partner. Outer joins that keep the restricted side's partnerless rows, and anti joins, are excluded. Any newer snapshot invalidates it unless the added files are joined and folded in. Open: who computes it (a maintenance call, or a join that has both columns in hand anyway) and where it is kept. Bounds are fragile: one late shipment widens the range for all.
+Oracle has a more general form, [join zone maps](https://docs.oracle.com/en/database/oracle/oracle-database/21/dwhsg/using-zone-maps.html): the least and greatest value of a joined table's column for each zone of the fact table. The [design below](#design-bounds-of-joined-columns-not-built) follows that.
 
 ### CP2: GroupJoin
 
@@ -86,3 +86,52 @@ Missing (LH1, OS11), but equal queries in flight run once (H17), and join build 
 | A 6.1 | Parallel plans | Built: morsels. Partition-wise joins **missing**, CP5 |
 | A 6.2 | Workload management | Built in `serve`: queue and workers by running queries (H4, H11). A query keeps its worker count |
 | A 6.3, B 4.10 | Result reuse | **Partly**, CP4 |
+
+## Design: bounds of joined columns (not built)
+
+For CP1. Each row group of `lineitem` gets the least and greatest `o_orderdate` among the `orders` rows that its rows join, and each row group of `orders` those of `l_shipdate`. A predicate on the joined column then prunes row groups, and files, as one on a column of their own does.
+
+**Why not the offset between the dates.** Both keep the same row groups (TPC-H SF10, sorted by date, row groups of about 260,000 rows):
+
+| Scan | Row groups | Kept today | Kept with the range by offset | Kept with joined bounds |
+|---|---:|---:|---:|---:|
+| Q3 `lineitem` | 232 | 126 | 13 | 13 |
+| Q3 `orders` | 58 | 28 | 4 | 4 |
+| Q4 `lineitem` | 232 | 232 | 22 | 22 |
+| Q5 `lineitem` | 232 | 232 | 48 | 48 |
+| Q7 `orders` | 58 | 58 | 21 | 21 |
+| Q8 `lineitem` | 232 | 232 | 83 | 83 |
+| Q10 `lineitem` | 232 | 232 | 22 | 22 |
+
+"Kept today" counts a scan's own filters on its date column. Joined bounds need no arithmetic, so they work for any ordered type and for columns that are correlated without a constant difference. One late shipment widens one row group, where an offset widens for the whole table. Coverage is per file, not all or nothing.
+
+**Who computes them.** A maintenance call that names the join, such as `CALL system.compute_join_bounds('lineitem', 'l_orderkey = orders.o_orderkey', columns => ['o_orderdate'])`. Nothing is inferred from column names, and no foreign key has to be declared. A later call computes only files that aren't covered. Not computed by queries: one with filters sees only part of the pairs, which proves nothing about the rest. Not by writes either, at first.
+
+**What is stored.** A Puffin blob of our own type on the pruned table: field ids, types and collations of keys and column, the UUID of the joined table, its data files, and for each file of the pruned table the bounds of each row group. Files are identified by path, length and row count. Other engines ignore the blob.
+
+**When it may be used.** Validity is decided for each query from the files in the two snapshots it reads, never from a snapshot id, a timestamp or a promise by the writer. A file of the pruned table is pruned by joined bounds only if
+
+1. the file is covered by the blob, and
+2. each file of the joined table that the query's own predicate leaves to read is covered too. A file that the predicate prunes has no row that could pass.
+
+Else it is scanned as today. Iceberg data files are immutable, so a writer that doesn't know the blob can only add or remove files:
+
+| Change, by any engine | Effect |
+|---|---|
+| Append to the pruned table | New files are read, old ones still pruned |
+| Append to the joined table | Old files stay pruned for queries whose range excludes the new files; for others nothing is pruned until the next call |
+| Delete, merge-on-read update | Deletes only remove pairs; rewritten rows are in new files |
+| Compaction, copy-on-write update | New files, so not covered |
+| Rollback, branch, time travel | The file lists decide. Bounds are computed from all physical rows, deleted ones included, since a rollback can bring them back |
+| Table replaced or type changed | UUID or field type differs, blob unused |
+| Snapshot expiry by another engine | The blob may be dropped: no pruning |
+
+**Which joins.** Inner and semi joins, and outer joins whose pruned side is the one that isn't preserved. Never the preserved side of an outer, anti or mark join. The query's join has to contain the recorded key equality; further conditions only remove pairs. Predicates are those that prune by bounds already, and only ones that can't be true for NULL. A row group without any pair is pruned under every such join. Uniqueness of the key isn't needed.
+
+**What it costs.** One join of the key columns per call: a grouping of the same join at SF10 takes 0.85 s on 4 cores, warm, as a proxy, against 20 to 110 ms saved per query, on tables that are sorted by date to begin with. At query time, one small range read on the first use of the blob, and only if a query has the join, a predicate on the column and a scan worth pruning.
+
+**In benchmarks.** This is work at load time. It is off unless the call was made, and the published TPC-H and TPC-DS runs don't make it. A run with it would be a row of its own that states the call and its time.
+
+**Checks before it ships.** A shortcut name for `--without`; random joins, predicates and types with and without it, between random appends, deletes, compactions, rollbacks and replaced tables on both sides, some written by PyIceberg and Spark, which don't know the blob; and a deliberately stale blob, which must change no answer.
+
+**Differs from Oracle:** there, any change of a joined row makes the whole zone map stale until it is rebuilt. Here the file list limits that to queries that read the changed files.
