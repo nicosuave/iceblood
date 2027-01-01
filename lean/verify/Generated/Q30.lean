@@ -54,11 +54,11 @@ def b1 (s5 : UInt64) (s6 : UInt64) (s4 : (List S3)) (s1 : Int32) (s2 : Int32) (s
     let s8 := r25
     let r14 ← pure s8.«id»
     let r15 ← pure s1
-    let r16 ← pure (decide (r14 > r15))
+    let r16 ← pure (decide (r14 ≥ r15))
     if r16 then
       let r17 ← pure s8.«id»
       let r18 ← pure s2
-      let r19 ← pure (decide (r17 < r18))
+      let r19 ← pure (decide (r17 ≤ r18))
       if r19 then
         let r20 ← pure s8
         let s3 := { s3 with «items» := (← push s3.«items» r20) }
@@ -622,7 +622,7 @@ partial_fixpoint
 end
 
 def run (s0 : (List S3)) (s1 : (List S3)) (s2 : (List S3)) : Result S2 := do
-  let r0 ← pure (Int32.ofInt (1990))
+  let r0 ← pure (Int32.ofInt (1991))
   let r1 ← pure (Int32.ofInt (2147483647))
   let r3 ← do between.run s0 r0 r1
   let r4 ← pure (UInt64.ofInt (0))
