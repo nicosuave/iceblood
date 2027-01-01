@@ -10,7 +10,7 @@ In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
 npm install iceblood-wasm
 ```
 
-The package has the module (22 MB, 8 MB with gzip), its worker, and TypeScript types. It depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow).
+The package has the module (37 MB, 14 MB with gzip), its worker, and TypeScript types. It depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow).
 
 | Setup | Configuration |
 |---|---|
@@ -115,22 +115,25 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 The engine waits for the network synchronously. With [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) (JSPI) the browser suspends the module meanwhile and requests run concurrently. Without JSPI, requests are synchronous `XMLHttpRequest`s in the worker, one at a time: same answers, about three times slower on cold queries. WebAssembly SIMD is required.
 
-The package is tested in Chromium 159 and Firefox 162, not in Safari.
+The package is tested in Chromium 161, Firefox 162, and WebKit 27.2, Safari's engine, but not in the Safari app. All three run TPC-H at SF1 over Iceberg, the demo page, and the package with and without a bundler. WebKit does so with the 512 KB of stack that a worker has on macOS.
 
 ## Notebook
 
-[The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it as static files, for any web server and any path, with a sample notebook over a public Iceberg table of 1.29 billion taxi rides:
+[The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it as static files, for any web server and any path, with 29 notebooks over Google's public Iceberg tables:
 
 ```sh
 apps/notebook/web/build.sh dist/demo
 ```
 
-- **Response headers**: None are required beyond the usual content types; the modules have one thread each, so the page needs no cross-origin isolation.
-- **Sample**: `sample.json` names the notebook that opens and the statements that run before it, such as `ATTACH` or `CREATE TEMP VIEW`. Its cells run when they first scroll into view, so opening the page doesn't download what the whole notebook reads.
+- **Response headers**: None are required beyond the usual content types; the modules have one thread each, so the page needs no cross-origin isolation. The engine is stored as `iceblood.wasm.gz` and unpacked in the worker, for hosts that limit the size of a file.
+- **Sample**: `sample.json` names the notebook that opens and the statements that run before it, such as `ATTACH` or `CREATE TEMP VIEW`. Its cells run when they first scroll into view, so opening the page doesn't download what the whole notebook reads. Those of the notebooks in `waits` run only when told to, or with `?run` in the address, as they read hundreds of megabytes.
+- **Notebooks**: Each file in `apps/notebook/web/notebooks` is in the sidebar and has a page of its own, such as `what-iowa-drinks/`, with its title and first paragraph for link previews. `notebooks.json` lists them. Choosing one in the sidebar changes the address, but keeps the page and the engine. A query that still runs is ended with its worker, and the next one gets the compiled module.
+- **Catalog**: `catalog.json` has the tables' `loadTable` responses, built from their metadata files, and the worker answers for a REST catalog with them. It is attached as `google`, so public tables whose own catalog needs an account can be read by name.
 - **Results**: As on the desktop, the window fetches blocks of a result as Arrow record batches from the worker, which keeps the whole result.
 - **Stop**: Ends the worker and starts another one, without the session's variables and temporary tables. Results that were only partly in the window keep their first 10,000 rows.
 - **Own files**: *Open file* in the sidebar, or a drop on the page, makes a temporary view of a Parquet, CSV, or JSON file, named after it. The engine reads ranges of the file in the browser; nothing is uploaded.
 - **Links**: *Copy link* in a cell's menu copies an address with the cell and what it reads, as `#sql=` and percent-encoded text, which servers don't see. `?sql=` works too. The page then opens with these cells instead of the sample notebook, after the statements of `sample.json`, and runs them.
+- **Frames**: `?player` opens the results alone, from the first one on, for a small `iframe`. The page around it keeps the keyboard until a click, and the wheel once the notebook is at its end. The sample page's `twitter:player` tags point to it, so a post with its address on X plays the notebook in a square frame.
 - **Not available**: Notebook files, version history, export, and changes to a catalog. Edits are lost when the page closes.
 
 ## Current limitations
@@ -138,6 +141,7 @@ apps/notebook/web/build.sh dist/demo
 - **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`.
 - **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
+- **Nesting**: A page can't enlarge its worker's stack, so SQL that nests too deeply for it fails with "this query is nested too deeply": in Safari from 25 nested parentheses, function calls, or `CASE` expressions, 17 nested subqueries in expressions, or 36 in `FROM`; in Chromium from about 170 parentheses. Firefox has room for all that the engine's own limits allow, such as 197 parentheses. Long chains of operators aren't checked: in Safari, 200 `+` in a row end the connection with SQLSTATE `08006`.
 - **Results**: The npm package fetches one Arrow batch at a time after execution. Consume the result or call `cancel()` to free unread rows. The low-level `Client.query` returns a complete IPC stream.
 - **Profiles**: `EXPLAIN ANALYZE` uses the browser clock for planning and pipeline elapsed times. Individual steps that need the native runtime clock show `n/a` (`null` in JSON).
 - **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.

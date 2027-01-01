@@ -1,7 +1,7 @@
 """package.py [TARBALL]: installs the npm package iceblood-wasm that wasm/build.mjs packed (default dist/iceblood-wasm-*.tgz) into a new
 folder, and runs package/check.js in Chromium as a plain page, from another server as from a CDN, and through Vite and webpack.
 
-The types are compiled too. Needs npm and its registry. FIREFOX and GECKODRIVER name
+The types are compiled too. Needs npm and its registry. BROWSER=webkit runs it in WebKit. FIREFOX and GECKODRIVER name
 the programs to run it in Firefox instead, with the Python package selenium."""
 import functools,glob,http.server,os,re,shutil,socket,subprocess,sys,tempfile,threading,time,urllib.request
 import duckdb
@@ -41,12 +41,22 @@ for _ in range(100):
     except OSError: time.sleep(.1)
 # Every way runs what depends on how the package is loaded, and the first one everything.
 some='?only=reading,files,withoutJspi'; bad=0
-def chromium():
-    from playwright.sync_api import sync_playwright
-    exe=os.environ.get('CHROMIUM') or ('/opt/pw-browsers/chromium' if os.path.exists('/opt/pw-browsers/chromium') else None); b=sync_playwright().start().chromium.launch(executable_path=exe); print('Chromium',b.version)
+# Chromium reports what nothing caught in a worker as the page's own errors do, WebKit and Firefox partly on the console.
+UNCAUGHT=('[JavaScript Error: ','Unhandled Promise Rejection: ')
+# Firefox 162 logs this when a worker ends inside of a call through WebAssembly.promising, also where that handles every rejection. The
+# check `errors`, which only the plain page runs, closes a session during a query.
+ENDED='[JavaScript Error: "uncaught exception: undefined" '
+def playwright():
+    import serve as shared; shared.small_stack(); from playwright.sync_api import sync_playwright
+    b=shared.browser(sync_playwright().start()); print(b.browser_type.name,b.version)
     def look(url):
-        page=b.new_page(); page.on('console',lambda m: print('     ',m.text) if m.type=='error' else None); page.on('pageerror',lambda e: print('     ',e)); page.goto(url)
-        try: page.wait_for_function('window.done',timeout=40000); return page.evaluate('done')
+        uncaught=[]; page=b.new_page(); page.on('pageerror',lambda e: uncaught.append(str(e)))
+        page.on('console',lambda m: uncaught.append(m.text) if m.text.startswith(UNCAUGHT) else print('     ',m.text) if m.type=='error' else None); page.goto(url)
+        try:
+            page.wait_for_function('window.done',timeout=40000); page.wait_for_timeout(200) # for what the last check leaves
+            known=next((e for e in uncaught if b.browser_type.name=='firefox' and '?only=' not in url and e.startswith(ENDED)),None)
+            if known: uncaught.remove(known)
+            return page.evaluate('done')+[[False,'uncaught error',e] for e in uncaught]
         finally: page.close()
     return look
 def firefox():
@@ -60,7 +70,7 @@ def firefox():
         raise TimeoutError(url)
     return look
 try:
-    look=firefox() if 'FIREFOX' in os.environ else chromium()
+    look=firefox() if 'FIREFOX' in os.environ else playwright()
     for name,url in {'plain page':serve('plain',Bare)+'/','another server':serve('page')+'/'+some,'Vite, built':serve('vite')+'/'+some,'Vite, dev server':f'http://127.0.0.1:{free}/{some}','webpack':serve('webpack')+'/'+some}.items():
         try: said=look(url)
         except Exception as e: said=[[False,'loading',str(e)]]

@@ -1,0 +1,299 @@
+/// Transactions over several statements that change tables of an attached DuckLake catalog. tests/ducklake/transactions.py has DuckDB read what they
+/// commit, and runs them on PostgreSQL and MySQL.
+namespace engine
+
+/// A session with the catalog in `dir` attached as `lake`.
+priv fn lake_in(dir: str, more: str = "") -> Lake needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    let l: Lake = Lake.empty()
+    let _ = set_up("attach 'ducklake:sqlite:$dir/c.sqlite' as lake (data_path '$dir/data'$more)", mut l)?
+    l
+}
+
+/// Runs `statements`, separated by semicolons, and gives the rows of the last.
+priv fn run_all(statements: str, mut l: Lake, pool: objstore.Pool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out: str = ""
+    for (_, s) in sql.split(statements) ?? [] { out = rows_of(s, mut l, pool, std.sys.temp_dir())? }
+    out
+}
+
+/// How many files the tables `names` have on disk.
+priv fn lake_files(dir: str, names: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for t in names { n += files_under("$dir/data/main/$t") }
+    n
+}
+
+priv const IMPORTS: str = "create table lake.orders (id bigint, note varchar); create table lake.imports (source_id int, last_batch int); insert into lake.orders values (1, 'a'); insert into lake.imports values (7, 41), (8, 3)"
+priv const BOTH: str = "select (select count(*) from lake.orders), (select last_batch from lake.imports where source_id = 7)"
+priv const NEWEST: str = "select count(*) from lake.orders"
+
+test "orders and their import watermark are committed together as one snapshot, or not at all" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let (a, b): (Lake, Lake) = (lake_in(d)?, lake_in(d)?)
+        let _ = run_all(IMPORTS, mut a, pool)?
+        // Snapshots 1 to 4 so far.
+        let change: str = "begin; insert into lake.orders select i + 2, 'n' || i from range(3) t(i); update lake.imports set last_batch = 42 where source_id = 7"
+        for end in ["rollback", "commit"] {
+            let before: u64 = lake_files(d, ["orders", "imports"])
+            let _ = run_all(change, mut a, pool)?
+            assert rows_of(BOTH, mut a, pool)? == "4,42"
+            assert rows_of(BOTH, mut b, pool)? == "1,41"
+            let _ = rows_of(end, mut a, pool)?
+            let want: str = if end == "commit" { "4,42" } else { "1,41" }
+            let c: Lake = lake_in(d)?
+            assert rows_of(BOTH, mut c, pool)? == want
+            assert rows_of(BOTH, mut a, pool)? == want && rows_of(BOTH, mut b, pool)? == want
+            if end == "rollback" { assert lake_files(d, ["orders", "imports"]) == before }
+        }
+        assert rows_of("select count(*) from lake.orders at (version => 5)", mut b, pool)? == "4"
+        assert rows_of("select last_batch from lake.imports at (version => 5) where source_id = 7", mut b, pool)? == "42"
+        assert failure("select * from lake.orders at (version => 6)", mut b, pool).contains("version 6")
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a transaction reads what its statements did to DuckLake tables, however often they change the same rows" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        for more in ["", ", encrypted true"] {
+            let d: str = files_dir()
+            let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+            defer pool.close()
+            let a: Lake = lake_in(d, more)?
+            let _ = run_all("create table lake.t (i int, s varchar); insert into lake.t select i, 'old' from range(6) r(i); delete from lake.t where i = 5; begin", mut a, pool)?
+            let all: str = "select i, s from lake.t order by i"
+            for (change, want) in [
+                ("insert into lake.t values (10, 'new'), (11, 'new'), (12, 'new')", "0,old;1,old;2,old;3,old;4,old;10,new;11,new;12,new"),
+                // Rows from before, some of them twice, and with them the delete file of an earlier snapshot.
+                ("delete from lake.t where i = 0", "1,old;2,old;3,old;4,old;10,new;11,new;12,new"),
+                ("delete from lake.t where i = 1", "2,old;3,old;4,old;10,new;11,new;12,new"),
+                // Rows of the transaction's own, then again.
+                ("delete from lake.t where i = 10", "2,old;3,old;4,old;11,new;12,new"),
+                ("update lake.t set s = s || '!' where i in (2, 11)", "2,old!;3,old;4,old;11,new!;12,new"),
+                ("update lake.t set s = s || '?' where i in (2, 11)", "2,old!?;3,old;4,old;11,new!?;12,new"),
+                ("merge into lake.t using (values (3, 'm'), (12, 'm'), (13, 'm')) v(i, s) on t.i = v.i when matched then update set s = v.s when not matched then insert values (v.i, v.s)", "2,old!?;3,m;4,old;11,new!?;12,m;13,m"),
+                ("delete from lake.t where i = 13", "2,old!?;3,m;4,old;11,new!?;12,m"),
+            ] {
+                let _ = rows_of(change, mut a, pool)?
+                assert rows_of(all, mut a, pool)? == want
+                assert rows_of("select count(*), min(i), max(i) from lake.t where i > 2", mut a, pool)?.ends_with(if want.contains("13,") { ",13" } else { ",12" })
+            }
+            assert rows_of("update lake.t set s = 'r' where i = 4 returning i, s", mut a, pool)? == "4,r"
+            assert rows_of("select count(*) from lake.t at (version => 3)", mut a, pool)? == "5"
+            let _ = rows_of("commit", mut a, pool)?
+            let b: Lake = lake_in(d, more)?
+            assert rows_of(all, mut a, pool)? == "2,old!?;3,m;4,r;11,new!?;12,m" && rows_of(all, mut b, pool)? == "2,old!?;3,m;4,r;11,new!?;12,m"
+            // All rows go, and others come.
+            let _ = run_all("begin; insert into lake.t values (20, 'x'); truncate lake.t; insert into lake.t values (21, 'y'); commit", mut a, pool)?
+            assert rows_of(all, mut a, pool)? == "21,y"
+            // What is deleted again was never there, and then there is no snapshot either.
+            let _ = run_all("begin; insert into lake.t values (22, 'z'); delete from lake.t where i = 22; commit", mut a, pool)?
+            assert rows_of(all, mut a, pool)? == "21,y" && failure("select * from lake.t at (version => 6)", mut a, pool).contains("version 6")
+            std.sys.Fs.remove_tree(d)?
+        }
+    }
+}
+
+test "a commit keeps only the files that its snapshot names" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let a: Lake = lake_in(d)?
+        let _ = run_all("create table lake.t (i int); insert into lake.t select i::int from range(5) r(i)", mut a, pool)?
+        // A file for 7, and two delete files of which the second replaces the first. The file for 6 has lost its row.
+        let _ = run_all("begin; insert into lake.t values (6); insert into lake.t values (7); delete from lake.t where i = 6; delete from lake.t where i = 0; delete from lake.t where i = 1; commit", mut a, pool)?
+        assert lake_files(d, ["t"]) == 3 && rows_of("select i from lake.t order by i", mut a, pool)? == "2;3;4;7"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a transaction sees one snapshot of a DuckLake catalog, its views and lists included" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let (a, b): (Lake, Lake) = (lake_in(d)?, lake_in(d)?)
+        let _ = run_all("$IMPORTS; create view lake.v as select count(*) as n from lake.main.orders", mut a, pool)?
+        let _ = set_up("use lake", mut a)?
+        assert run_all("begin; select last_batch from imports where source_id = 7", mut a, pool)? == "41"
+        let _ = run_all("insert into lake.orders values (2, 'b'); create table lake.later (i int); update lake.imports set last_batch = 50; create or replace view lake.v as select -1 as n", mut b, pool)?
+        assert rows_of(BOTH, mut a, pool)? == "1,41" && rows_of("select n from v", mut a, pool)? == "1"
+        assert rows_of("select string_agg(table_name, ' ' order by table_name) from information_schema.tables where table_catalog = 'lake'", mut a, pool)? == "imports orders v"
+        assert failure("select * from later", mut a, pool) != ""
+        let _ = rows_of("rollback", mut a, pool)?
+        assert rows_of(BOTH, mut a, pool)? == "2,50" && rows_of("select n from v", mut a, pool)? == "-1"
+        // With this setting BEGIN chooses the snapshot.
+        let _ = run_all("set immediate_transaction_mode = true; begin", mut a, pool)?
+        let _ = rows_of("insert into lake.orders values (3, 'c')", mut b, pool)?
+        assert rows_of(NEWEST, mut a, pool)? == "2"
+        let _ = rows_of("commit", mut a, pool)?
+        assert rows_of(NEWEST, mut a, pool)? == "3"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a DuckLake transaction goes on top of other writers unless they conflict" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let (a, b): (Lake, Lake) = (lake_in(d)?, lake_in(d)?)
+        let all: str = "select coalesce(string_agg(i || s, ' ' order by i, s), '') from lake.t"
+        for (mine, theirs, want) in [
+            // Other tables, and new rows beside anything.
+            ("update lake.t set s = 'x' where i = 1", "insert into lake.u values (5)", "1x 2a 3b 4b"),
+            ("insert into lake.t values (9, 'n')", "insert into lake.t values (8, 'o')", "1a 2a 3b 4b 8o 9n"),
+            ("insert into lake.t values (9, 'n')", "update lake.t set s = 'o' where i = 1", "1o 2a 3b 4b 9n"),
+            ("insert into lake.t values (9, 'n')", "truncate lake.t", "9n"),
+            // Deletes in different files.
+            ("delete from lake.t where i = 1", "delete from lake.t where i = 3", "2a 4b"),
+            ("update lake.t set s = 'x' where i = 1", "delete from lake.t where i in (3, 4)", "1x 2a"),
+            // The same file or row.
+            ("delete from lake.t where i = 1", "delete from lake.t where i = 1", ""),
+            ("update lake.t set s = 'x' where i = 1", "update lake.t set s = 'o' where i = 1", ""),
+            ("update lake.t set s = 'x' where i = 1", "delete from lake.t where i = 2", ""),
+            ("truncate lake.t", "delete from lake.t where i = 2", ""),
+            // Rows that the statement might have gone by.
+            ("update lake.t set s = 'x' where i = 1", "insert into lake.t values (1, 'o')", ""),
+            ("delete from lake.t where i = 77; insert into lake.t values (77, 'n')", "insert into lake.t values (77, 'o')", ""),
+            ("merge into lake.t using (values (9, 'm')) v(i, s) on t.i = v.i when matched then update set s = v.s when not matched then insert values (v.i, v.s)", "insert into lake.t values (9, 'o')", ""),
+            ("insert overwrite lake.t values (9, 'n')", "insert into lake.t values (8, 'o')", ""),
+            // Columns, and the table itself.
+            ("insert into lake.t values (9, 'n')", "alter table lake.t add column k int", ""),
+            ("insert into lake.t values (9, 'n')", "drop table lake.t", ""),
+            ("insert into lake.t values (9, 'n')", "create or replace table lake.t as select 1 as i, 'o' as s", ""),
+        ] {
+            let _ = run_all("create or replace table lake.t (i int, s varchar); insert into lake.t values (1, 'a'), (2, 'a'); insert into lake.t values (3, 'b'), (4, 'b'); create or replace table lake.u (i int)", mut b, pool)?
+            let _ = run_all("begin; insert into lake.u values (1); $mine", mut a, pool)?
+            let _ = rows_of(theirs, mut b, pool)?
+            let files: u64 = lake_files(d, ["t", "u"])
+            if want == "" {
+                let after: str = failure(all, mut b, pool)
+                let same: str = if after == "" { rows_of(all, mut b, pool)? } else { "" }
+                assert (try rows_of("commit", mut a, pool)) is .Err(.Ledger { error: .Conflict { name, .. } }) && name == ["lake", "main", "t"]
+                // None of it, in no table, and the session goes on.
+                if after == "" { assert rows_of(all, mut a, pool)? == same }
+                assert rows_of("select count(*) from lake.u", mut a, pool)? == "0" && lake_files(d, ["t", "u"]) < files
+            } else {
+                let _ = rows_of("commit", mut a, pool)?
+                assert rows_of(all, mut a, pool)? == want && rows_of(all, mut b, pool)? == want
+                assert rows_of("select count(*) from lake.u where i = 1", mut b, pool)? == "1"
+            }
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "what a DuckLake transaction wrote is gone if it fails or its session ends" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let a: Lake = lake_in(d)?
+        let _ = run_all("create table lake.t (i int not null, s varchar); insert into lake.t values (1, 'a'), (2, 'b')", mut a, pool)?
+        let before: u64 = lake_files(d, ["t"])
+        let change: str = "begin; insert into lake.t values (3, 'c'); delete from lake.t where i = 1; update lake.t set s = 'z' where i = 3"
+        // As with Iceberg tables, a failed statement leaves only ROLLBACK, and COMMIT says that it didn't commit.
+        for (wrong, end) in [("insert into lake.t select error('no')::int, 'x'", "rollback"), ("delete from lake.nowhere", "commit"), ("drop table lake.t", "commit")] {
+            let _ = run_all(change, mut a, pool)?
+            assert lake_files(d, ["t"]) > before
+            assert failure(wrong, mut a, pool) != ""
+            assert failure("select 1", mut a, pool) == "Current transaction is aborted (please ROLLBACK)"
+            assert failure(end, mut a, pool) == (if end == "commit" { "nothing was committed: a statement of this transaction failed, so it was rolled back" } else { "" })
+            assert rows_of("select i, s from lake.t order by i", mut a, pool)? == "1,a;2,b" && lake_files(d, ["t"]) == before
+        }
+        let _ = run_all(change, mut a, pool)?
+        assert a.leave(pool) && lake_files(d, ["t"]) == before
+        assert rows_of("select i, s from lake.t order by i", mut a, pool)? == "1,a;2,b"
+        assert failure("begin transaction read only", mut a, pool) == ""
+        assert failure("insert into lake.t values (4, 'd')", mut a, pool).contains("read-only mode")
+        let _ = rows_of("rollback", mut a, pool)?
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a transaction refuses DDL on a DuckLake catalog" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let a: Lake = lake_in(d)?
+        let _ = run_all("create table lake.t (i int); create view lake.v as select 1 as i; insert into lake.t values (1)", mut a, pool)?
+        for s in [
+            "create table lake.u (i int)", "create table lake.u as select 1 as i", "create or replace table lake.t (j int)", "drop table lake.t", "alter table lake.t add column j int", "alter table lake.t rename to u",
+            "comment on table lake.t is 'x'", "create schema lake.s", "drop schema lake.main cascade", "create view lake.w as select 1", "drop view lake.v", "alter view lake.v rename to w",
+        ] {
+            let _ = run_all("begin; insert into lake.t values (2)", mut a, pool)?
+            let refused: str = failure(s, mut a, pool)
+            assert refused.contains("DDL on a DuckLake catalog in a transaction") || refused.contains("can't be rolled back")
+            let _ = rows_of("rollback", mut a, pool)?
+            assert rows_of("select i from lake.t", mut a, pool)? == "1" && rows_of("show tables from lake.main", mut a, pool)? == "t;v"
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a transaction that changes a DuckLake catalog changes no other tables" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let a: Lake = Lake.folder("$d/ice")
+        for n in ["lake", "other"] { let _ = set_up("attach 'ducklake:sqlite:$d/$n.sqlite' as $n (data_path '$d/$n')", mut a)? }
+        let _ = run_all("create table ice as select 1 as i; create table lake.t (i int); create table other.t (i int); insert into other.t values (5); create temp table tmp (i int)", mut a, pool)?
+        let tables: Vec<str> = ["ice", "lake.t", "other.t"]
+        for x in tables {
+            for y in tables {
+                if x == y { continue }
+                let _ = run_all("begin; insert into $x values (8)", mut a, pool)?
+                // Reading any of them is fine.
+                let _ = rows_of("select * from ice, lake.t, other.t", mut a, pool)?
+                assert failure("insert into $y values (9)", mut a, pool).contains("a transaction can't change both")
+                let _ = rows_of("rollback", mut a, pool)?
+            }
+        }
+        for (x, y) in [("insert into lake.t values (8)", "drop table ice"), ("drop table ice", "insert into lake.t values (8)")] {
+            let _ = run_all("begin; $x", mut a, pool)?
+            assert failure(y, mut a, pool) != ""
+            let _ = rows_of("rollback", mut a, pool)?
+        }
+        for s in ["ice", "lake.t", "other.t"] { assert rows_of("select count(*) from $s where i > 7", mut a, pool)? == "0" }
+        // Temporary tables are the session's own.
+        let _ = run_all("begin; insert into tmp values (1); insert into lake.t select i from other.t; insert into tmp select i from lake.t; commit", mut a, pool)?
+        assert rows_of("select sum(i) from tmp", mut a, pool)? == "6" && rows_of("select i from lake.t", mut a, pool)? == "5"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "COMMIT says that DuckLake tables are changed if a sequence can't be dropped" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer std.sys.Fs.remove_tree(d) ?? ()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let a: Lake = Lake.folder("$d/ice")
+        let _ = set_up("attach 'ducklake:sqlite:$d/c.sqlite' as lake (data_path '$d/data')", mut a)?
+        let _ = run_all("create table lake.t (i int); create sequence s; begin; insert into lake.t values (1); drop sequence s", mut a, pool)?
+        let said: str = provide { Trouble(no_cut(), .Undroppable { table: "iceblood_sequence_s" }) } { failure("commit", mut a, pool) }
+        assert said.contains("the transaction is committed, but the sequence s wasn't dropped: ")
+        assert rows_of("select count(*) from lake.t", mut a, pool)? == "1"
+    }
+}
+
+test "changes inside WITH are one DuckLake snapshot" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let a: Lake = lake_in(d)?
+        let _ = run_all("create table lake.t (i int); create table lake.u (i int); insert into lake.t values (1), (2), (3)", mut a, pool)?
+        let _ = rows_of("with moved as (delete from lake.t where i < 3 returning i) insert into lake.u select i from moved", mut a, pool, std.sys.temp_dir())?
+        assert rows_of("select i from lake.t", mut a, pool)? == "3" && rows_of("select i from lake.u order by i", mut a, pool)? == "1;2"
+        assert rows_of("select (select count(*) from lake.t at (version => 4)), (select count(*) from lake.u at (version => 4))", mut a, pool)? == "1,2"
+        assert !a.in_turn()
+        std.sys.Fs.remove_tree(d)?
+    }
+}
