@@ -364,6 +364,8 @@ blood pkg fetch
 pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
 ```
 
+`blood pkg fetch` downloads the packages in `package.lock`, which neither a clone nor a release's source archive contains. It needs the network once; later builds work offline.
+
 ### Tests
 
 Run the full unit test suite:
