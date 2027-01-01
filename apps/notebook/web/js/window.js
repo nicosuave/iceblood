@@ -344,12 +344,13 @@ async function open() {
   checkLayout(api)
   surface.fit(1)
   const notebook = await first
-  const dark = matchMedia('(prefers-color-scheme: dark)').matches
+  const dark = matchMedia('(prefers-color-scheme: dark)')
   const [name, body] = [encoder.encode(notebook.name), encoder.encode(notebook.text)]
   const names = encoder.encode(notebooks.map((n) => n.file).join('\n'))
-  page = lend(name, (a, n) => lend(body, (b, m) => lend(names, (c, l) => api.notebook_open(surface.width, surface.height, dark, a, n, b, m, c, l))))
+  page = lend(name, (a, n) => lend(body, (b, m) => lend(names, (c, l) => api.notebook_open(surface.width, surface.height, dark.matches, a, n, b, m, c, l))))
   if (notebook.wait) api.notebook_wait(page)
   if (player) api.notebook_player(page)
+  dark.addEventListener('change', () => { api.notebook_scheme(page, dark.matches); draw.soon() })
   listen()
   send(13, 0, 0, 0)
   draw.now()

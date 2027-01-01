@@ -1,7 +1,7 @@
 """player.py DIR: opens what apps/notebook/web/build.sh wrote to DIR as X plays it in a post: in two nested frames of another site, with
 the sandbox, permissions and sizes measured on x.com on 2027-01-01 (516 points wide in a timeline, 564 on a post's page), and in a window of
 a phone's size, which X's apps open instead. Checks that the first chart is whole in the frame, that the wheel scrolls the notebook
-and, at its end, the page around it, that the page keeps the keyboard until a click, and that a cell's link can be copied. Needs playwright.
+and, at its end, the page around it, that the page keeps the keyboard until a click, that it turns dark and light with the system, and that a cell's link can be copied. Needs playwright.
 CHROMIUM names another browser than playwright's own."""
 import functools,http.server,os,re,sys,threading
 from playwright.sync_api import sync_playwright
@@ -63,6 +63,14 @@ with sync_playwright() as pw:
         wide,high=inside.evaluate('[innerWidth, innerHeight]'); name=f'{wide}x{high}'
         check(f'{name}: the first chart comes without a click',not errors and not inside.evaluate("said.some(m => m[0] === 'Failed' || m[0] === 'Broken')"))
         if len(sys.argv)>2: page.screenshot(path=f'{sys.argv[2]}/{name}.png')
+        def light(): return inside.evaluate('''() => { const c = document.querySelector('canvas'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+          let sum = 0; for (let i = 0; i < d.length; i += 4) sum += d[i]
+          return sum / (d.length / 4) }''')
+        looks=[light()]
+        for look in ('dark','light'):
+            page.emulate_media(color_scheme=look); page.wait_for_timeout(400); looks.append(light())
+            if look=='dark' and len(sys.argv)>2: page.screenshot(path=f'{sys.argv[2]}/{name}-dark.png')
+        check(f"{name}: it turns dark and light with the system, mean red {', '.join(f'{x:.0f}' for x in looks)}",looks[0]>170 and looks[1]<80 and looks[2]>170)
         check(f'{name}: a link opens the whole notebook',inside.evaluate("[...document.querySelectorAll('footer a')].filter(a => a.offsetParent || a.getClientRects().length).map(a => a.href).join()")==f'http://127.0.0.1:{demo}/')
         if phone: page.close(); continue
         rows=inside.evaluate('''() => { const c = document.querySelector('canvas'), g = c.getContext('2d'), k = c.width / c.clientWidth
