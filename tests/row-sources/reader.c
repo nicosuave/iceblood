@@ -102,7 +102,12 @@ enum {
     BAD_SMALL_INTO = 22,
     BAD_SHORT_READ = 23,
     BAD_CANCEL_INFLIGHT = 24,
-    BAD_DICT_OFFSETS_FLAT = 25
+    BAD_DICT_OFFSETS_FLAT = 25,
+    BAD_DICT_VIEW_INDEX = 26,
+    BAD_DICT_VIEW_OFFSET = 27,
+    BAD_DICT_VIEW_NEG_LEN = 28,
+    BAD_DICT_VIEW_CODE = 29,
+    BAD_UNKNOWN_DICT_VIEW_REF = 30
 };
 
 /* ---- Global lifecycle and release counters ---- */
@@ -1470,12 +1475,102 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
         return 1;
     }
     if (cd->tag == T_DICT_UTF8) {
-        out_col->kind = IB_RS_COL_DICT_STRING;
+        int as_views = use_views || bad == BAD_DICT_VIEW_INDEX || bad == BAD_DICT_VIEW_OFFSET ||
+                       bad == BAD_DICT_VIEW_NEG_LEN || bad == BAD_DICT_VIEW_CODE ||
+                       bad == BAD_UNKNOWN_DICT_VIEW_REF;
         uint32_t dlen = rd_u32(cv->body);
         const uint8_t *doff_p = cv->body + 4;
         uint32_t dbytes_len = rd_u32(doff_p + (size_t)dlen * 4u);
         const uint8_t *dbytes = doff_p + (size_t)(dlen + 1u) * 4u;
         const uint8_t *codes_p = dbytes + dbytes_len;
+
+        if (as_views) {
+            out_col->kind = IB_RS_COL_DICT_STRING_VIEW;
+            if (bad == BAD_UNKNOWN_DICT_VIEW_REF) {
+                reuse_dict = 1;
+                dict_id = 0xfeedfaceULL;
+            }
+            if (contig_zc && bad != BAD_DICT_VIEW_CODE) {
+                out_col->valid = cv->valid ? cv->valid + (start_row / 8u) : NULL;
+                out_col->valid_len = cv->valid ? (n_sel + 7u) / 8u : 0;
+                out_col->codes = (const uint32_t *)(codes_p + (size_t)start_row * 4u);
+                out_col->codes_len = n_sel;
+            } else {
+                uint8_t *bm = NULL;
+                (void)count_nulls_sel(cv->valid, sel, n_sel, &bm);
+                rsf_batch_add_extra(bo, bm);
+                uint32_t *codes = (uint32_t *)malloc((n_sel ? (size_t)n_sel : 1u) * 4u);
+                rsf_batch_add_extra(bo, codes);
+                for (uint32_t i = 0; i < n_sel; i++) {
+                    codes[i] = rd_u32(codes_p + (size_t)sel[i] * 4u);
+                }
+                if (bad == BAD_DICT_VIEW_CODE && n_sel > 0) {
+                    codes[0] = dlen + 7u;
+                    if (bm) bit_set(bm, 0);
+                }
+                out_col->valid = bm;
+                out_col->valid_len = bm ? (n_sel + 7u) / 8u : 0;
+                out_col->codes = codes;
+                out_col->codes_len = n_sel;
+            }
+            out_col->dict_id = dict_id;
+            if (reuse_dict) {
+                out_col->values = NULL;
+                out_col->values_len = 0;
+                out_col->data_buffers = NULL;
+                out_col->data_buffer_lens = NULL;
+                out_col->n_data_buffers = 0;
+            } else {
+                uint8_t *views = (uint8_t *)calloc(dlen ? (size_t)dlen : 1u, 16u);
+                rsf_batch_add_extra(bo, views);
+                const void **buf_ptrs = (const void **)malloc(sizeof(void *));
+                uint64_t *buf_lens = (uint64_t *)malloc(sizeof(uint64_t));
+                buf_ptrs[0] = dbytes;
+                buf_lens[0] = dbytes_len;
+                rsf_batch_add_extra(bo, (void *)buf_ptrs);
+                rsf_batch_add_extra(bo, buf_lens);
+                for (uint32_t d = 0; d < dlen; d++) {
+                    uint32_t lo = rd_u32(doff_p + (size_t)d * 4u);
+                    uint32_t hi = rd_u32(doff_p + (size_t)(d + 1u) * 4u);
+                    int32_t slen = (int32_t)(hi - lo);
+                    uint8_t *v = views + (size_t)d * 16u;
+                    memcpy(v, &slen, 4);
+                    if (slen <= 12) {
+                        if (slen > 0) memcpy(v + 4, dbytes + lo, (size_t)slen);
+                    } else {
+                        memcpy(v + 4, dbytes + lo, 4);
+                        int32_t bidx = 0;
+                        int32_t boff = (int32_t)lo;
+                        memcpy(v + 8, &bidx, 4);
+                        memcpy(v + 12, &boff, 4);
+                    }
+                }
+                if (dlen > 0) {
+                    uint8_t *v = views;
+                    if (bad == BAD_DICT_VIEW_NEG_LEN) {
+                        int32_t neg = -5;
+                        memcpy(v, &neg, 4);
+                    } else if (bad == BAD_DICT_VIEW_INDEX) {
+                        int32_t slen = 20, bidx = 4, boff = 0;
+                        memcpy(v, &slen, 4);
+                        memcpy(v + 8, &bidx, 4);
+                        memcpy(v + 12, &boff, 4);
+                    } else if (bad == BAD_DICT_VIEW_OFFSET) {
+                        int32_t slen = 20, bidx = 0, boff = (int32_t)(dbytes_len + 64u);
+                        memcpy(v, &slen, 4);
+                        memcpy(v + 8, &bidx, 4);
+                        memcpy(v + 12, &boff, 4);
+                    }
+                }
+                out_col->values = views;
+                out_col->values_len = dlen;
+                out_col->data_buffers = buf_ptrs;
+                out_col->data_buffer_lens = buf_lens;
+                out_col->n_data_buffers = 1;
+            }
+            return 1;
+        }
+        out_col->kind = IB_RS_COL_DICT_STRING;
 
         if (bad == BAD_UNKNOWN_DICT_REF) {
             /* Intentionally reference an unknown dict_id with offsets == NULL. */
@@ -1672,6 +1767,11 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
             else if (opt_eq(options[i].value, "short_read")) bad = BAD_SHORT_READ;
             else if (opt_eq(options[i].value, "cancel_inflight")) bad = BAD_CANCEL_INFLIGHT;
             else if (opt_eq(options[i].value, "bad_dict_offsets_flat")) bad = BAD_DICT_OFFSETS_FLAT;
+            else if (opt_eq(options[i].value, "bad_dict_view_index")) bad = BAD_DICT_VIEW_INDEX;
+            else if (opt_eq(options[i].value, "bad_dict_view_offset")) bad = BAD_DICT_VIEW_OFFSET;
+            else if (opt_eq(options[i].value, "bad_dict_view_neg_len")) bad = BAD_DICT_VIEW_NEG_LEN;
+            else if (opt_eq(options[i].value, "bad_dict_view_code")) bad = BAD_DICT_VIEW_CODE;
+            else if (opt_eq(options[i].value, "unknown_dict_view_ref")) bad = BAD_UNKNOWN_DICT_VIEW_REF;
             else { set_err(error, "rsf: unknown bad switch"); return 0; }
         } else if (opt_eq(options[i].key, "dict_id")) {
             if (opt_eq(options[i].value, "reuse")) zero_dict_id = 0;
@@ -2158,7 +2258,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
     if (!sel && (parent->mode == MODE_ARROW || parent->mode == MODE_MIXED || !allow_flat || !all_rows ||
                  (slice_start % 8u != 0) ||
                  parent->bad == BAD_OFFSETS_FLAT || parent->bad == BAD_DICT_CODE_FLAT ||
-                 parent->bad == BAD_DICT_OFFSETS_FLAT)) {
+                 parent->bad == BAD_DICT_OFFSETS_FLAT || parent->bad == BAD_DICT_VIEW_CODE)) {
         temp_sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
         for (uint32_t i = 0; i < n_sel; i++) temp_sel[i] = slice_start + i;
         sel = temp_sel;
@@ -2167,9 +2267,14 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
     uint64_t bnum = atomic_fetch_add(&s->batches_out, 1);
     int force_flat = (parent->bad == BAD_FLAT_DISALLOWED || parent->bad == BAD_VIEW_INDEX ||
                       parent->bad == BAD_VIEW_OFFSET || parent->bad == BAD_VIEW_NEG_LEN ||
-                      parent->bad == BAD_UNKNOWN_DICT_REF || parent->bad == BAD_DICT_OFFSETS_FLAT);
+                      parent->bad == BAD_UNKNOWN_DICT_REF || parent->bad == BAD_DICT_OFFSETS_FLAT ||
+                      parent->bad == BAD_DICT_VIEW_INDEX || parent->bad == BAD_DICT_VIEW_OFFSET ||
+                      parent->bad == BAD_DICT_VIEW_NEG_LEN || parent->bad == BAD_DICT_VIEW_CODE ||
+                      parent->bad == BAD_UNKNOWN_DICT_VIEW_REF);
     int force_views = (parent->bad == BAD_VIEW_INDEX || parent->bad == BAD_VIEW_OFFSET ||
-                       parent->bad == BAD_VIEW_NEG_LEN);
+                       parent->bad == BAD_VIEW_NEG_LEN || parent->bad == BAD_DICT_VIEW_INDEX ||
+                       parent->bad == BAD_DICT_VIEW_OFFSET || parent->bad == BAD_DICT_VIEW_NEG_LEN ||
+                       parent->bad == BAD_DICT_VIEW_CODE || parent->bad == BAD_UNKNOWN_DICT_VIEW_REF);
 
     if (!IB_HAS(batch, ib_rs_batch, owner) || !IB_ELEM_HAS(batch->col_size, ib_rs_batch_col, arrow)) {
         free(temp_sel);
@@ -2221,7 +2326,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
                 h ^= h >> 27;
                 h *= 0x94d049bb133111ebULL;
                 h ^= h >> 31;
-                if (cd->tag == T_UTF8 || cd->tag == T_BINARY) {
+                if (cd->tag == T_UTF8 || cd->tag == T_BINARY || cd->tag == T_DICT_UTF8) {
                     uint64_t pick = h % 3u;
                     col_flat = (pick != 0);
                     col_views = (pick == 2);

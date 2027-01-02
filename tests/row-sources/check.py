@@ -899,7 +899,12 @@ def main():
                 [drop_tags[i % 32] for i in range(drop_n)],
             ]
             write_rsf1(drop_rsf, drop_schema, [drop_cols])
-            for dopt in ("mode := 'flat', batch_rows := '2000'", "mode := 'flat', batch_rows := '2000', dict_id := 'zero'"):
+            for dopt in (
+                "mode := 'flat', batch_rows := '2000'",
+                "mode := 'flat', batch_rows := '2000', dict_id := 'zero'",
+                "mode := 'views', batch_rows := '2000'",
+                "mode := 'views', batch_rows := '2000', dict_id := 'zero'",
+            ):
                 p_drop = run_cli(
                     binary,
                     f"select count(*), sum(length(big)), count(distinct tag), min(tag), max(tag) from read_rsf('{drop_rsf}', {dopt})",
@@ -936,6 +941,11 @@ def main():
                 ("name", "views", "bad_view_offset", "exceeds buffer", None, None),
                 ("name", "views", "bad_view_neg_len", "negative length", None, None),
                 ("tag", "flat", "unknown_dict_ref", "unknown dict_id", None, None),
+                ("tag", "views", "bad_dict_view_index", "buffer_index", None, None),
+                ("tag", "views", "bad_dict_view_offset", "exceeds buffer", None, None),
+                ("tag", "views", "bad_dict_view_neg_len", "negative length", None, None),
+                ("tag", "views", "bad_dict_view_code", "dict_len", None, None),
+                ("tag", "views", "unknown_dict_view_ref", "unknown dict_id", None, None),
                 ("id", "flat", "small_into", "read failed", str(rsf_path), None),
                 ("id", "flat", "small_into", "read failed", http_url, None),
                 ("id", "flat", "short_read", "short read delivered 8 bytes", str(rsf_path), None),
@@ -990,6 +1000,8 @@ def main():
                         into_s = "null" if rng.randrange(4) == 0 else "into"
                         br = rng.choice([None, "17", "64"])
                         opts = [f"mode := '{mode_s}'", f"filter_mode := '{fmode_s}'", f"read_into := '{into_s}'"]
+                        if rng.randrange(4) == 0:
+                            opts.append("dict_id := 'zero'")
                         if br is not None:
                             opts.append(f"batch_rows := '{br}'")
                         if mode_s == "mixed":

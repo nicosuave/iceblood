@@ -637,6 +637,34 @@ priv fn release_worker_block(block: u64, cols_ptr: u64, n_cols: u64) needs { Cal
     if b_end[6] != 0 { CallApi.release(b_end[6], b_end[7]) }
 }
 
+priv fn load_view_buffers(
+    c: u64,
+    label: str,
+    data_bufs_ptr: u64,
+    data_lens_ptr: u64,
+    n_data_bufs: u64,
+    mut view_ptrs: Vec<u64>,
+    mut view_lens: Vec<u64>,
+) needs { CallApi } fails { rowsource.Error } {
+    if n_data_bufs > 0 {
+        if data_bufs_ptr == 0 || data_lens_ptr == 0 {
+            fail .InvalidData { what: "column $c $label missing data_buffers or data_buffer_lens" }
+        }
+        if view_ptrs.len() != n_data_bufs { view_ptrs = Vec.filled<u64>(n_data_bufs, 0) }
+        if view_lens.len() != n_data_bufs { view_lens = Vec.filled<u64>(n_data_bufs, 0) }
+        let _ = CallApi.copy_u64_in(mut view_ptrs, data_bufs_ptr, n_data_bufs * 8)
+        let _ = CallApi.copy_u64_in(mut view_lens, data_lens_ptr, n_data_bufs * 8)
+        for bi in 0..n_data_bufs {
+            if view_lens[bi] > 0 && view_ptrs[bi] == 0 {
+                fail .InvalidData { what: "column $c $label data buffer $bi is NULL with length ${view_lens[bi]}" }
+            }
+        }
+    } else {
+        view_ptrs.clear()
+        view_lens.clear()
+    }
+}
+
 /// Validates flat column header `head` once per batch and sets up per-batch metadata
 /// (worker-local dictionary cache or string-view data buffer tables) without copying
 /// row payloads into intermediate `DecodedCol` vectors.
@@ -780,24 +808,94 @@ priv fn prepare_flat_col(
             if valid_ptr != 0 && valid_len < need_bm {
                 fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
             }
-            if n_data_bufs > 0 {
-                if data_bufs_ptr == 0 || data_lens_ptr == 0 {
-                    fail .InvalidData { what: "column $c StringView missing data_buffers or data_buffer_lens" }
+            load_view_buffers(c, "StringView", data_bufs_ptr, data_lens_ptr, n_data_bufs, mut view_ptrs, mut view_lens)?
+            n_rows * 16 + (if valid_ptr != 0 { need_bm } else { 0 })
+        }
+        16 => {
+            if !allow_flat { fail .InvalidData { what: "column $c returned flat DictStringView when flat batches are disabled" } }
+            if !is_string_dtype(exp.data_type) {
+                fail .InvalidData { what: "column $c returned flat DictStringView for expected type ${exp.data_type}" }
+            }
+            if codes_len < n_rows {
+                fail .InvalidData { what: "column $c codes_len $codes_len < n_rows $n_rows" }
+            }
+            if n_rows > 0 && codes_ptr == 0 { fail .InvalidData { what: "column $c missing codes buffer" } }
+            if valid_ptr != 0 && valid_len < need_bm {
+                fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
+            }
+            if values_ptr == 0 {
+                if dict_id == 0 || dict_cache.dict_id != dict_id {
+                    fail .InvalidData { what: "column $c flat DictStringView reuse references unknown dict_id $dict_id" }
                 }
-                if view_ptrs.len() != n_data_bufs { view_ptrs = Vec.filled<u64>(n_data_bufs, 0) }
-                if view_lens.len() != n_data_bufs { view_lens = Vec.filled<u64>(n_data_bufs, 0) }
-                let _ = CallApi.copy_u64_in(mut view_ptrs, data_bufs_ptr, n_data_bufs * 8)
-                let _ = CallApi.copy_u64_in(mut view_lens, data_lens_ptr, n_data_bufs * 8)
-                for bi in 0..n_data_bufs {
-                    if view_lens[bi] > 0 && view_ptrs[bi] == 0 {
-                        fail .InvalidData { what: "column $c StringView data buffer $bi is NULL with length ${view_lens[bi]}" }
+                return n_rows * 4 + (if valid_ptr != 0 { need_bm } else { 0 })
+            }
+            load_view_buffers(c, "DictStringView", data_bufs_ptr, data_lens_ptr, n_data_bufs, mut view_ptrs, mut view_lens)?
+            let dict_len: u64 = values_len
+            let already_loaded: bool = dict_id != 0 && dict_cache.dict_id == dict_id && dict_cache.dict_len == dict_len
+            if !already_loaded {
+                dict_cache.saved_offsets.clear()
+                dict_cache.saved_bytes.clear()
+                dict_cache.map.clear()
+                dict_cache.dict_id = dict_id
+                dict_cache.dict_len = dict_len
+                dict_cache.table_gen = 0
+                dict_cache.has_one_of = false
+                if n_rows == 0 && dict_len > 0 {
+                    // Validate all views on a 0-row batch; only snapshot into saved_* when dict_id != 0.
+                    let n_bufs: u64 = view_ptrs.len()
+                    let vbuf: Vec<u8> = Vec.filled<u8>(std.num.min(parquet.BATCH, dict_len) * 16, 0)
+                    let sbuf: Vec<u8> = []
+                    let offs: Vec<u64> = if dict_id != 0 { Vec.with_capacity<u64>(dict_len + 1) } else { [] }
+                    let saved: Vec<u8> = []
+                    if dict_id != 0 { offs.push(0u64) }
+                    let pos: u64 = 0
+                    while pos < dict_len {
+                        let step: u64 = std.num.min(parquet.BATCH, dict_len - pos)
+                        let _ = CallApi.copy_u8_in(mut vbuf, values_ptr + pos * 16, step * 16)
+                        for i in 0..step {
+                            let voff: u64 = i * 16
+                            let len_i: i32 = std.bytes.load_i32_le(vbuf, voff)
+                            if len_i < 0 {
+                                fail .InvalidData { what: "column $c DictStringView has negative length $len_i at entry ${pos + i}" }
+                            }
+                            let slen: u64 = len_i.to_u64()
+                            if slen <= 12 {
+                                if dict_id != 0 {
+                                    saved.push_bytes(vbuf[voff + 4..voff + 4 + slen])
+                                    offs.push(saved.len())
+                                }
+                            } else {
+                                let bi_i: i32 = std.bytes.load_i32_le(vbuf, voff + 8)
+                                let boff_i: i32 = std.bytes.load_i32_le(vbuf, voff + 12)
+                                if bi_i < 0 || bi_i.to_u64() >= n_bufs {
+                                    fail .InvalidData { what: "column $c DictStringView buffer_index $bi_i out of bounds (n_data_buffers=$n_bufs) at entry ${pos + i}" }
+                                }
+                                if boff_i < 0 {
+                                    fail .InvalidData { what: "column $c DictStringView negative offset $boff_i at entry ${pos + i}" }
+                                }
+                                let bi: u64 = bi_i.to_u64()
+                                let boff: u64 = boff_i.to_u64()
+                                let blen: u64 = view_lens[bi]
+                                if boff > blen || slen > blen - boff {
+                                    fail .InvalidData { what: "column $c DictStringView span [$boff..${boff + slen}) exceeds buffer $bi length $blen at entry ${pos + i}" }
+                                }
+                                if dict_id != 0 {
+                                    if sbuf.len() < slen { sbuf = Vec.filled<u8>(slen, 0) }
+                                    let _ = CallApi.copy_u8_in(mut sbuf, view_ptrs[bi] + boff, slen)
+                                    saved.push_bytes(sbuf[0..slen])
+                                    offs.push(saved.len())
+                                }
+                            }
+                        }
+                        pos += step
+                    }
+                    if dict_id != 0 {
+                        dict_cache.saved_offsets = move offs
+                        dict_cache.saved_bytes = move saved
                     }
                 }
-            } else {
-                view_ptrs.clear()
-                view_lens.clear()
             }
-            n_rows * 16 + (if valid_ptr != 0 { need_bm } else { 0 })
+            n_rows * 4 + dict_len * 16 + (if valid_ptr != 0 { need_bm } else { 0 })
         }
         other => fail .InvalidData { what: "column $c returned unknown ib_rs_batch_col kind $other" },
     }
@@ -1080,6 +1178,108 @@ priv fn consume_flat_chunk(
                         }
                     } else {
                         ids[c][r] = rowsource.intern_bytes(mut tables[c], s)
+                    }
+                }
+            }
+        }
+        16 => {
+            let dict_len: u64 = dict_cache.dict_len
+            let need_intern: bool = if has_one_of {
+                !dict_cache.has_one_of || dict_cache.map.len() != dict_len
+            } else {
+                dict_cache.table_gen != table_gen || dict_cache.has_one_of || dict_cache.map.len() != dict_len
+            }
+            if need_intern {
+                dict_cache.map.clear()
+                if values_ptr != 0 {
+                    let n_bufs: u64 = view_ptrs.len()
+                    let pos: u64 = 0
+                    while pos < dict_len {
+                        let step: u64 = std.num.min(parquet.BATCH, dict_len - pos)
+                        let need_v: u64 = step * 16
+                        if scratch_bytes.len() < need_v { scratch_bytes = Vec.filled<u8>(need_v, 0) }
+                        let _ = CallApi.copy_u8_in(mut scratch_bytes, values_ptr + pos * 16, need_v)
+                        for i in 0..step {
+                            let voff: u64 = i * 16
+                            let len_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff)
+                            if len_i < 0 {
+                                fail .InvalidData { what: "column $c DictStringView has negative length $len_i at entry ${pos + i}" }
+                            }
+                            let slen: u64 = len_i.to_u64()
+                            if slen <= 12 {
+                                let s: [u8] = scratch_bytes[voff + 4..voff + 4 + slen]
+                                if has_one_of {
+                                    dict_cache.map.push(rowsource.find_one_of(target.one_of, s) ?? parquet.NULL_ID)
+                                } else {
+                                    dict_cache.map.push(rowsource.intern_bytes(mut tables[c], s))
+                                }
+                            } else {
+                                let bi_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff + 8)
+                                let boff_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff + 12)
+                                if bi_i < 0 || bi_i.to_u64() >= n_bufs {
+                                    fail .InvalidData { what: "column $c DictStringView buffer_index $bi_i out of bounds (n_data_buffers=$n_bufs) at entry ${pos + i}" }
+                                }
+                                if boff_i < 0 {
+                                    fail .InvalidData { what: "column $c DictStringView negative offset $boff_i at entry ${pos + i}" }
+                                }
+                                let bi: u64 = bi_i.to_u64()
+                                let boff: u64 = boff_i.to_u64()
+                                let blen: u64 = view_lens[bi]
+                                if boff > blen || slen > blen - boff {
+                                    fail .InvalidData { what: "column $c DictStringView span [$boff..${boff + slen}) exceeds buffer $bi length $blen at entry ${pos + i}" }
+                                }
+                                if scratch_str.len() < slen { scratch_str = Vec.filled<u8>(std.num.max(slen, 4096), 0) }
+                                let _ = CallApi.copy_u8_in(mut scratch_str, view_ptrs[bi] + boff, slen)
+                                let s: [u8] = scratch_str[0..slen]
+                                if has_one_of {
+                                    dict_cache.map.push(rowsource.find_one_of(target.one_of, s) ?? parquet.NULL_ID)
+                                } else {
+                                    dict_cache.map.push(rowsource.intern_bytes(mut tables[c], s))
+                                }
+                            }
+                        }
+                        pos += step
+                    }
+                } else {
+                    if dict_cache.saved_offsets.len() != dict_len + 1 {
+                        fail .InvalidData { what: "column $c flat DictStringView reuse missing saved dictionary for dict_id ${dict_cache.dict_id}" }
+                    }
+                    for d in 0..dict_len {
+                        let lo: u64 = dict_cache.saved_offsets[d]
+                        let hi: u64 = dict_cache.saved_offsets[d + 1]
+                        if has_one_of {
+                            dict_cache.map.push(rowsource.find_one_of(target.one_of, dict_cache.saved_bytes[lo..hi]) ?? parquet.NULL_ID)
+                        } else {
+                            dict_cache.map.push(rowsource.intern_bytes(mut tables[c], dict_cache.saved_bytes[lo..hi]))
+                        }
+                    }
+                }
+                dict_cache.table_gen = table_gen
+                dict_cache.has_one_of = has_one_of
+            }
+            let _ = CallApi.copy_u32_in(mut scratch_u32, codes_ptr + start * 4, chunk * 4)
+            if valid_ptr == 0 && !has_one_of {
+                for r in 0..chunk {
+                    let code: u64 = scratch_u32[r].to_u64()
+                    if code >= dict_len {
+                        fail .InvalidData { what: "column $c flat DictStringView code $code at row ${start + r} >= dict_len $dict_len" }
+                    }
+                    ids[c][r] = dict_cache.map[code]
+                }
+            } else {
+                for r in 0..chunk {
+                    let ok: bool = valid_ptr == 0 || ((scratch_bm[(bit_shift + r) / 8] >> ((bit_shift + r) % 8).to_u8()) & 1 != 0)
+                    if !ok {
+                        ids[c][r] = parquet.NULL_ID
+                        if has_one_of { rowsource.clear_sel_bit(mut sel, r) }
+                    } else {
+                        let code: u64 = scratch_u32[r].to_u64()
+                        if code >= dict_len {
+                            fail .InvalidData { what: "column $c flat DictStringView code $code at row ${start + r} >= dict_len $dict_len" }
+                        }
+                        let id: u32 = dict_cache.map[code]
+                        ids[c][r] = id
+                        if has_one_of && id == parquet.NULL_ID { rowsource.clear_sel_bit(mut sel, r) }
                     }
                 }
             }
