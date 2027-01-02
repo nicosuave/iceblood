@@ -43,6 +43,17 @@ priv const MOST_REPLANS: u64 = 5
 /// Whether a local file was replaced between the time that the query was planned and the time that a worker opened it.
 priv fn is_replaced(e: Error) -> bool { e is .Scan { error: .Store { error: .Replaced { .. } } } }
 
+/// A cursor or a volatile callback must wait for the metadata check. Otherwise a changed
+/// snapshot could cause a second invocation, including through shared queries and views.
+priv enum TrialRun {
+    Finished(Result<Answer, Error>)
+    Waiting(Prepared)
+}
+
+priv fn waits_for_validation(s: Statement) -> bool {
+    draws_in(s.plan) || s.shared.any(draws_in) || s.params.any(|p: Param| -> bool { draws_in(p.plan) })
+}
+
 /// Whether a query may be planned and run again. Transactions pin their snapshots already. Re-execution would advance sequences twice.
 priv fn may_repeat(lake: Lake) -> bool { lake.turn is .None && !lake.kept.sequences.any(|s: sequence.Sequence| -> bool { s.mark == 0 }) && lake.numbers.len() == 0 }
 
@@ -66,10 +77,17 @@ priv fn run_query_once(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool
     lake.recalls = j.limits.alike
     defer lake.recalls = false
     if lake.backoff == 0 && may_repeat(lake) {
-        let (any, same, told, got): (bool, bool, Vec<(str, objstore.Reply)>, Result<Answer, Error>) = run_speculative(q, j, mut lake, pool, flow)
+        let (any, same, told, got): (bool, bool, Vec<(str, objstore.Reply)>, TrialRun) = run_speculative(q, j, mut lake, pool, flow)
         if !any || same {
             if any { lake.misses = 0 }
-            match move got {
+            let result: Result<Answer, Error> = match move got {
+                .Finished(result) => move result,
+                .Waiting(p) => {
+                    ensure_join_cache(mut lake)
+                    try j.run_asked_cached(p, mut lake.join_cache, pool, if pool.is_alone() { .None } else { flow })
+                }
+            }
+            match move result {
                 .Ok(a) => return move a,
                 .Err(e) => {
                     if pool.has_skipped_doubts() && is_stale_object_error(e) {
@@ -88,7 +106,9 @@ priv fn run_query_once(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool
             }
         }
         // The result or error reflects a superseded snapshot.
-        if move got is .Ok(a) { a.close() }
+        if move got is .Finished(result) {
+            if move result is .Ok(a) { let done: Answer = move a; done.close() }
+        }
         pool.end_speculation()
         if flow is .Some(f) { let _ = f.with(|x: exec.Flow| -> bool { x.restart() }) }
         lake.misses = std.num.min(lake.misses + 1, 6)
@@ -115,12 +135,12 @@ priv fn run_query_once(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool
 
 /// Plans and executes the query on cached metadata, and validates that concurrently: see [[objstore.Pool.settle_doubts]]. Also returns
 /// whether it rests on any.
-priv fn run_speculative(q: sql.Query, j: Job, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> (bool, bool, Vec<(str, objstore.Reply)>, Result<Answer, Error>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+priv fn run_speculative(q: sql.Query, j: Job, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> (bool, bool, Vec<(str, objstore.Reply)>, TrialRun) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     pool.begin_speculation(j.limits.since, j.limits.cache_validation)
     lake.trusting = true
     if pool.is_alone() {
         // A task that validates would wait for doubts that can't come, so it is done after the query.
-        let (any, got): (bool, Result<Answer, Error>) = run_trusting(q, j, mut lake, pool)
+        let (any, got): (bool, TrialRun) = run_trusting(q, j, mut lake, pool)
         let (same, told) = pool.settle_doubts()
         return (any, same, move told, move got)
     }
@@ -131,19 +151,23 @@ priv fn run_speculative(q: sql.Query, j: Job, mut lake: Lake, pool: objstore.Poo
             if same { let_out(flow) } else if flow is .Some(f) { f.with(|x: exec.Flow| { x.discard() }) }
             (same, move told)
         }
-        let (any, got): (bool, Result<Answer, Error>) = run_trusting(q, j, mut lake, pool, flow)
+        let (any, got): (bool, TrialRun) = run_trusting(q, j, mut lake, pool, flow)
         let (same, told) = asked.join_ok()
         (any, same, move told, move got)
     }
 }
 
 /// Plans and executes the query on cached metadata, and says whether it rests on any.
-priv fn run_trusting(q: sql.Query, j: Job, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> (bool, Result<Answer, Error>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+priv fn run_trusting(q: sql.Query, j: Job, mut lake: Lake, pool: objstore.Pool, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> (bool, TrialRun) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     let first: Result<Prepared, Error> = try prepare_query(q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)
     lake.trusting = false
     let any: bool = pool.no_more_doubts()
     ensure_join_cache(mut lake)
-    (any, match first { .Ok(p) => try j.run_asked_cached(p, mut lake.join_cache, pool, flow), .Err(e) => .Err(e.clone()) })
+    let got: TrialRun = match move first {
+        .Ok(p) => if any && lake.extensions.len() > 0 && waits_for_validation(p.statement) { .Waiting(move p) } else { .Finished(try j.run_asked_cached(p, mut lake.join_cache, pool, flow)) },
+        .Err(e) => .Finished(.Err(move e)),
+    }
+    (any, move got)
 }
 
 /// Lets rows that leave through `flow` go to whoever reads them, as they rest on nothing that may turn out to be old.
