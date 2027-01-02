@@ -6,6 +6,8 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 As of December 31, 2026, iceblood is the fastest Iceberg engine in [ClickBench](https://benchmark.clickhouse.com/#storage=+iceberg&category=-joke), ClickHouse's public benchmark: first on all nine machines by its combined score.
 
+The TPC workloads below are derived from TPC-H and TPC-DS, so not comparable to published TPC results.
+
 ### Local Parquet: TPC-H SF100
 
 <!-- results of README.md -->
