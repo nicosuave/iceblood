@@ -157,26 +157,34 @@ nobody has read a stream of it for 60 seconds.
 
 | SQL | Arrow |
 |---|---|
-| boolean | `Bool` |
-| integers | `Int64`, or `Decimal128(38, 0)` when a value of the column is past 64 bits |
-| decimal(p, s) | `Decimal128(p, s)` |
-| real, double | `Float64` |
-| date | `Date32` |
-| timestamp | `Timestamp(MICROSECOND)`, or `NANOSECOND` for one in nanoseconds, without a time zone |
-| timestamptz | `Timestamp(MICROSECOND)`, or `NANOSECOND` for one in nanoseconds, with the time zone `UTC` |
-| text | `Utf8` |
-| interval | `Interval(MONTH_DAY_NANO)` |
-| list | `List` |
-| map | `Map`, keys not sorted |
-| struct | `Struct` |
-| null | `Null` |
+| `BOOLEAN` | `Bool` |
+| `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT` | `Int8`, `Int16`, `Int32`, `Int64` (`Decimal128(38, 0)` when a value overflows 64 bits) |
+| `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | `UInt8`, `UInt16`, `UInt32`, `UInt64` |
+| `HUGEINT` | `Decimal128(38, 0)` |
+| `DECIMAL(p, s)` | `Decimal128(p, s)` |
+| `REAL` (`FLOAT`) | `Float32` |
+| `DOUBLE` | `Float64` |
+| `DATE` | `Date32` |
+| `TIME` | `Time64(MICROSECOND)` |
+| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP`, `TIMESTAMP_NS` | `Timestamp(SECOND \| MILLISECOND \| MICROSECOND \| NANOSECOND)` without a time zone |
+| `TIMESTAMPTZ`, `TIMESTAMPTZ_NS` | `Timestamp(MICROSECOND \| NANOSECOND)` with time zone `UTC` |
+| `BLOB` | `Binary` |
+| `UUID` | `FixedSizeBinary(16)` |
+| `VARCHAR`, `JSON`, `BIT`, `ENUM`, `TIMETZ`, `TIME_NS`, `UHUGEINT`, `BIGNUM` | `Utf8` |
+| `INTERVAL` | `Interval(MONTH_DAY_NANO)` |
+| `LIST` | `List` |
+| `MAP` | `Map`, keys not sorted |
+| `STRUCT` | `Struct` |
+| `NULL` | `Null` |
+
+Inside nested types (`LIST`, `MAP`, `STRUCT`), narrow integers widen to `Int64` (`UBIGINT` to `Decimal128(20, 0)`), `REAL` to `Float64`, and `TIMESTAMP_S`/`TIMESTAMP_MS` to `Timestamp(MICROSECOND)`. Geometries are encoded as WKB with extension `geoarrow.wkb`, and `VARIANT` columns as `arrow.parquet.variant`.
 
 A decimal column with a value past 64 bits, or past the precision it was declared with, has precision
 38. What `POST /v1/schema` says is
 therefore a forecast: these columns can differ in the result.
 
-Clients must follow the schema and not this table: later versions may send narrower integers,
-dictionaries or views to clients that say they can read them.
+Clients must follow the schema and not this table: later versions may send dictionaries or views to
+clients that say they can read them.
 
 When `Iceblood-Types: sql` is sent on `POST /v1/query` or `POST /v1/schema`, any field (or nested inner
 field) whose SQL type differs from what its Arrow type stands for carries the metadata key

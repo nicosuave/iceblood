@@ -208,7 +208,7 @@ network: 42 requests, 7.17 MB, first byte 20.47 ms median, 23.22 ms slowest
 
 ### Other plan formats
 
-Pass `EXPLAIN (ANALYZE, FORMAT JSON) <query>` for machine-readable JSON output. Over the HTTP server and ADBC, `EXPLAIN` returns DuckDB's `(explain_key, explain_value)` schema. Only `SELECT` queries are currently supported by `EXPLAIN`.
+Pass `EXPLAIN (ANALYZE, FORMAT JSON) <statement>` for machine-readable JSON output. Over the HTTP server and ADBC, `EXPLAIN` returns DuckDB's `(explain_key, explain_value)` schema.
 
 ### Statement profiles (`--profile` and `--profile-output`)
 
@@ -245,8 +245,8 @@ sort 1 keys
 | Counter | Description |
 |---|---|
 | `files`, `files_pruned` | Data files considered vs. skipped (also `manifests_pruned`, `groups_pruned`, `pages_pruned`, `bloom_pruned`, `dict_pruned`) |
-| `early`, `late` | Payload columns read eagerly alongside filter columns vs. lazily after filtering |
-| `counted`, `answered` | Rows satisfied from metadata or search indexes without reading data pages |
+| `early`, `late` | Scan units (row groups or split pieces) read eagerly alongside filter columns vs. lazily after filtering |
+| `counted`, `answered` | Files satisfied from metadata (`counted`) or search indexes (`answered`) without reading data pages |
 | `requests`, `bytes` | Object-store requests issued and bytes transferred |
 | `max_inflight`, `bulk_limit` | Peak requests in flight, summed over workers, and the current limit on concurrent bulk requests, in connections |
 | `retries`, `throttles`, `timeouts`, `hedges`, `hedge_wins` | Transient storage errors, speculative hedged requests issued for slow responses, and how many of those finished first |
@@ -370,7 +370,7 @@ Repeated queries over remote stores reuse cached metadata and file footers while
 
 - **UUID-named Iceberg metadata files (default)**: Direct reads of `<digits>-<uuid>.metadata.json` (UUID v4 or v7, with optional `.gz` before or after `.metadata.json`) skip revalidation for 5 minutes from when the confirming request was sent, provided the effective credentials fingerprint (endpoint, region, keys, token, signer) is unchanged and this process has not written or deleted the URL. Plain names such as `v1.metadata.json`, `00001.metadata.json`, and `metadata.json` still revalidate on every statement.
 - **`SET validate_external_file_cache`**: `'NO_VALIDATION'` skips revalidation for all direct remote metadata URLs and single-file remote reads (`read_parquet`, etc.) without an age limit, subject to the same credential-fingerprint and local-mutation checks. Setting `'VALIDATE_ALL'` or `'VALIDATE_REMOTE'` explicitly forces revalidation of all assumptions, including UUID-named metadata files; `RESET` restores the default rule. Catalog tables, `--folder` tables, glob patterns, and local files always validate regardless of this setting.
-- **Stale-read recovery**: If a statement that skipped revalidation fails because a referenced object is missing or changed length/ETag, the engine forgets the skipped entries and re-executes once with full validation. If a batch has already entered a streaming `Flow`, the statement fails instead and the next one validates. Each server engine maintains its own confirmations; access rules (`GRANT`, `allowed_paths`, `enable_external_access`) are always enforced before cache lookup.
+- **Stale-read recovery**: If a statement that skipped revalidation fails because a referenced object is missing or changed length/ETag, the engine forgets the skipped entries and re-executes once with full validation. If a batch has already entered a streaming `Flow`, the statement fails instead and the next one validates. Each server engine maintains its own confirmations; access rules (`--auth-config`, `allowed_paths`, `enable_external_access`) are always enforced before cache lookup.
 
 ### Local disk cache (`--disk-cache`)
 
