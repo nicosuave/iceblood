@@ -261,7 +261,7 @@ TRUNCATE sales.regions;
   INSERT INTO sales.archive SELECT * FROM moved;
   ```
 
-  As in DuckDB, they run one after another in the order of the clause, each once, even if nothing reads it, and each sees the changes of those before it; PostgreSQL gives all of them the same snapshot. A plain query of the clause that something reads after a later change has the rows from before that change. All of it is one [transaction](#transactions), with the same limit on several tables: either everything is committed or nothing. Returned rows are kept in a temporary table until the statement ends. A `MERGE` can't stand there, nor can any change in `WITH RECURSIVE`, a subquery, or a view.
+  As in DuckDB, they run one after another in the order of the clause, each once, even if nothing reads it, and each sees the changes of those before it; PostgreSQL gives all of them the same snapshot. A plain query of the clause that something reads after a later change has the rows from before that change. All of it is one [transaction](#transactions), with the same limit on several tables: either everything is committed or nothing. Like other transactions it isn't run again after a conflict, but fails with `40001`. Returned rows are kept in a temporary table until the statement ends. A `MERGE` can't stand there, nor can any change in `WITH RECURSIVE`, a subquery, or a view.
 
 ### Upserts with `ON CONFLICT`
 

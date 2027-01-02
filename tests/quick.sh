@@ -233,6 +233,7 @@ sql-compare/best_groups.py 1 100
 sql-compare/heavy_keys.py 1 12 2200000
 sql-compare/heavy_buckets.py 1 12 2200000
 sql-compare/complete_groups.py 1 100
+sql-compare/stray_rows.py 1 30
 sql-compare/nested_complete.py 1 60
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
@@ -308,6 +309,7 @@ oracles/check.py 1 12
 reals/check.py 1 60
 reals/signed_zero.py 1 40
 functions/column_parts.py 1 12
+functions/copy_arrow.py 1 24
 functions/type_pairs.py 10
 functions/in_between.py 3 300
 functions/nested_calls.py 1 1000

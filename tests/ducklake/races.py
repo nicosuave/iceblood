@@ -127,6 +127,17 @@ def merge_that_only_inserts():
 
 
 @case
+def changes_inside_with():
+    """They are a transaction, which fails rather than run again, and leaves nothing."""
+    def run(inline):
+        ice("create or replace table t (k int, v varchar); create or replace table log (k int); insert into t values (1, 'old'), (2, 'old')")
+        said = overtaken("with gone as (delete from t where k in (select k from KEYS) returning k) insert into log select k from gone", lambda: duck("insert into t values (3, 'theirs')", inline))
+        assert 'another writer changed' in said, said
+        is_now('t', ['1,old', '2,old', '3,theirs']); is_now('log', [])
+    both_ways(run)
+
+
+@case
 def overwrite_of_an_empty_table():
     def run(inline):
         ice('create or replace table t (k int)')
@@ -158,6 +169,23 @@ def merge_beside_a_delete():
         assert not said, said
         is_now('t', ['1,mine', '2,mine', '3,mine', '4,old'])
     both_ways(run)
+
+
+@case
+def deletion_vectors_of_duckdb():
+    """No race: the statement has to add to the deletes that DuckDB wrote as a deletion vector, in a file that has one for each of several snapshots."""
+    if MYSQL: return
+    for turn in ('', 'in a transaction'):
+        for mine, want in (("update t set v = 'mine' where k in (1, 5)", ['0,old', '1,mine', '4,old', '5,mine']), ('delete from t where k = 5', ['0,old', '1,old', '4,old']), ('delete from t where k >= 0', []),
+                           ("merge into t using (values (2), (4)) s(k) on t.k = s.k when matched then delete when not matched then insert values (s.k, 'mine')", ['0,old', '1,old', '2,mine', '5,old'])):
+            duck('drop table if exists t'); duck('create table t (k int, v varchar)'); duck("call lake.set_option('write_deletion_vectors', true, table_name => 't')")
+            duck("insert into t select i, 'old' from range(6) r(i)"); duck('delete from t where k = 2'); duck('delete from t where k = 3')
+            last = int(duck("select max(snapshot_id) from ducklake_snapshots('lake')")[0])
+            ice(mine if turn == '' else f'begin; {mine}; delete from t where k = 4; commit'); want = [r for r in want if not turn or r[0] != '4']; is_now('t', want)
+            for v, gone in ((last - 1, (2,)), (last, (2, 3))): is_now(f't at (version => {v})', [f'{k},old' for k in range(6) if k not in gone])
+            # DuckDB goes on from iceblood's delete file, and iceblood from DuckDB's vector again.
+            duck('delete from t where k = 0'); want = [r for r in want if r[0] != '0']; is_now('t', want)
+            ice('delete from t where k = 1'); is_now('t', [r for r in want if r[0] != '1'])
 
 
 if __name__ == '__main__':

@@ -5,6 +5,10 @@ Pass `--extension PATH[=CONFIG]` once per library. The first `=` separates the p
 Use an explicit path with a directory, or an absolute drive path on Windows. The process passes the string to the
 library during initialization. Keep credentials out of command-line arguments.
 
+**The interface is experimental.** Kinds, layouts and flags can change in any release. An incompatible change raises
+`IB_ABI_V1`, and the loader refuses a library compiled with another number. Build libraries against the header
+of the release that loads them.
+
 **Load only trusted code.** A library runs in the process with the permissions of the user running Iceblood.
 The loader checks compatibility and does not verify signatures. Safe mode refuses the option before opening a
 library. SQL cannot load native code, and the server and MCP commands do not accept this option.
