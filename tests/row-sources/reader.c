@@ -101,7 +101,8 @@ enum {
     BAD_UNKNOWN_DICT_REF = 21,
     BAD_SMALL_INTO = 22,
     BAD_SHORT_READ = 23,
-    BAD_CANCEL_INFLIGHT = 24
+    BAD_CANCEL_INFLIGHT = 24,
+    BAD_DICT_OFFSETS_FLAT = 25
 };
 
 /* ---- Global lifecycle and release counters ---- */
@@ -220,6 +221,7 @@ typedef struct {
     int fmode;
     int bad;
     int use_into; /* 1 = supply req_out->into/into_size (default), 0 = NULL */
+    int zero_dict_id; /* 1 = send dict_id = 0 (never cacheable) */
     uint32_t batch_rows;
     uint64_t mix_seed;
 
@@ -1480,7 +1482,7 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
             reuse_dict = 1;
             dict_id = 0xdeadbeefULL;
         }
-        if (contig_zc && bad != BAD_DICT_CODE_FLAT) {
+        if (contig_zc && bad != BAD_DICT_CODE_FLAT && bad != BAD_DICT_OFFSETS_FLAT) {
             out_col->valid = cv->valid ? cv->valid + (start_row / 8u) : NULL;
             out_col->valid_len = cv->valid ? (n_sel + 7u) / 8u : 0;
             if (reuse_dict) {
@@ -1513,7 +1515,16 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
         }
         out_col->valid = bm;
         out_col->valid_len = bm ? (n_sel + 7u) / 8u : 0;
-        if (reuse_dict) {
+        if (bad == BAD_DICT_OFFSETS_FLAT) {
+            uint32_t *bad_offs = (uint32_t *)malloc(((size_t)dlen + 1u) * 4u);
+            memcpy(bad_offs, doff_p, ((size_t)dlen + 1u) * 4u);
+            if (dlen >= 1) { bad_offs[0] = 9; bad_offs[1] = 2; }
+            rsf_batch_add_extra(bo, bad_offs);
+            out_col->offsets = bad_offs;
+            out_col->offsets_len = (uint64_t)dlen + 1u;
+            out_col->bytes = dbytes;
+            out_col->bytes_len = dbytes_len;
+        } else if (reuse_dict) {
             out_col->offsets = NULL;
             out_col->offsets_len = 0;
             out_col->bytes = NULL;
@@ -1619,6 +1630,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
     int fmode = FMODE_EXACT;
     int bad = BAD_NONE;
     int use_into = 1;
+    int zero_dict_id = 0;
     uint32_t batch_rows = 0; /* 0 = whole row group; > 0 slices each row group into batch_rows chunks */
     uint64_t mix_seed = 0x517cc1b727220a95ULL;
 
@@ -1659,7 +1671,12 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
             else if (opt_eq(options[i].value, "small_into")) bad = BAD_SMALL_INTO;
             else if (opt_eq(options[i].value, "short_read")) bad = BAD_SHORT_READ;
             else if (opt_eq(options[i].value, "cancel_inflight")) bad = BAD_CANCEL_INFLIGHT;
+            else if (opt_eq(options[i].value, "bad_dict_offsets_flat")) bad = BAD_DICT_OFFSETS_FLAT;
             else { set_err(error, "rsf: unknown bad switch"); return 0; }
+        } else if (opt_eq(options[i].key, "dict_id")) {
+            if (opt_eq(options[i].value, "reuse")) zero_dict_id = 0;
+            else if (opt_eq(options[i].value, "zero")) zero_dict_id = 1;
+            else { set_err(error, "rsf: unknown dict_id mode"); return 0; }
         } else if (opt_eq(options[i].key, "read_into")) {
             if (opt_eq(options[i].value, "into")) use_into = 1;
             else if (opt_eq(options[i].value, "null")) use_into = 0;
@@ -1700,6 +1717,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
     j->fmode = fmode;
     j->bad = bad;
     j->use_into = use_into;
+    j->zero_dict_id = zero_dict_id;
     j->batch_rows = batch_rows;
     j->mix_seed = mix_seed;
     j->next_req_id = 1;
@@ -2139,7 +2157,8 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
     uint32_t *temp_sel = NULL;
     if (!sel && (parent->mode == MODE_ARROW || parent->mode == MODE_MIXED || !allow_flat || !all_rows ||
                  (slice_start % 8u != 0) ||
-                 parent->bad == BAD_OFFSETS_FLAT || parent->bad == BAD_DICT_CODE_FLAT)) {
+                 parent->bad == BAD_OFFSETS_FLAT || parent->bad == BAD_DICT_CODE_FLAT ||
+                 parent->bad == BAD_DICT_OFFSETS_FLAT)) {
         temp_sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
         for (uint32_t i = 0; i < n_sel; i++) temp_sel[i] = slice_start + i;
         sel = temp_sel;
@@ -2148,7 +2167,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
     uint64_t bnum = atomic_fetch_add(&s->batches_out, 1);
     int force_flat = (parent->bad == BAD_FLAT_DISALLOWED || parent->bad == BAD_VIEW_INDEX ||
                       parent->bad == BAD_VIEW_OFFSET || parent->bad == BAD_VIEW_NEG_LEN ||
-                      parent->bad == BAD_UNKNOWN_DICT_REF);
+                      parent->bad == BAD_UNKNOWN_DICT_REF || parent->bad == BAD_DICT_OFFSETS_FLAT);
     int force_views = (parent->bad == BAD_VIEW_INDEX || parent->bad == BAD_VIEW_OFFSET ||
                        parent->bad == BAD_VIEW_NEG_LEN);
 
@@ -2217,11 +2236,16 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
             uint64_t dict_id = 0;
             int reuse_dict = 0;
             if (cd->tag == T_DICT_UTF8) {
-                dict_id = (claimed_g + 1u) * 1000u + col_idx + 1u;
-                if (wc->last_dict_id && wc->last_dict_id[i] == dict_id) {
-                    reuse_dict = 1;
-                } else if (wc->last_dict_id) {
-                    wc->last_dict_id[i] = dict_id;
+                if (parent->zero_dict_id) {
+                    dict_id = 0;
+                    reuse_dict = 0;
+                } else {
+                    dict_id = (claimed_g + 1u) * 1000u + col_idx + 1u;
+                    if (wc->last_dict_id && wc->last_dict_id[i] == dict_id) {
+                        reuse_dict = 1;
+                    } else if (wc->last_dict_id) {
+                        wc->last_dict_id[i] = dict_id;
+                    }
                 }
             }
             if (!sel && !col_views && (cd->tag == T_UTF8 || cd->tag == T_BINARY) && (slice_start != 0 || n_sel != n_rows)) {
