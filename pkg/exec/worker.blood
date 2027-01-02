@@ -48,6 +48,8 @@ pub struct Part {
     priv ends: Vec<Option<(i64, i64)>> = [],
     /// Bitmask of double key columns in this part that contain -0.0.
     priv active: u64 = 0,
+    /// Whether this part was built from rows or tail groups set aside while keeping a rising table intact.
+    priv from_strays: bool = false,
 }
 
 /// Room for one join that repeats rows.
@@ -345,6 +347,8 @@ pub struct Worker {
     priv group_plan: Option<GroupPlan> = .None,
     /// Set once a scan's first row group shows keys are unsorted or too low-cardinality for per-RG group completion.
     priv skip_complete: bool = false,
+    /// Rows set aside when breaking ascending order on a rising single-key grouping table.
+    priv strays: StrayBuf = StrayBuf {},
 }
 
 /// More groups than this no longer fit the cache.
@@ -2822,27 +2826,44 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             if w.passing == 0 { n = w.leave_doomed(p, n) }
             w.groups.only_counts = w.states.len() == 0 && w.passing == 0
             let before: u64 = w.groups.n
-            if w.loose > 0 { w.groups.add_all(w.regs, by, n, mut w.gid) } else if !w.groups.assign(w.regs, by, n, mut w.gid) {
+            let kept: u64 = n
+            if w.loose > 0 { w.groups.add_all(w.regs, by, n, mut w.gid) } else if w.groups.rising && w.groups.nk == 1 {
+                w.groups.runs = 0
+                if !w.groups.append_rising(w.regs[by[0].to_u64()], n, mut w.gid) {
+                    let (ok, kn, bef) = w.try_assign_strays(cx, p, by, n)
+                    if ok {
+                        kept = kn
+                        before = bef
+                    } else if !w.groups.assign(w.regs, by, n, mut w.gid) {
+                        w.finish_part(cx)
+                        before = 0
+                        let _ = w.groups.assign(w.regs, by, n, mut w.gid)
+                    } else {
+                        before = bef
+                    }
+                }
+            } else if !w.groups.assign(w.regs, by, n, mut w.gid) {
                 w.finish_part(cx)
                 before = 0
                 let _ = w.groups.assign(w.regs, by, n, mut w.gid)
             }
             let groups: u64 = w.groups.n
-            if w.passing > 0 || groups != before + n { w.all_single = false }
+            if w.passing > 0 || groups != before + kept { w.all_single = false }
             if w.passing > 0 {
-                send_left(b.sel, n, groups.to_u32(), mut w.gid.slice_mut(0, BATCH))
+                send_left(b.sel, kept, groups.to_u32(), mut w.gid.slice_mut(0, BATCH))
                 groups += 1
             }
-            update_group_states(mut w, cx, p, n, groups, names)
+            update_group_states(mut w, cx, p, kept, groups, names)
             if w.passing > 0 { for st in mut w.states { st.forget_last(groups - 1) } }
-            if p.counts && (!p.tallies || (w.loose > 0 && groups == before + n)) && w.passing == 0 { grow_with(mut w.rows, groups, 1) } else if p.counts {
+            if p.counts && (!p.tallies || (w.loose > 0 && groups == before + kept)) && w.passing == 0 { grow_with(mut w.rows, groups, 1) } else if p.counts {
                 grow_with(mut w.rows, groups, 0)
-                if w.groups.runs > 0 && w.passing == 0 { w.groups.count_runs(mut w.rows.slice_mut(0, groups)) } else { count_rows(w.gid, n, groups, mut w.rows.slice_mut(0, groups)) }
+                if w.groups.runs > 0 && w.passing == 0 { w.groups.count_runs(mut w.rows.slice_mut(0, groups)) } else { count_rows(w.gid, kept, groups, mut w.rows.slice_mut(0, groups)) }
             }
             if w.passing > 0 {
                 groups -= 1
                 w.rows.truncate(groups)
             }
+            if w.strays.n >= STRAY_BUF_ROWS || w.strays.tail_n() >= STRAY_BUF_ROWS { w.flush_strays(p, cx, .Next) }
             let added: u64 = if w.passing > 0 { w.passing } else { n }
             w.fed += added
             w.batch_fed += added
@@ -3154,7 +3175,10 @@ pub fn Worker.finish_part_with(mut w: Worker, p: Prog, cx: Context, then: PartEn
     w.fed = 0
     w.half = 0
     w.bare_checked = false
-    if n == 0 { return }
+    if n == 0 {
+        if last && w.strays.has_any() { w.flush_strays(p, cx, then) }
+        return
+    }
     w.whole = false
     // [[losing_dicts]] needs all tables (including the last) when any aggregate state owns winner strings;
     // [[Worker.better_limit]] only reads the sketch when starting another part (`!last`).
@@ -3201,6 +3225,7 @@ pub fn Worker.finish_part_with(mut w: Worker, p: Prog, cx: Context, then: PartEn
     w.paired_groups += n
     for k in 0..p.states.len() { if p.shares(k) { w.paired += part.states[k].seen[0].n } }
     w.parts.push(move part)
+    if last && w.strays.has_any() { w.flush_strays(p, cx, then) }
 }
 
 /// Bytes of the scan's strings that a worker keeps however little memory there is.
@@ -3348,14 +3373,14 @@ priv fn Worker.run_again(mut s: Worker, shared: Work, b: scan.Batch, names: [par
     if times < 3 || !shared.cx.progs[s.branch].repeats() { return false }
     s.run_batch(shared, b, names, maps)
     if s.error is .Some(_) { return true }
-    let (groups, fed): (u64, u64) = (s.groups.n, s.fed)
+    let (groups, fed, strays_was, tail_was): (u64, u64, u64, u64) = (s.groups.n, s.fed, s.strays.total, s.strays.tail_breaks)
     // Where the first row went, if all went there.
     let g: u64 = if s.groups.runs > 0 { s.groups.head_ids[0].to_u64() } else { s.gid[0].to_u64() }
     let before: Vec<i64> = s.counts_of(g)
     s.run_batch(shared, b, names, maps)
     let rows: u64 = std.u64.saturating_sub(s.fed, fed)
     // Rows of several groups, or a table that was just put away, are taken one batch at a time.
-    let one: bool = s.passing == 0 && s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
+    let one: bool = s.passing == 0 && s.strays.total == strays_was && s.strays.tail_breaks == tail_was && s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
     if s.error is .None && one && rows > 0 { s.repeat(g, before, times - 2) } else if !one { for _ in 2..times { s.run_batch(shared, b, names, maps) } }
     true
 }

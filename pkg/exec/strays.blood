@@ -1,0 +1,1226 @@
+/// Sets out-of-order (stray) rows aside while a single-key integer grouping appends rising keys without hashing.
+///
+/// When [[Groups.append_rising]] refuses a batch on a rising table, [[split_strays]] separates the few rows whose removal
+/// leaves the remaining rows non-decreasing and not below the table's last key. Those stray rows' group registers are
+/// buffered in [[StrayBuf]] and compacted out of the batch so the rising table continues without a hash lookup. If a high
+/// stray ended the previous batch, [[Worker.pop_rising_tail]] moves those tail groups aside instead of breaking rising mode.
+/// At merge time, [[plan_group_zones]] keeps [[Zones]] clean on the rising parts and absorbs the merged sorted strays directly
+/// into the `alone` stretches by binary search and galloping merge.
+namespace exec
+
+/// At most one row in this many of a batch may be set aside as a stray.
+priv const STRAY_SHARE: u64 = 16
+/// Maximum kept rows popped from the stack for consecutive high strays, or tail groups popped across a batch boundary.
+priv const STRAY_BACK: u64 = 8
+/// Stop scanning batches for strays after this many consecutive non-restart failures.
+priv const STRAY_FAILS: u64 = 4
+/// Buffered stray rows before flushing into a part of their own.
+priv const STRAY_BUF_ROWS: u64 = 65_536
+
+/// Per-worker buffer of rows and popped tail groups set aside to keep a rising single-key grouping table intact.
+pub struct StrayBuf {
+    /// Deduplicated register numbers copied for stray rows; `regs[0]` is the grouping key register.
+    priv regs: Vec<u32> = [],
+    /// Buffered column storage matching `regs`.
+    priv cols: Vec<Col> = [],
+    /// Index into `cols` for each state's `arg`, captured from the worker's own branch program.
+    priv arg_idx: Vec<u32> = [],
+    /// Index into `cols` for each state's `only` filter, captured from the worker's own branch program.
+    priv only_idx: Vec<Option<u32>> = [],
+    /// Number of raw stray rows currently buffered in `cols`.
+    priv n: u64 = 0,
+    /// Already-aggregated tail groups popped off the end of a rising table when a high stray ended the prior batch.
+    priv tail: Option<Part> = .None,
+    /// Scratch index buffer for stray row positions in the current batch.
+    priv stray_idx: Vec<u32> = [],
+    /// Consecutive failed stray scans (excluding restarts from a rising table).
+    priv fails: u64 = 0,
+    /// Total rows and tail groups set aside on this worker (for `EXPLAIN ANALYZE`).
+    priv total: u64 = 0,
+    /// Times a batch popped high-stray tail groups or restarted after a tail break.
+    priv tail_breaks: u64 = 0,
+}
+
+/// Whether `b` holds any buffered raw stray rows or popped tail groups.
+pub fn StrayBuf.has_any(b: StrayBuf) -> bool { b.n > 0 || b.tail_n() > 0 }
+
+/// Number of popped tail groups currently held in `b.tail`.
+pub fn StrayBuf.tail_n(b: StrayBuf) -> u64 { if b.tail is .Some(t) { t.n } else { 0 } }
+
+/// Private memory held by `b`, counted against `--memory` in [[Worker.gathered]].
+pub fn StrayBuf.bytes(b: StrayBuf) -> u64 {
+    let out: u64 = b.stray_idx.cap() * 4
+    for c in b.cols { out += (c.vals.cap() + c.high.cap() + c.valid.cap()) * 8 }
+    if b.tail is .Some(t) { out += t.bytes() }
+    out
+}
+
+/// Whether `p` is eligible to set stray rows aside while appending rising groups:
+/// one whole-number/date/decimal-64 key and order-independent numeric aggregates (`count`, `sum`, `avg`, `min`, `max`).
+pub fn Prog.can_set_strays_aside(p: Prog) -> bool {
+    if !(p.sink is .Group) || p.by.len() > 0 || p.unfold.len() > 0 || p.sets_of.len() > 0 { return false }
+    if p.outs.len() != 1 || p.keys.len() != 1 || !(p.keys[0] is .Key(0)) { return false }
+    let km: view Meta = p.meta[p.outs[0].to_u64()]
+    if km.names != .None { return false }
+    let ok_key: bool = km.typ is .Int | .Bool | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Decimal { .. } | .Whole(_) | .Enum(_) | .RegClass | .RegType
+    if !ok_key { return false }
+    p.states.all(|s: StateSpec| -> bool {
+        !s.distinct && s.names == .None && s.late is .None && s.lead is .None && s.tie is .None
+            && s.second is .None && s.other is .None && s.rest.len() == 0 && !s.first && s.nulls is .None
+            && s.kind is .Count | .SumInt | .SumReal | .MinInt | .MaxInt | .MinReal | .MaxReal
+    })
+}
+
+/// Separates `xs[0..n]` in one pass into `kept[0..klen]` (ascending row indices, non-decreasing keys, and `>= floor` when
+/// `has_floor`) and `strays[0..slen]`. Returns `(0, 0)` if more than `max_strays` rows are strays or no row stays.
+@overflow(wrap)
+priv fn split_strays(xs: [i64], n: u64, has_floor: bool, floor: i64, max_strays: u64, mut kept: [u32], mut strays: [u32]) -> (u64, u64)
+    requires n <= xs.len() && n <= kept.len() && n <= strays.len()
+{
+    let klen: u64 = 0
+    let slen: u64 = 0
+    let cur_floor: i64 = if has_floor { floor } else { std.i64.MIN }
+    let last_kept: i64 = cur_floor
+    for i in 0..n {
+        let v: i64 = xs[i]
+        if v >= last_kept {
+            kept[klen] = i.to_u32()
+            klen += 1
+            last_kept = v
+            continue
+        }
+        if v < cur_floor {
+            if slen >= max_strays { return (0, 0) }
+            strays[slen] = i.to_u32()
+            slen += 1
+            continue
+        }
+        // `cur_floor <= v < last_kept`, so `klen >= 1`.
+        let top_v: i64 = last_kept
+        let p: u64 = 1
+        while p <= STRAY_BACK && p < klen && xs[kept[klen - 1 - p].to_u64()] > v { p += 1 }
+        if p <= STRAY_BACK {
+            let pop_it: bool = p == 1
+            if !pop_it {
+                let run: u64 = 1
+                let cur: i64 = v
+                let lim: u64 = std.num.min(n, i + p + 4)
+                let j: u64 = i + 1
+                while j < lim {
+                    let u: i64 = xs[j]
+                    if u >= cur && u < top_v {
+                        cur = u
+                        run += 1
+                        if run >= p { break }
+                    }
+                    j += 1
+                }
+                pop_it = run >= p
+            }
+            if pop_it {
+                if slen + p > max_strays { return (0, 0) }
+                for _ in 0..p {
+                    klen -= 1
+                    strays[slen] = kept[klen]
+                    slen += 1
+                }
+                kept[klen] = i.to_u32()
+                klen += 1
+                last_kept = v
+                continue
+            }
+        }
+        if slen >= max_strays { return (0, 0) }
+        strays[slen] = i.to_u32()
+        slen += 1
+    }
+    if klen == 0 { return (0, 0) }
+    (klen, slen)
+}
+
+/// Initializes the deduplicated register list, per-state column indices, and column buffers for `p`.
+priv fn StrayBuf.ensure_cols(mut b: StrayBuf, p: Prog) {
+    if b.regs.len() > 0 { return }
+    let by: view Vec<u32> = p.grouped_by()
+    b.regs.push(by[0])
+    for s in p.states {
+        if !b.regs.contains(s.arg) { b.regs.push(s.arg) }
+        if s.only is .Some(o) && !b.regs.contains(o) { b.regs.push(o) }
+    }
+    for s in p.states {
+        b.arg_idx.push(find_buf_reg(b.regs, s.arg))
+        b.only_idx.push(if s.only is .Some(o) { .Some(find_buf_reg(b.regs, o)) } else { .None })
+    }
+    for r in b.regs { b.cols.push(Col.new(p.meta[r.to_u64()].typ, 0)) }
+}
+
+/// Appends the `slen` rows listed in `b.stray_idx[0..slen]` from `regs` into `b.cols`.
+@overflow(wrap)
+priv fn StrayBuf.push_rows(mut b: StrayBuf, p: Prog, regs: Vec<Reg>, slen: u64) {
+    b.ensure_cols(p)
+    let base: u64 = b.n
+    let after: u64 = base + slen
+    let idxs: [u32] = b.stray_idx[0..slen]
+    for c in 0..b.regs.len() {
+        let r: view Reg = regs[b.regs[c].to_u64()]
+        let col: Col = std.mem.replace<Col>(mut b.cols[c], Col.new(.Int, 0))
+        col.vals.reserve(slen)
+        for j in 0..slen { col.vals.push(r.vals[idxs[j].to_u64()]) }
+        if r.wide {
+            if col.high.len() == 0 {
+                col.high.reserve(after)
+                for i in 0..base { col.high.push(col.vals[i] >> 63) }
+            } else {
+                col.high.reserve(slen)
+            }
+            for j in 0..slen { col.high.push(r.high[idxs[j].to_u64()]) }
+        } else if col.high.len() > 0 {
+            col.high.reserve(slen)
+            for j in 0..slen { col.high.push(r.vals[idxs[j].to_u64()] >> 63) }
+        }
+        if r.nulls && !col.nulls {
+            col.nulls = true
+            let words: u64 = (after + 63) / 64
+            col.valid = Vec.filled<u64>(words, 0)
+            set_bits(mut col.valid, 0, base)
+        }
+        if col.nulls {
+            let words: u64 = (after + 63) / 64
+            if col.valid.len() < words {
+                col.valid.reserve(words - col.valid.len())
+                while col.valid.len() < words { col.valid.push(0) }
+            }
+            if r.nulls {
+                for j in 0..slen {
+                    if bit(r.valid, idxs[j].to_u64()) {
+                        let k: u64 = base + j
+                        col.valid[k >> 6] = col.valid[k >> 6] | (1u64 << (k & 63))
+                    }
+                }
+            } else {
+                set_bits(mut col.valid, base, slen)
+            }
+        }
+        b.cols[c] = move col
+    }
+    b.n = after
+    b.total += slen
+}
+
+/// Squeezes `xs[first..klen]` in place using strictly-increasing `idx[first..klen]`, skipping any unchanged prefix.
+@overflow(wrap)
+priv fn squeeze_from(mut xs: [i64], idx: [u32], first: u64, klen: u64) requires klen <= idx.len() && klen <= xs.len() {
+    for i in first..klen { xs[i] = xs[idx[i].to_u64()] }
+}
+
+/// Shifts `xs[s0 + 1..klen + 1]` left by one slot when a single stray row `s0` was removed.
+@overflow(wrap)
+priv fn shift_left_one(mut xs: [i64], s0: u64, klen: u64) requires klen + 1 <= xs.len() {
+    for i in s0..klen { xs[i] = xs[i + 1] }
+}
+
+/// Compacts the deduplicated registers in `w.strays.regs` down to `klen` rows using `w.idx`.
+@overflow(wrap)
+priv fn Worker.compact_stray_regs(mut w: Worker, klen: u64, slen: u64) {
+    let first: u64 = 0
+    while first < klen && w.idx[first].to_u64() == first { first += 1 }
+    if first == klen { return }
+    let one_shift: bool = slen == 1 && first < klen && w.idx[first].to_u64() == first + 1
+    for i in 0..w.strays.regs.len() {
+        let r: u64 = w.strays.regs[i].to_u64()
+        if !w.regs[r].wide && !w.regs[r].nulls && !w.regs[r].bad {
+            if one_shift { shift_left_one(mut w.regs[r].vals.slice_mut(0, BATCH), first, klen) }
+            else { squeeze_from(mut w.regs[r].vals.slice_mut(0, BATCH), w.idx, first, klen) }
+        } else {
+            w.regs[r].keep(w.idx, klen)
+        }
+    }
+}
+
+/// Moves the last `k` rising groups out of `w.groups`/`w.rows`/`w.states` into `w.strays.tail`.
+@overflow(wrap)
+priv fn Worker.pop_rising_tail(mut w: Worker, p: Prog, k: u64) {
+    let had: u64 = w.groups.n
+    let from: u64 = had - k
+    let tail: Part = std.mem.replace<Option<Part>>(mut w.strays.tail, .None) ?? Part {
+        n: 0,
+        keys: [[]],
+        marks: [],
+        rows: [],
+        states: [State.new(s) for s in p.states],
+        single: false,
+        loose: true,
+        alone: 0,
+        sorted: .None,
+        active: 0,
+        from_strays: true,
+    }
+    let old_n: u64 = tail.n
+    for g in from..had { tail.keys[0].push(w.groups.keys[0][g]) }
+    if w.rows.len() > 0 {
+        for g in from..had { tail.rows.push(w.rows[g]) }
+    }
+    for s in 0..w.states.len() {
+        let dst: State = std.mem.replace<State>(mut tail.states[s], State.blank())
+        let src: view State = w.states[s]
+        dst.brace(src)
+        dst.over = dst.over || src.over
+        if src.counted && !dst.counted {
+            if old_n == 0 { dst.counted = true } else { dst.start_counting(tail.rows[0..old_n].to_vec()) }
+        }
+        if src.wide && !dst.wide {
+            if dst.spec.kind == .SumInt { dst.spill() } else { dst.widen(tail.rows[0..old_n].to_vec()) }
+        }
+        dst.grow(old_n + k)
+        let is_minmax: bool = dst.spec.kind is .MinInt | .MaxInt
+        for j in 0..k {
+            let g: u64 = from + j
+            let d: u64 = old_n + j
+            let cnt: i64 = if src.counted { src.count[g] } else if w.rows.len() > g { w.rows[g] } else { 1 }
+            if dst.counted { dst.count[d] = cnt }
+            if dst.wide && is_minmax {
+                if cnt > 0 {
+                    dst.a[d] = src.a[g]
+                    dst.hi[d] = if src.wide { src.hi[g] } else { src.a[g] >> 63 }
+                }
+            } else {
+                if dst.a.len() > d && src.a.len() > g { dst.a[d] = src.a[g] }
+                if dst.wide && dst.spec.kind == .SumInt {
+                    dst.hi[d] = if src.wide { src.hi[g] } else { 0 }
+                    dst.lo[d] = if src.wide { src.lo[g] } else { 0 }
+                }
+            }
+        }
+        tail.states[s] = move dst
+    }
+    tail.n = old_n + k
+    w.strays.tail = .Some(move tail)
+    w.strays.total += k
+    w.groups.n = from
+    w.groups.keys[0].truncate(from)
+    if w.rows.len() > 0 { w.rows.truncate(from) }
+    for s in 0..w.states.len() {
+        if w.states[s].a.len() > from { w.states[s].a.truncate(from) }
+        if w.states[s].hi.len() > from { w.states[s].hi.truncate(from) }
+        if w.states[s].lo.len() > from { w.states[s].lo.truncate(from) }
+        if w.states[s].count.len() > from { w.states[s].count.truncate(from) }
+    }
+}
+
+/// Loads `c[at..at + m]` into register `r`.
+@overflow(wrap)
+priv fn load_col_slice(mut r: Reg, c: Col, at: u64, m: u64) {
+    r.reset()
+    let _ = std.slice.copy_from<i64>(mut r.vals.slice_mut(0, m), c.vals[at..at + m])
+    if c.high.len() > 0 {
+        r.widen()
+        let _ = std.slice.copy_from<i64>(mut r.high.slice_mut(0, m), c.high[at..at + m])
+    }
+    if c.nulls {
+        r.nulls = true
+        load_bits(c.valid, at, m, mut r.valid.slice_mut(0, WORDS))
+    }
+}
+
+/// Finds register `reg` in `regs`.
+priv fn find_buf_reg(regs: [u32], reg: u32) -> u32 {
+    for i in 0..regs.len() { if regs[i] == reg { return i.to_u32() } }
+    0
+}
+
+/// Sorts a 1-key, non-null `Part` ascending by `keys[0]` using inline `(key, idx)` pairs.
+@overflow(wrap)
+priv fn sort_part_by_key0(mut part: Part) {
+    let gn: u64 = part.n
+    if gn <= 1 {
+        part.sorted = .Some(0)
+        return
+    }
+    let ks: view Vec<i64> = part.keys[0]
+    let sorted: bool = for i in 1..gn { if ks[i] < ks[i - 1] { break false } } else { true }
+    if sorted {
+        part.sorted = .Some(0)
+        return
+    }
+    let pairs: Vec<(i64, u32)> = [(ks[i], i.to_u32()) for i in 0..gn]
+    pairs.sort_by(|a: (i64, u32), b: (i64, u32)| -> std.Ordering { a.0.cmp(b.0) })
+    let order: Vec<u32> = Vec.with_capacity<u32>(gn)
+    for i in 0..gn {
+        part.keys[0][i] = pairs[i].0
+        order.push(pairs[i].1)
+    }
+    let spare = NarrowSpare {}
+    place_by(mut part.rows, order, mut spare.i64s)
+    for s in 0..part.states.len() { part.states[s].reorder(order, false, mut spare) }
+    part.sorted = .Some(0)
+}
+
+/// Whether any register read by `.Group` has error rows set.
+priv fn Worker.any_bad_group_reg(w: Worker, p: Prog, by: Vec<u32>) -> bool {
+    if w.regs[by[0].to_u64()].bad { return true }
+    for s in p.states {
+        if w.regs[s.arg.to_u64()].bad { return true }
+        if s.only is .Some(o) && w.regs[o.to_u64()].bad { return true }
+    }
+    false
+}
+
+/// Attempts to handle a batch refused by [[Groups.append_rising]] by setting a few stray rows aside.
+/// Returns `(handled, kept_n, before_groups)`. When `handled` is false, `w.regs` and `w.groups` are untouched
+/// (except after a `MIN_SLIDE` restart where the fresh table failed too, in which case `before_groups` is 0).
+@overflow(wrap)
+pub fn Worker.try_assign_strays(mut w: Worker, cx: Context, p: Prog, by: Vec<u32>, n: u64) -> (bool, u64, u64) {
+    let had: u64 = w.groups.n
+    if !cx.stray_rows || !p.stray_ok || w.whole || w.passing > 0 || w.ceded.passing || w.groups.reals != 0 || w.strays.fails >= STRAY_FAILS || n < 2 {
+        return (false, n, had)
+    }
+    let kreg: u64 = by[0].to_u64()
+    if w.regs[kreg].nulls || w.regs[kreg].wide || w.any_bad_group_reg(p, by) { return (false, n, had) }
+    let max_strays: u64 = if n >= STRAY_SHARE { n / STRAY_SHARE } else if n >= 4 { 1 } else { 0 }
+    if max_strays == 0 { return (false, n, had) }
+    if w.strays.stray_idx.len() < BATCH { w.strays.stray_idx = Vec.filled<u32>(BATCH, 0) }
+    let has_floor: bool = had > 0
+    let floor: i64 = if has_floor { w.groups.keys[0][had - 1] } else { 0 }
+    let (klen, slen): (u64, u64) = split_strays(w.regs[kreg].vals, n, has_floor, floor, max_strays, mut w.idx.slice_mut(0, n), mut w.strays.stray_idx.slice_mut(0, n))
+    if klen > 0 {
+        w.strays.fails = 0
+        if slen > 0 {
+            w.strays.push_rows(p, w.regs, slen)
+            w.compact_stray_regs(klen, slen)
+        }
+        w.groups.append_rising_checked(w.regs[kreg], klen, mut w.gid)
+        return (true, klen, had)
+    }
+    // Failed against `floor`: first check if popping 1..=STRAY_BACK high-stray tail groups lets this batch continue rising.
+    let first_below: bool = has_floor && w.regs[kreg].vals[0] < floor
+    if first_below {
+        let max_pop: u64 = std.num.min(STRAY_BACK, had)
+        let probe_hi: i64 = std.num.max(w.regs[kreg].vals[0], w.regs[kreg].vals[1])
+        for k in 1..max_pop + 1 {
+            let new_has: bool = k < had
+            let new_floor: i64 = if new_has { w.groups.keys[0][had - 1 - k] } else { 0 }
+            if new_has && probe_hi < new_floor { continue }
+            let (kp, sp): (u64, u64) = split_strays(w.regs[kreg].vals, n, new_has, new_floor, max_strays, mut w.idx.slice_mut(0, n), mut w.strays.stray_idx.slice_mut(0, n))
+            if kp > k {
+                w.strays.tail_breaks += 1
+                w.pop_rising_tail(p, k)
+                w.strays.fails = 0
+                if sp > 0 {
+                    w.strays.push_rows(p, w.regs, sp)
+                    w.compact_stray_regs(kp, sp)
+                }
+                w.groups.append_rising_checked(w.regs[kreg], kp, mut w.gid)
+                return (true, kp, had - k)
+            }
+        }
+    }
+    // Otherwise we moved to a lower row group; finish or restart and try again without a floor.
+    if had >= MIN_SLIDE {
+        w.finish_part(cx)
+        if w.groups.append_rising(w.regs[kreg], n, mut w.gid) { return (true, n, 0) }
+        let (k2, s2): (u64, u64) = split_strays(w.regs[kreg].vals, n, false, 0, max_strays, mut w.idx.slice_mut(0, n), mut w.strays.stray_idx.slice_mut(0, n))
+        if k2 > 0 {
+            w.strays.fails = 0
+            if s2 > 0 {
+                w.strays.push_rows(p, w.regs, s2)
+                w.compact_stray_regs(k2, s2)
+            }
+            w.groups.append_rising_checked(w.regs[kreg], k2, mut w.gid)
+            return (true, k2, 0)
+        }
+        w.strays.fails += 1
+        return (false, n, 0)
+    }
+    if first_below && w.groups.restarts < RESTARTS {
+        let (k2, s2): (u64, u64) = split_strays(w.regs[kreg].vals, n, false, 0, max_strays, mut w.idx.slice_mut(0, n), mut w.strays.stray_idx.slice_mut(0, n))
+        if k2 > 0 {
+            w.groups.restarts += 1
+            w.finish_part(cx)
+            w.strays.fails = 0
+            if s2 > 0 {
+                w.strays.push_rows(p, w.regs, s2)
+                w.compact_stray_regs(k2, s2)
+            }
+            w.groups.append_rising_checked(w.regs[kreg], k2, mut w.gid)
+            return (true, k2, 0)
+        }
+    }
+    w.strays.fails += 1
+    (false, n, had)
+}
+
+/// Emits `cols[at..total]` directly as a `loose: true, from_strays: true` singleton `Part` without hashing.
+/// Preconditions: no `FILTER (WHERE ...)` states, no wide columns, no null columns.
+@overflow(wrap)
+priv fn make_loose_stray_part(p: Prog, cols: Vec<Col>, arg_idx: Vec<u32>, at: u64, total: u64) -> Part {
+    let n: u64 = total - at
+    let keys: Vec<i64> = cols[0].vals[at..total].to_vec()
+    let rows: Vec<i64> = if p.counts { Vec.filled<i64>(n, 1) } else { [] }
+    let states: Vec<State> = []
+    for s in 0..p.states.len() {
+        let spec: StateSpec = p.states[s].clone()
+        let st: State = State.new(spec)
+        let src: [i64] = cols[arg_idx[s].to_u64()].vals[at..total]
+        match st.spec.kind {
+            .Count => {}
+            .SumInt => {
+                let bits: u64 = 64 - std.u64.leading_zeros(magnitude(src, n))
+                if bits > 48 {
+                    st.wide = true
+                    st.a = Vec.filled<i64>(n, 0)
+                    st.hi = [v >> 63 for v in src]
+                    st.lo = src.to_vec()
+                    st.bound = 0
+                } else {
+                    st.a = src.to_vec()
+                    st.bound = 1u64 << bits
+                }
+            }
+            .SumReal | .MinInt | .MaxInt => { st.a = src.to_vec() }
+            .MinReal | .MaxReal => { st.a = [order_bits(v) for v in src] }
+            _ => {}
+        }
+        st.end()
+        states.push(move st)
+    }
+    Part {
+        n: n,
+        keys: [move keys],
+        marks: [],
+        rows: move rows,
+        states: move states,
+        single: p.counts,
+        loose: true,
+        alone: 0,
+        sorted: .None,
+        active: 0,
+        from_strays: true,
+    }
+}
+
+/// Groups buffered stray rows into `from_strays` [[Part]](s) and appends them (and any popped tail part) to `w.parts`.
+/// Probes the first 2,048 rows with a hash table; if at least 95% are distinct and columns are plain non-null 64-bit
+/// without `FILTER`, emits the rest directly as a loose singleton part so high-cardinality strays aren't hashed twice.
+@overflow(wrap)
+pub fn Worker.flush_strays(mut w: Worker, p: Prog, cx: Context, then: PartEnd) {
+    let total: u64 = w.strays.n
+    if total > 0 {
+        let cols: Vec<Col> = std.mem.replace<Vec<Col>>(mut w.strays.cols, [])
+        let arg_idx: Vec<u32> = w.strays.arg_idx.clone()
+        let only_idx: Vec<Option<u32>> = w.strays.only_idx.clone()
+        w.strays.n = 0
+        if then == .Next {
+            for c in cols { w.strays.cols.push(Col.new(c.typ, 0)) }
+        } else {
+            w.strays.regs = []
+            w.strays.arg_idx = []
+            w.strays.only_idx = []
+            w.strays.stray_idx = []
+        }
+        let plain_loose_ok: bool = total > 4_096 && !only_idx.any(|o: Option<u32>| -> bool { o is .Some(_) }) && !cols.any(|c: Col| -> bool { c.high.len() > 0 || c.nulls })
+        let g: Groups = Groups.new(1, LOCAL_BITS, 0, 0)
+        g.slides = false
+        g.rising = false
+        g.serial = false
+        g.only_counts = p.states.len() == 0
+        g.room = std.num.min(total, if plain_loose_ok { 4_096 } else { LOCAL_GROUPS })
+        let states: Vec<State> = [State.new(s) for s in p.states]
+        for s in 0..states.len() {
+            states[s].spec.arg = arg_idx[s]
+            states[s].spec.only = only_idx[s]
+        }
+        let tmp_regs: Vec<Reg> = [Reg.new() for _ in cols]
+        let tmp_by: Vec<u32> = [0u32]
+        let gid: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+        let sel: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+        let fgid: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+        let rows: Vec<i64> = []
+        let all_single: bool = true
+        let at: u64 = 0
+        let switched_loose: bool = false
+        while at < total {
+            let m: u64 = std.num.min(BATCH, total - at)
+            for c in 0..cols.len() { load_col_slice(mut tmp_regs[c], cols[c], at, m) }
+            let before: u64 = g.n
+            let _ = g.assign(tmp_regs, tmp_by, m, mut gid)
+            let groups: u64 = g.n
+            if groups != before + m { all_single = false }
+            for s in 0..states.len() {
+                if only_idx[s] is .Some(fi) {
+                    let fm: u64 = pick_filtered(tmp_regs[fi.to_u64()].vals, gid, m, mut sel.slice_mut(0, m), mut fgid.slice_mut(0, m))
+                    if fm == m {
+                        states[s].update(tmp_regs, gid, m, groups, rows, [], cx.dicts)
+                    } else if fm == 0 {
+                        states[s].grow(groups)
+                    } else {
+                        update_state_filtered(mut states[s], tmp_regs[arg_idx[s].to_u64()], sel, fgid, fm, m, groups, rows)
+                    }
+                } else {
+                    states[s].update(tmp_regs, gid, m, groups, rows, [], cx.dicts)
+                }
+            }
+            if p.counts && !p.tallies {
+                grow_with(mut rows, groups, 1)
+            } else if p.counts {
+                grow_with(mut rows, groups, 0)
+                if g.runs > 0 { g.count_runs(mut rows.slice_mut(0, groups)) }
+                else { count_rows(gid, m, groups, mut rows.slice_mut(0, groups)) }
+            }
+            at += m
+            if plain_loose_ok && at >= 2_048 {
+                if g.n * 20 >= at * 19 {
+                    switched_loose = true
+                    break
+                }
+                plain_loose_ok = false
+            }
+        }
+        let gn: u64 = g.n
+        if gn > 0 {
+            for s in 0..states.len() {
+                states[s].spec = p.states[s].clone()
+                states[s].grow(gn)
+                states[s].end()
+            }
+            let is_single: bool = all_single && rows.len() == gn
+            let part = Part {
+                n: gn,
+                keys: std.mem.replace<Vec<Vec<i64>>>(mut g.keys, []),
+                marks: [],
+                rows: move rows,
+                states: move states,
+                single: is_single,
+                loose: false,
+                alone: 0,
+                sorted: .None,
+                active: 0,
+                from_strays: true,
+            }
+            if then == .Next {
+                part.ends = [.Some(part.key_bounds(0))]
+                part.take_stock(p, cx.workers)
+            }
+            w.parted += part.bytes()
+            w.paired_groups += gn
+            w.parts.push(move part)
+        }
+        if switched_loose && at < total {
+            let lpart: Part = make_loose_stray_part(p, cols, arg_idx, at, total)
+            if then == .Next {
+                lpart.ends = [.Some(lpart.key_bounds(0))]
+                lpart.take_stock(p, cx.workers)
+            }
+            w.parted += lpart.bytes()
+            w.paired_groups += lpart.n
+            w.parts.push(move lpart)
+        }
+    }
+    if then != .Next || w.strays.tail_n() >= STRAY_BUF_ROWS {
+        if std.mem.replace<Option<Part>>(mut w.strays.tail, .None) is .Some(tail) {
+            if tail.n > 0 {
+                for s in 0..tail.states.len() {
+                    tail.states[s].grow(tail.n)
+                    tail.states[s].end()
+                }
+                if then == .Next {
+                    tail.ends = [.Some(tail.key_bounds(0))]
+                    tail.take_stock(p, cx.workers)
+                }
+                w.parted += tail.bytes()
+                w.paired_groups += tail.n
+                w.parts.push(move tail)
+            }
+        }
+    }
+}
+
+// ---- Merge-time sorted-stray absorption ----
+
+/// First index in `xs[lo..hi]` with `xs[i] >= target` (requires `xs[lo..hi]` non-decreasing).
+@inline
+priv fn lower_bound_i64(xs: [i64], lo_in: u64, hi_in: u64, target: i64) -> u64 {
+    let (lo, hi): (u64, u64) = (lo_in, hi_in)
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if xs[mid] < target { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// First index in `xs[from..to]` with `xs[i] >= target` using exponential (galloping) search.
+@inline
+priv fn gallop_ge_i64(xs: [i64], from: u64, to: u64, target: i64) -> u64 {
+    if from >= to || xs[from] >= target { return from }
+    let step: u64 = 1
+    let lo: u64 = from
+    while from + step < to && xs[from + step] < target {
+        lo = from + step
+        step *= 2
+    }
+    let hi: u64 = std.num.min(to, from + step)
+    lower_bound_i64(xs, lo + 1, hi, target)
+}
+
+/// Copies entry `e` of `src` into fresh group `g` of `dst` (for the 7 order-independent numeric state kinds).
+@inline
+@overflow(wrap)
+priv fn copy_stray_state(mut dst: State, g: u64, src: State, e: u64, src_rows: [i64]) {
+    let cnt: i64 = if src.counted { src.count[e] } else if src_rows.len() > e { src_rows[e] } else { 1 }
+    if dst.counted { dst.count[g] = cnt }
+    match dst.spec.kind {
+        .Count => {}
+        .SumInt => {
+            if dst.wide {
+                if src.wide {
+                    dst.hi[g] = src.hi[e]
+                    dst.lo[g] = src.lo[e]
+                    dst.a[g] = 0
+                    if src.a[e] != 0 { dst.add_wide(g, Wide.of(src.a[e])) }
+                } else {
+                    dst.a[g] = 0
+                    dst.hi[g] = src.a[e] >> 63
+                    dst.lo[g] = src.a[e]
+                }
+            } else {
+                dst.a[g] = src.a[e]
+            }
+        }
+        .SumReal | .MinReal | .MaxReal => { dst.a[g] = src.a[e] }
+        .MinInt | .MaxInt => {
+            if dst.wide {
+                if cnt > 0 {
+                    dst.a[g] = src.a[e]
+                    dst.hi[g] = if src.wide { src.hi[e] } else { src.a[e] >> 63 }
+                }
+            } else {
+                dst.a[g] = src.a[e]
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Merges duplicate entry `e` of `src` into existing group `g` of `dst`.
+@inline
+@overflow(wrap)
+priv fn fold_stray_state(mut dst: State, g: u64, src: State, e: u64, src_rows: [i64]) {
+    let cnt: i64 = if src.counted { src.count[e] } else if src_rows.len() > e { src_rows[e] } else { 1 }
+    if dst.counted { dst.count[g] += cnt }
+    match dst.spec.kind {
+        .Count => {}
+        .SumInt => {
+            if dst.wide {
+                if src.a[e] != 0 { dst.add_wide(g, Wide.of(src.a[e])) }
+                if src.wide { dst.add_wide(g, words(src.hi[e], src.lo[e])) }
+            } else {
+                dst.a[g] += src.a[e]
+            }
+        }
+        .SumReal => { dst.a[g] = std.f64.to_bits(real(dst.a[g]) + real(src.a[e])).to_i64() }
+        .MinInt => {
+            if dst.wide {
+                if cnt > 0 { dst.offer_wide(g, if src.wide { words(src.hi[e], src.a[e]) } else { Wide.of(src.a[e]) }) }
+            } else {
+                dst.a[g] = std.num.min(dst.a[g], src.a[e])
+            }
+        }
+        .MaxInt => {
+            if dst.wide {
+                if cnt > 0 { dst.offer_wide(g, if src.wide { words(src.hi[e], src.a[e]) } else { Wide.of(src.a[e]) }) }
+            } else {
+                dst.a[g] = std.num.max(dst.a[g], src.a[e])
+            }
+        }
+        .MinReal => { dst.a[g] = std.num.min(dst.a[g], src.a[e]) }
+        .MaxReal => { dst.a[g] = std.num.max(dst.a[g], src.a[e]) }
+        _ => {}
+    }
+}
+
+/// Sorts `items` ascending by `items[i].0` using L1-resident 11-bit LSD radix sort when the key span fits 33 bits.
+@overflow(wrap)
+priv fn sort_stray_items(mut items: Vec<(i64, u64)>) {
+    let m: u64 = items.len()
+    if m <= 1 { return }
+    if m < 256 {
+        items.sort_by(|a: (i64, u64), b: (i64, u64)| -> std.Ordering { a.0.cmp(b.0) })
+        return
+    }
+    let lo: i64 = items[0].0
+    let hi: i64 = lo
+    for i in 1..m {
+        let v: i64 = items[i].0
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    let span: u64 = (hi - lo).to_u64()
+    if span == 0 { return }
+    if span >= (1u64 << 33) {
+        items.sort_by(|a: (i64, u64), b: (i64, u64)| -> std.Ordering { a.0.cmp(b.0) })
+        return
+    }
+    let passes: u64 = if span < (1u64 << 11) { 1 } else if span < (1u64 << 22) { 2 } else { 3 }
+    let tmp: Vec<(i64, u64)> = Vec.filled<(i64, u64)>(m, (0i64, 0u64))
+    let counts: Vec<u32> = Vec.filled<u32>(2048, 0)
+    for pass in 0..passes {
+        let shift: u64 = pass * 11
+        std.slice.fill<u32>(mut counts.slice_mut(0, 2048), 0)
+        for i in 0..m {
+            let b: u64 = ((items[i].0 - lo).to_u64() >> shift) & 2047
+            counts[b] += 1
+        }
+        let sum: u32 = 0
+        for b in 0..2048 {
+            let c: u32 = counts[b]
+            counts[b] = sum
+            sum += c
+        }
+        for i in 0..m {
+            let x: (i64, u64) = items[i]
+            let b: u64 = ((x.0 - lo).to_u64() >> shift) & 2047
+            let pos: u64 = counts[b].to_u64()
+            tmp[pos] = x
+            counts[b] = (pos + 1).to_u32()
+        }
+        std.mem.swap<Vec<(i64, u64)>>(mut items, mut tmp)
+    }
+}
+
+/// Sorts `items` (`(key, (part_idx << 32) | row_idx)`) and folds adjacent equal keys straight into a sorted,
+/// deduplicated [[Part]] without building a hash table.
+@overflow(wrap)
+priv fn build_sorted_stray_bucket(stray_parts: [Part], move given_items: Vec<(i64, u64)>, specs: Vec<StateSpec>) -> Part {
+    let items: Vec<(i64, u64)> = move given_items
+    let m: u64 = items.len()
+    if m == 0 { return no_groups() }
+    sort_stray_items(mut items)
+    let u: u64 = 1
+    let run: u64 = 1
+    let max_run: u64 = 1
+    for i in 1..m {
+        if items[i].0 != items[i - 1].0 {
+            u += 1
+            if run > max_run { max_run = run }
+            run = 1
+        } else {
+            run += 1
+        }
+    }
+    if run > max_run { max_run = run }
+    let has_dups: bool = max_run > 1
+    let any_rows: bool = stray_parts.any(|p: Part| -> bool { p.rows.len() > 0 })
+    let all_single: bool = !has_dups && any_rows && stray_parts.all(|p: Part| -> bool { p.single })
+    let out_keys: Vec<i64> = Vec.with_capacity<i64>(u)
+    let out_rows: Vec<i64> = if any_rows { Vec.with_capacity<i64>(u) } else { [] }
+    let out_states: Vec<State> = []
+    for s in 0..specs.len() {
+        let st: State = State.new(specs[s].clone())
+        let any_wide: bool = false
+        let any_counted: bool = false
+        let any_over: bool = false
+        let max_b: u64 = 0
+        for p in stray_parts {
+            let ps: view State = p.states[s]
+            if ps.wide { any_wide = true }
+            if ps.counted { any_counted = true }
+            if ps.over { any_over = true }
+            if ps.bound > max_b { max_b = ps.bound }
+        }
+        st.over = any_over
+        st.counted = any_counted
+        if st.spec.kind == .SumInt {
+            if any_wide || (max_b > 0 && max_b > MAX_BOUND / max_run) {
+                st.wide = true
+                st.bound = 0
+            } else {
+                st.bound = max_b * max_run
+            }
+        } else if any_wide {
+            st.wide = true
+        }
+        st.grow(u)
+        out_states.push(move st)
+    }
+    // Fast path for a single plain 64-bit SumInt (the common case for TPC-H Q18, having>300, max(sum)).
+    if specs.len() == 1 && out_states[0].spec.kind == .SumInt && !out_states[0].wide && !out_states[0].counted {
+        let dst_a: [i64] = out_states[0].a.slice_mut(0, u)
+        let i: u64 = 0
+        let g: u64 = 0
+        while i < m {
+            let key: i64 = items[i].0
+            out_keys.push(key)
+            let p0: u64 = items[i].1 >> 32
+            let r0: u64 = items[i].1 & 0xffff_ffff
+            let acc: i64 = stray_parts[p0].states[0].a[r0]
+            let rcnt: i64 = if any_rows { stray_parts[p0].rows[r0] } else { 0 }
+            i += 1
+            while i < m && items[i].0 == key {
+                let pj: u64 = items[i].1 >> 32
+                let rj: u64 = items[i].1 & 0xffff_ffff
+                acc += stray_parts[pj].states[0].a[rj]
+                if any_rows { rcnt += stray_parts[pj].rows[rj] }
+                i += 1
+            }
+            dst_a[g] = acc
+            if any_rows { out_rows.push(rcnt) }
+            g += 1
+        }
+    } else {
+        let i: u64 = 0
+        let g: u64 = 0
+        while i < m {
+            let key: i64 = items[i].0
+            out_keys.push(key)
+            let p0: u64 = items[i].1 >> 32
+            let r0: u64 = items[i].1 & 0xffff_ffff
+            if any_rows { out_rows.push(stray_parts[p0].rows[r0]) }
+            for s in 0..specs.len() { copy_stray_state(mut out_states[s], g, stray_parts[p0].states[s], r0, stray_parts[p0].rows) }
+            i += 1
+            while i < m && items[i].0 == key {
+                let pj: u64 = items[i].1 >> 32
+                let rj: u64 = items[i].1 & 0xffff_ffff
+                if any_rows { out_rows[g] += stray_parts[pj].rows[rj] }
+                for s in 0..specs.len() { fold_stray_state(mut out_states[s], g, stray_parts[pj].states[s], rj, stray_parts[pj].rows) }
+                i += 1
+            }
+            g += 1
+        }
+    }
+    Part {
+        n: u,
+        keys: [move out_keys],
+        marks: [],
+        rows: move out_rows,
+        states: move out_states,
+        single: all_single,
+        loose: false,
+        alone: 0,
+        sorted: .Some(0),
+        active: 0,
+        from_strays: true,
+    }
+}
+
+/// Merges and sorts all `stray_parts` into pairwise-disjoint, strictly-ascending, deduplicated `Part`s
+/// by range-bucketing `(key, part|row)` pairs and sort-merging each bucket in parallel without hashing.
+@overflow(wrap)
+priv fn merge_stray_parts(cx: Context, move given: Vec<Part>, specs: Vec<StateSpec>) -> Vec<Part> needs { std.tasks.Tasks } {
+    let stray_parts: Vec<Part> = []
+    let stray_n: u64 = 0
+    for q in move given {
+        if q.n > 0 {
+            stray_n += q.n
+            stray_parts.push(move q)
+        }
+    }
+    if stray_n == 0 { return [] }
+    if stray_parts.len() == 1 && !stray_parts[0].loose {
+        sort_part_by_key0(mut stray_parts[0])
+        return stray_parts
+    }
+    if stray_n < 16_384 || cx.workers <= 1 {
+        let all: Vec<(i64, u64)> = Vec.with_capacity<(i64, u64)>(stray_n)
+        for pid in 0..stray_parts.len() {
+            let ks: [i64] = stray_parts[pid].keys[0]
+            let hi: u64 = pid << 32
+            for rid in 0..stray_parts[pid].n { all.push((ks[rid], hi | rid)) }
+        }
+        let merged: Part = build_sorted_stray_bucket(stray_parts, move all, specs)
+        return if merged.n > 0 { [move merged] } else { [] }
+    }
+    // Sample keys evenly to build balanced range splitters for parallel sort-merge.
+    let want_buckets: u64 = std.num.min(32, std.num.max(cx.workers * 4, 16))
+    let samples: Vec<i64> = []
+    let target_samples: u64 = want_buckets * 32
+    let step: u64 = std.num.max(1, stray_n / target_samples)
+    for q in stray_parts {
+        let i: u64 = 0
+        while i < q.n {
+            samples.push(q.keys[0][i])
+            i += step
+        }
+    }
+    samples.sort()
+    let splits: Vec<i64> = []
+    for b in 1..want_buckets {
+        let v: i64 = samples[samples.len() * b / want_buckets]
+        if splits.len() == 0 || v > splits[splits.len() - 1] { splits.push(v) }
+    }
+    let nb: u64 = splits.len() + 1
+    let pids: Vec<u64> = [pid for pid in 0..stray_parts.len()]
+    let per_part: Vec<Vec<Vec<(i64, u64)>>> = std.tasks.par_map_dynamic<u64, Vec<Vec<(i64, u64)>>>(pids, 1, |pid: u64| -> Vec<Vec<(i64, u64)>> {
+        let ks: [i64] = stray_parts[pid].keys[0]
+        let pn: u64 = stray_parts[pid].n
+        let est: u64 = pn / nb + 16
+        let buckets: Vec<Vec<(i64, u64)>> = [Vec.with_capacity<(i64, u64)>(est) for _ in 0..nb]
+        let hi: u64 = pid << 32
+        for rid in 0..pn {
+            let v: i64 = ks[rid]
+            let b: u64 = lower_bound_i64(splits, 0, splits.len(), v)
+            buckets[b].push((v, hi | rid))
+        }
+        buckets
+    })
+    let bjobs: Vec<u64> = [b for b in 0..nb]
+    let merged_all: Vec<Part> = std.tasks.par_map_dynamic<u64, Part>(bjobs, 1, |b: u64| -> Part {
+        let cap: u64 = 0
+        for p in 0..per_part.len() { cap += per_part[p][b].len() }
+        if cap == 0 { return no_groups() }
+        let items: Vec<(i64, u64)> = Vec.with_capacity<(i64, u64)>(cap)
+        for p in 0..per_part.len() { items.append_copy(per_part[p][b]) }
+        build_sorted_stray_bucket(stray_parts, move items, specs)
+    })
+    let out: Vec<Part> = []
+    for part_b in move merged_all { if part_b.n > 0 { out.push(move part_b) } }
+    out
+}
+
+priv struct AbsorbWork {
+    priv part: Part,
+    priv stretches: Vec<(u64, u64)>,
+    priv hits: Vec<(u32, u32)>,
+}
+
+/// Absorbs matching entries of `stray_buckets` directly into `aw.part`'s sorted `alone` stretches in place.
+@overflow(wrap)
+priv fn absorb_one_part(mut aw: AbsorbWork, stray_buckets: Vec<Part>, specs: Vec<StateSpec>, dicts: Vec<parquet.StrTable>) {
+    if aw.stretches.len() == 0 || aw.part.n == 0 { return }
+    let w_lo: i64 = aw.part.keys[0][aw.stretches[0].0]
+    let w_hi: i64 = aw.part.keys[0][aw.stretches[aw.stretches.len() - 1].1 - 1]
+    let m_src: Vec<u32> = []
+    let m_dst: Vec<u32> = []
+    for bi in 0..stray_buckets.len() {
+        let sb: view Part = stray_buckets[bi]
+        if sb.n == 0 { continue }
+        let s_lo: i64 = sb.keys[0][0]
+        let s_hi: i64 = sb.keys[0][sb.n - 1]
+        if s_hi < w_lo { continue }
+        if s_lo > w_hi { break }
+        // Fast fused path for single plain 64-bit SumInt without nulls or overflow.
+        let try_fast_sum: bool = specs.len() == 1 && specs[0].kind == .SumInt && !sb.states[0].wide && !aw.part.states[0].counted && !sb.states[0].counted
+        if try_fast_sum {
+            aw.part.states[0].brace(sb.states[0])
+            if !aw.part.states[0].wide {
+                let s_keys: [i64] = sb.keys[0]
+                let w_keys: [i64] = aw.part.keys[0]
+                let s_a: [i64] = sb.states[0].a
+                let w_a: [i64] = aw.part.states[0].a.slice_mut(0, aw.part.n)
+                let has_rows: bool = aw.part.rows.len() > 0 && sb.rows.len() > 0
+                let matched_any: bool = false
+                for (from, to) in aw.stretches {
+                    if to <= from { continue }
+                    let f_lo: i64 = w_keys[from]
+                    let f_hi: i64 = w_keys[to - 1]
+                    if f_hi < s_lo { continue }
+                    if f_lo > s_hi { break }
+                    let si: u64 = lower_bound_i64(s_keys, 0, sb.n, f_lo)
+                    let wi: u64 = from
+                    while si < sb.n && wi < to {
+                        let sv: i64 = s_keys[si]
+                        if sv > f_hi { break }
+                        wi = gallop_ge_i64(w_keys, wi, to, sv)
+                        if wi < to && w_keys[wi] == sv {
+                            w_a[wi] += s_a[si]
+                            if has_rows { aw.part.rows[wi] += sb.rows[si] }
+                            aw.hits.push((bi.to_u32(), si.to_u32()))
+                            matched_any = true
+                            si += 1
+                            wi += 1
+                        } else {
+                            si += 1
+                        }
+                    }
+                }
+                if matched_any {
+                    aw.part.single = false
+                    aw.part.states[0].over = aw.part.states[0].over || sb.states[0].over
+                }
+                continue
+            }
+        }
+        m_src.clear()
+        m_dst.clear()
+        let s_keys: [i64] = sb.keys[0]
+        let w_keys: [i64] = aw.part.keys[0]
+        for (from, to) in aw.stretches {
+            if to <= from { continue }
+            let f_lo: i64 = w_keys[from]
+            let f_hi: i64 = w_keys[to - 1]
+            if f_hi < s_lo { continue }
+            if f_lo > s_hi { break }
+            let si: u64 = lower_bound_i64(s_keys, 0, sb.n, f_lo)
+            let wi: u64 = from
+            while si < sb.n && wi < to {
+                let sv: i64 = s_keys[si]
+                if sv > f_hi { break }
+                wi = gallop_ge_i64(w_keys, wi, to, sv)
+                if wi < to && w_keys[wi] == sv {
+                    m_src.push(si.to_u32())
+                    m_dst.push(wi.to_u32())
+                    aw.hits.push((bi.to_u32(), si.to_u32()))
+                    si += 1
+                    wi += 1
+                } else {
+                    si += 1
+                }
+            }
+        }
+        let matched: u64 = m_src.len()
+        if matched == 0 { continue }
+        aw.part.single = false
+        for s in 0..specs.len() {
+            aw.part.states[s].brace(sb.states[s])
+            let at: u64 = 0
+            while at < matched {
+                let m: u64 = std.num.min(BATCH, matched - at)
+                aw.part.states[s].merge(sb.states[s], m_src[at..at + m], m_dst[at..at + m], m, aw.part.n, aw.part.rows, sb.rows, [], dicts)
+                at += m
+            }
+        }
+        if aw.part.rows.len() > 0 && sb.rows.len() > 0 {
+            for i in 0..matched { aw.part.rows[m_dst[i].to_u64()] += sb.rows[m_src[i].to_u64()] }
+        }
+    }
+}
+
+/// Computes `Zones` and extracts `alone` stretches for `parts`. When `from_strays` parts are present on a single
+/// non-null integer key, zones are computed on the rising parts alone, stray parts are merged and sorted in parallel,
+/// matching strays are absorbed in place into `alone` stretches, and unabsorbed strays join the non-alone remainder.
+/// Returns `(has_zones, split_zones, whole, alone, pieces)`.
+@overflow(wrap)
+pub fn plan_group_zones(
+    mut cx: Context, mut parts: Vec<Part>, specs: Vec<StateSpec>, nk: u64, reals: u64, total: u64, loose: u64, pieces: u64, distinct: bool, sets_len: u64,
+) -> (bool, Option<Zones>, Vec<Part>, Vec<(u64, u64, u64)>, u64) needs { std.tasks.Tasks } {
+    if !(pieces > 1 && !distinct && parts.len() > 1 && total >= 131_072) {
+        return (false, .None, [], [], pieces)
+    }
+    let stray_count: u64 = 0
+    let main_count: u64 = 0
+    let stray_n: u64 = 0
+    let main_loose: u64 = 0
+    let any_marks: bool = false
+    let stray_narrow: bool = false
+    for x in parts {
+        if x.marks.len() > 0 { any_marks = true }
+        if x.from_strays {
+            stray_count += 1
+            stray_n += x.n
+            if x.is_narrow() { stray_narrow = true }
+        } else {
+            main_count += 1
+            if x.loose { main_loose += x.n }
+        }
+    }
+    // Fast path with no stray parts: existing `find_zones` + `z.alone` behavior unchanged.
+    if stray_count == 0 {
+        if loose * 2 >= total { return (false, .None, [], [], pieces) }
+        let zones: Option<Zones> = find_zones(parts, nk, reals)
+        let whole: Vec<Part> = []
+        let alone: Vec<(u64, u64, u64)> = []
+        if zones is .Some(z) {
+            let found: Vec<Vec<(u64, u64)>> = std.tasks.par_map<Part, Vec<(u64, u64)>>(parts, |x: Part| -> Vec<(u64, u64)> { z.alone(x) })
+            let left: u64 = 0
+            for q in 0..parts.len() {
+                left += parts[q].n
+                if found[q].len() == 0 {
+                    whole.push(Part { n: 0, keys: [], marks: [], rows: [], states: [] })
+                    continue
+                }
+                let ends: Vec<u32> = []
+                let at: u64 = 0
+                for (from, to) in found[q] {
+                    for e in at..from { ends.push(e.to_u32()) }
+                    at = to
+                    left -= to - from
+                    alone.push((q, from, to))
+                }
+                for e in at..parts[q].n { ends.push(e.to_u32()) }
+                let rest: Part = parts[q].choose(ends)
+                whole.push(std.mem.replace<Part>(mut parts[q], move rest))
+            }
+            return (true, .Some(move z), move whole, move alone, std.num.max(2, pieces_for(left, cx.workers)))
+        }
+        return (false, .None, [], [], pieces)
+    }
+    // Stray parts present: separate them so `find_zones` sees only the rising parts, then absorb sorted strays into `alone`.
+    if !(sets_len == 0 && nk == 1 && reals == 0 && !any_marks && !stray_narrow && main_count >= 1 && main_loose * 2 < total && stray_n > 0 && stray_n * 4 < total) {
+        return (false, .None, [], [], pieces)
+    }
+    let all_in: Vec<Part> = std.mem.replace<Vec<Part>>(mut parts, [])
+    let main_parts: Vec<Part> = []
+    let stray_parts: Vec<Part> = []
+    for x in move all_in {
+        if x.from_strays { stray_parts.push(move x) } else { main_parts.push(move x) }
+    }
+    let zones: Option<Zones> = find_zones(main_parts, 1, 0)
+    let .Some(z) = zones else {
+        for x in move stray_parts { main_parts.push(move x) }
+        parts = move main_parts
+        return (false, .None, [], [], pieces)
+    }
+    let found: Vec<Vec<(u64, u64)>> = std.tasks.par_map<Part, Vec<(u64, u64)>>(main_parts, |x: Part| -> Vec<(u64, u64)> {
+        if x.sorted == .Some(0) && x.narrow_keys.len() == 0 && !x.loose { z.alone(x) } else { [] }
+    })
+    let any_alone: bool = found.any(|v: Vec<(u64, u64)>| -> bool { v.len() > 0 })
+    if !any_alone {
+        for x in move stray_parts { main_parts.push(move x) }
+        parts = move main_parts
+        return (false, .None, [], [], pieces)
+    }
+    let t_stray: u64 = if cx.measure { std.perf.now_ns() } else { 0 }
+    let stray_buckets: Vec<Part> = merge_stray_parts(cx, move stray_parts, specs)
+    cx.took("merge stray parts", t_stray)
+    let work: Vec<AbsorbWork> = []
+    let alone: Vec<(u64, u64, u64)> = []
+    let left: u64 = 0
+    for q in 0..main_parts.len() {
+        left += main_parts[q].n
+        let stretches: Vec<(u64, u64)> = std.mem.replace<Vec<(u64, u64)>>(mut found[q], [])
+        if stretches.len() == 0 {
+            work.push(AbsorbWork { part: Part { n: 0, keys: [], marks: [], rows: [], states: [] }, stretches: [], hits: [] })
+            continue
+        }
+        let ends: Vec<u32> = []
+        let at: u64 = 0
+        for (from, to) in stretches {
+            for e in at..from { ends.push(e.to_u32()) }
+            at = to
+            left -= to - from
+            alone.push((q, from, to))
+        }
+        for e in at..main_parts[q].n { ends.push(e.to_u32()) }
+        let rest: Part = main_parts[q].choose(ends)
+        let whole_q: Part = std.mem.replace<Part>(mut main_parts[q], move rest)
+        work.push(AbsorbWork { part: move whole_q, stretches: move stretches, hits: [] })
+    }
+    if stray_buckets.len() > 0 {
+        let t_abs: u64 = if cx.measure { std.perf.now_ns() } else { 0 }
+        let dicts: view Vec<parquet.StrTable> = cx.dicts
+        std.tasks.par_for_chunks_mut<AbsorbWork>(mut work.slice_mut(0, work.len()), 1, |_k: u64, mut some: [AbsorbWork]| {
+            absorb_one_part(mut some[0], stray_buckets, specs, dicts)
+        })
+        let hit: Vec<Vec<u8>> = [Vec.filled<u8>(sb.n, 0) for sb in stray_buckets]
+        for aw in work {
+            for (bi, si) in aw.hits { hit[bi.to_u64()][si.to_u64()] = 1 }
+        }
+        let bi: u64 = 0
+        for sb in move stray_buckets {
+            let rem: Vec<u32> = []
+            for si in 0..sb.n { if hit[bi][si] == 0 { rem.push(si.to_u32()) } }
+            if rem.len() == sb.n {
+                left += sb.n
+                main_parts.push(move sb)
+            } else if rem.len() > 0 {
+                left += rem.len()
+                main_parts.push(sb.choose(rem))
+            }
+            bi += 1
+        }
+        cx.took("absorb strays", t_abs)
+    }
+    let whole: Vec<Part> = []
+    for aw in mut work { whole.push(std.mem.replace<Part>(mut aw.part, no_groups())) }
+    parts = move main_parts
+    // Pass `.None` for `split_zones` so unabsorbed strays and short non-alone stretches merge cleanly without bypassing hash merge.
+    (true, .None, move whole, move alone, std.num.max(2, pieces_for(left, cx.workers)))
+}

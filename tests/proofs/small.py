@@ -1019,7 +1019,7 @@ def run(driver, asked, rows, places, memory=0):
 FEW = {
     'merge': {'SPLIT_GROUPS': 1, 'PIECE_GROUPS': 1, 'COPIED': 2, 'SPLIT_PAIRS': 1, 'LEAST_STRETCH': 1}, 'pair_split': {'PARTITION_PAIRS': 1}, 'complete': {'LEAST_PART': 1, 'REST_GROUPS': 2},
     'worker': {'LOCAL_GROUPS': 2}, 'groups': {'MIN_SLIDE': 1}, 'winners': {'WINNER_ROWS': 1}, 'sort': {'SPLIT_ROWS': 2, 'RANKED': 1}, 'leading': {'THIN_ROWS': 1},
-    'leading_groups': {'PIECE_ROWS': 1, 'COUNTED_ROWS': 1}, 'distinct': {'HANDED': 2, 'HANDED_LEAST': 1}, 'cluster': {'CLUSTER_ROWS': 1, 'CLUSTER_FROM': 2}, 'parcels': {'PARCEL_PAIRS': 1}, '../engine/window_limit': {'MIN_ROWS': 1},
+    'leading_groups': {'PIECE_ROWS': 1, 'COUNTED_ROWS': 1}, 'distinct': {'HANDED': 2, 'HANDED_LEAST': 1}, 'cluster': {'CLUSTER_ROWS': 1, 'CLUSTER_FROM': 2}, 'parcels': {'PARCEL_PAIRS': 1}, 'strays': {'STRAY_BUF_ROWS': 2}, '../engine/window_limit': {'MIN_ROWS': 1},
 }
 
 def steps(n):
@@ -1065,7 +1065,7 @@ def eager(n):
         'gather': {'FEW_RANKED': n - 1}, 'given_back': {'MANY_LEFT': 1, 'LEAST_BACK': n}, 'groups': {'RUN_GROUPS': n, 'RUN_ROWS': 16 if n == 1 else 1, 'RESTARTS': n, 'HASHED_MARKS': 0}, 'joined_parts': {'JOINED_GROUPS': n},
         'leading_groups': {'HEAP_ROWS': 64 if n == 2 else 0}, 'leading': {'PART_BITS': 0 if n == 2 else 16}, 'left_rows': {'LOOKED_UP': 1}, 'make': {'FEW_TO_COMPARE': n - 1}, 'match': {'RARE': n, 'LONG': n}, 'merge': {'MANY_COLUMNS': 1, 'MOST_BESIDE': 256 if n == 1 else 0, 'SPARSEST_RANGE': 65_536 if n == 1 else 1},
         'narrow': {'ADDED_AT_ONCE': n}, 'ranks': {'NEAR_DIRECT': n}, 'retrace': {'PATIENCE': n - 1, 'TRIAL': n}, 'runs': {'RUN_PARTS': n, 'LEAST_GAPS': 1_000_000}, 'seen': {'SEEN': n, 'SEEN_TRIED': n}, 'slot_order': {'SHORT_LIST': n - 1},
-        'sort': {'TOP_ROOM': n, 'BAR_ROOM': n}, 'sorted_reals': {'INSERTED_MOST': n}, 'state': {'LEAST_FIT': 0, 'MET_GROUPS': n, 'NEAR_TRIED': n, 'UNIQUE_FROM': n, 'STEM_TEXTS': n, 'LEAST_STEM': 1}, 'text_order': {'FEW_TEXTS': n + 1, 'PAR_TEXT_ROWS': n, 'PAR_SCATTER_ROWS': n},
+        'sort': {'TOP_ROOM': n, 'BAR_ROOM': n}, 'sorted_reals': {'INSERTED_MOST': n}, 'state': {'LEAST_FIT': 0, 'MET_GROUPS': n, 'NEAR_TRIED': n, 'UNIQUE_FROM': n, 'STEM_TEXTS': n, 'LEAST_STEM': 1}, 'strays': {'STRAY_SHARE': 2, 'STRAY_BACK': n, 'STRAY_FAILS': n, 'STRAY_BUF_ROWS': n}, 'text_order': {'FEW_TEXTS': n + 1, 'PAR_TEXT_ROWS': n, 'PAR_SCATTER_ROWS': n},
         'texts': {'FEW_KEYS': n, 'WASTED': 0 if n == 1 else 300, 'SHORT_PART': 1}, 'top_key': {'TOP_KEY_NEWS': 1_000_000}, 'top_runs': {'FEW_IN_RUNS': n + 1, 'SHORT_RUN': 1}, 'twos': {'LEAST_TWOS': n, 'COUNTED_TWOS': 1}, 'wide_order': {'WIDE_LOOKED': n},
         'window': {'NEIGHBOURS': 1}, 'window_carries': {'MOST_AGAIN': n, 'MOST_AGAIN_ALONE': n}, 'window_rows': {'PICKED': n, 'NEAR_ROWS': 64, 'ROUND': 64}, 'witness': {'SHORT': n}, 'word_order': {'FEW_WORDS': 2}, 'worker': {'LOCAL_TEXTS': n, 'LOOSE_ROWS': n, 'FEW_FIT': 1, 'SCANNED_TEXTS': 1}, 'zones': {'KEPT_ZONES': n},
         '../scan/exec': {'SCREEN_ROWS': n, 'COPIED_TEXTS': n, 'MOST_TESTS': n}, '../scan/sieve': {'JUDGED': n}, '../scan/dictionary': {'MAX_WANTED': n, 'MAX_RANGES': n}, '../scan/members': {'DENSE_ROWS': 1, 'FEW_KEYS': n},
