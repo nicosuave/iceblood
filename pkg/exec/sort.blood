@@ -92,10 +92,34 @@ priv fn rank_bounds(c: Col, xs: [i64], from: u64) -> (i64, i64) {
 }
 
 /// Appends the ranks of rows from `from` on, which have the values `xs`, to the bits in `out`.
+/// When `shift == 0`, overwrites `out` directly so reused buffers do not need zeroing.
 @overflow(wrap)
 priv fn add_ranks(c: Col, xs: [i64], from: u64, r: Ranking, shift: u64, mut out: [u64]) requires xs.len() == out.len() {
     if r.wide is .Some(_) {
         add_wide(c, from, r, shift, mut out)
+        return
+    }
+    if shift == 0 {
+        if r.only {
+            for i in 0..out.len() { out[i] = if c.has(from + i) { r.first } else { r.null } }
+            return
+        }
+        if !c.nulls {
+            if r.reals {
+                if r.descending { for i in 0..out.len() { out[i] = (r.hi - ordered_zero(xs[i])).to_u64() } }
+                else { for i in 0..out.len() { out[i] = (ordered_zero(xs[i]) - r.lo).to_u64() } }
+            } else if r.descending {
+                for i in 0..out.len() { out[i] = (r.hi - xs[i]).to_u64() }
+            } else {
+                for i in 0..out.len() { out[i] = (xs[i] - r.lo).to_u64() }
+            }
+            return
+        }
+        for i in 0..out.len() {
+            let x: i64 = if r.reals { ordered_zero(xs[i]) } else { xs[i] }
+            let v: u64 = if r.descending { (r.hi - x).to_u64() } else { (x - r.lo).to_u64() }
+            out[i] = if c.has(from + i) { v + r.first } else { r.null }
+        }
         return
     }
     if r.only {
@@ -120,8 +144,8 @@ priv fn add_ranks(c: Col, xs: [i64], from: u64, r: Ranking, shift: u64, mut out:
     }
 }
 
-/// Adds the column `c` as sort key `k` to the words.
-priv fn rank_column(mut words: Vec<Ranked>, c: Col, k: SortKey, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Names) {
+/// Adds the column `c` as sort key `k` to the words, folding into the last word in place when it fits.
+priv fn rank_column(mut words: Vec<Ranked>, c: Col, k: SortKey, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Names, mut bufs: WindowBufs) {
     let n: u64 = c.vals.len()
     let cut: Vec<Ranking> = if c.high.len() > 0 {
         let (lo, hi) = wide_bounds(c, 0, n)
@@ -134,9 +158,16 @@ priv fn rank_column(mut words: Vec<Ranked>, c: Col, k: SortKey, own: Vec<parquet
         cut = rankings(c, k, lo, hi)
     }
     for r in cut {
-        let out: Vec<u64> = Vec.filled<u64>(n, 0)
-        add_ranks(c, xs, 0, r, 0, mut out.slice_mut(0, n))
-        join_words(mut words, Ranked { vals: move out, bits: r.bits })
+        if r.bits == 0 { continue }
+        let w: u64 = words.len()
+        if w > 0 && words[w - 1].bits + r.bits <= 64 {
+            add_ranks(c, xs, 0, r, r.bits, mut words[w - 1].vals.slice_mut(0, n))
+            words[w - 1].bits += r.bits
+        } else {
+            let out: Vec<u64> = bufs.take_u64(n)
+            add_ranks(c, xs, 0, r, 0, mut out.slice_mut(0, n))
+            words.push(Ranked { vals: move out, bits: r.bits })
+        }
     }
 }
 
@@ -146,10 +177,18 @@ priv const FEW_CODED: u64 = 1024
 /// Values that a worker ranks at a time.
 priv const RANKED: u64 = 65_536
 
+/// Values per scatter stretch in [[sort_ranked]]: 61,440 u64s = 480 KiB, below the 508 KiB large-block threshold.
+priv const SPLIT_STRETCH: u64 = 61_440
+
 /// [[rank_rows]] with every worker, and the bits that the keys from `outer` on take. Equal values of the first `grouped` keys only have to
 /// come together, so their strings go by number where each has one.
-@overflow(wrap)
 priv fn rank_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet.StrTable>, names: Vec<Names>, outer: u64, workers: u64, grouped: u64 = 0) -> (Vec<Ranked>, u64) needs { std.tasks.Tasks } {
+    let bufs = WindowBufs {}
+    rank_wide_with(r, keys, at, shared, names, outer, workers, grouped, mut bufs)
+}
+
+@overflow(wrap)
+priv fn rank_wide_with(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet.StrTable>, names: Vec<Names>, outer: u64, workers: u64, grouped: u64, mut bufs: WindowBufs) -> (Vec<Ranked>, u64) needs { std.tasks.Tasks } {
     let jobs: Vec<u64> = [i for i in 0..keys.len()]
     let bare: Vec<Vec<i64>> = std.tasks.par_map_dynamic<u64, Vec<i64>>(jobs, 1, |i: u64| -> Vec<i64> { if names[i] is .Shared(_) || r.cols[at[i]].high.len() > 0 { [] } else { bare_ranks(r.cols[at[i]], [], shared, names[i]) } })
     // How the keys past 64 bits are cut into words, if they are.
@@ -204,7 +243,7 @@ priv fn rank_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet
                 words[w - 1].bits += x.bits
                 parts[w - 1].push(how.len() - 1)
             } else {
-                words.push(Ranked { vals: Vec.filled<u64>(r.n, 0), bits: x.bits })
+                words.push(Ranked { vals: bufs.take_u64(r.n), bits: x.bits })
                 parts.push([how.len() - 1])
             }
         }
@@ -223,23 +262,10 @@ priv fn rank_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet
 }
 
 /// The sort keys as words that compare in turn, the first one weighing most.
-priv fn rank_rows(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Vec<Names>) -> Vec<Ranked> {
+priv fn rank_rows(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Vec<Names>, mut bufs: WindowBufs) -> Vec<Ranked> {
     let words: Vec<Ranked> = []
-    for i in 0..keys.len() { rank_column(mut words, r.cols[at[i]], keys[i], own, shared, names[i]) }
+    for i in 0..keys.len() { rank_column(mut words, r.cols[at[i]], keys[i], own, shared, names[i], mut bufs) }
     words
-}
-
-/// Adds a key to the words. Neighbouring keys share one when they fit.
-@overflow(wrap)
-priv fn join_words(mut words: Vec<Ranked>, move x: Ranked) {
-    if x.bits == 0 { return }
-    if words.len() > 0 && words[words.len() - 1].bits + x.bits <= 64 {
-        let w: u64 = words.len() - 1
-        for j in 0..x.vals.len() { words[w].vals[j] = (words[w].vals[j] << x.bits) | x.vals[j] }
-        words[w].bits += x.bits
-        return
-    }
-    words.push(move x)
 }
 
 /// Marks each place in `all` whose lead differs from the one before: 1 when it does at all, 2 more when it does above the lowest
@@ -308,22 +334,53 @@ priv fn lead_words(words: Vec<Ranked>, l: Lead, from: u64, mut out: [u64]) {
     }
 }
 
+/// Those words computed in place when a single word holds the whole key.
+@overflow(wrap)
+priv fn lead_words_in_place(mut vals: [u64], l: Lead, from: u64) {
+    for i in 0..vals.len() { vals[i] = ((vals[i] >> l.less) << l.low) | (from + i) }
+}
+
 /// Rows in order.
-priv fn sort_words(words: Vec<Ranked>, n: u64) -> Vec<u32> {
-    if words.len() == 0 { return [i.to_u32() for i in 0..n] }
+priv fn sort_words(move words: Vec<Ranked>, n: u64, mut bufs: WindowBufs) -> Vec<u32> {
+    if words.len() == 0 {
+        let out: Vec<u32> = bufs.take_u32(n)
+        for i in 0..n { out[i] = i.to_u32() }
+        return move out
+    }
     let l: Lead = lead_of(words, n)
-    let all: Vec<u64> = Vec.filled<u64>(n, 0)
+    let other: Vec<u64> = bufs.take_u64(n)
+    let room: Vec<u64> = []
+    if l.whole {
+        let all: Vec<u64> = std.mem.take(mut words[0].vals)
+        lead_words_in_place(mut all.slice_mut(0, n), l, 0)
+        let order: Vec<u32> = bufs.take_u32(n)
+        let res: Sorted = settle_words_into(words, l, mut all, .None, mut other, mut room, move order)
+        bufs.give_u64(move all)
+        bufs.give_u64(move other)
+        return move res.order
+    }
+    let all: Vec<u64> = bufs.take_u64(n)
     lead_words(words, l, 0, mut all.slice_mut(0, n))
-    settle_words(words, l, mut all, .None).order
+    let order: Vec<u32> = bufs.take_u32(n)
+    let res: Sorted = settle_words_into(words, l, mut all, .None, mut other, mut room, move order)
+    bufs.give_u64(move all)
+    bufs.give_u64(move other)
+    for w in move words { bufs.give_u64(move w.vals) }
+    move res.order
 }
 
 /// The order of the rows whose words are in `all`, by row number so far, with marks if `tail` is given and a word has the whole
-/// key.
+/// key. Reuses `other` for radix scatter and `room` for tie-breaking.
+priv fn settle_words_with(words: Vec<Ranked>, l: Lead, mut all: Vec<u64>, tail: Option<u64>, mut other: Vec<u64>, mut room: Vec<u64>) -> Sorted {
+    let order: Vec<u32> = Vec.filled<u32>(all.len(), 0)
+    settle_words_into(words, l, mut all, tail, mut other, mut room, move order)
+}
+
 @overflow(wrap)
-priv fn settle_words(words: Vec<Ranked>, l: Lead, mut all: Vec<u64>, tail: Option<u64>) -> Sorted {
-    sort_keyed(mut all, l.low)
+priv fn settle_words_into(words: Vec<Ranked>, l: Lead, mut all: Vec<u64>, tail: Option<u64>, mut other: Vec<u64>, mut room: Vec<u64>, move order: Vec<u32>) -> Sorted {
+    sort_keyed_with(mut all, l.low, mut other)
     let mask: u64 = low_mask(l.low)
-    let order: Vec<u32> = [(x & mask).to_u32() for x in all]
+    for i in 0..all.len() { order[i] = (all[i] & mask).to_u32() }
     let bits: u64 = 0
     for w in words { bits += w.bits }
     // The lead lacks this many of the lowest bits.
@@ -331,12 +388,11 @@ priv fn settle_words(words: Vec<Ranked>, l: Lead, mut all: Vec<u64>, tail: Optio
     let marks: Vec<u8> = if tail is .Some(t) { mark_words(all, l.low, t - std.num.min(t, less)) } else { [] }
     if l.whole { return Sorted { order: move order, marks: move marks } }
     let i: u64 = 0
-    let room: Vec<u64> = []
     while i < all.len() {
         let j: u64 = i + 1
         while j < all.len() && all[j] >> l.low == all[i] >> l.low { j += 1 }
         if j - i > 1 {
-            sort_level(words, bits - less, bits, mut order.slice_mut(i, j), mut room)
+            sort_level(words, bits - less, bits, mut order.slice_mut(i, j), mut room, mut other)
             if tail is .Some(t) { for k in i + 1..j { marks[k] = step_between(words, order[k - 1], order[k], t) } }
         }
         i = j
@@ -346,10 +402,11 @@ priv fn settle_words(words: Vec<Ranked>, l: Lead, mut all: Vec<u64>, tail: Optio
 
 /// A stretch's words by the range they are in, given where all ranges but the last end: by the lead or by the first word.
 @overflow(wrap)
-priv fn split_words(words: Vec<Ranked>, l: Lead, by_lead: bool, ends: Vec<u64>, from: u64, n: u64) -> Vec<Vec<u64>> {
-    let all: Vec<u64> = Vec.filled<u64>(n, 0)
+priv fn split_words_with(words: Vec<Ranked>, l: Lead, by_lead: bool, ends: Vec<u64>, from: u64, n: u64, mut all: Vec<u64>, mut of: Vec<u8>) -> Vec<Vec<u64>> {
+    fit_len<u64>(mut all, n, 0)
     lead_words(words, l, from, mut all.slice_mut(0, n))
-    let of: Vec<u8> = Vec.filled<u8>(n, 0)
+    fit_len<u8>(mut of, n, 0)
+    std.slice.fill<u8>(mut of.slice_mut(0, n), 0)
     range_of(if by_lead { all[0..n] } else { words[0].vals[from..from + n] }, ends, mut of.slice_mut(0, n))
     let counts: Vec<u64> = Vec.filled<u64>(ends.len() + 1, 0)
     for x in of { counts[x.to_u64()] = counts[x.to_u64()] + 1 }
@@ -372,7 +429,7 @@ priv fn append_words(mut to: Vec<u64>, xs: [u64]) {
 /// Sorts rows, in the order of their numbers, whose keys have the first `same` of their `bits` bits in common. The next bits are
 /// sorted by as one word with each row's place below them, so each row's key is read once instead of in every comparison.
 @overflow(wrap)
-priv fn sort_level(words: Vec<Ranked>, same: u64, bits: u64, mut rows: [u32], mut room: Vec<u64>) {
+priv fn sort_level(words: Vec<Ranked>, same: u64, bits: u64, mut rows: [u32], mut room: Vec<u64>, mut other: Vec<u64>) {
     let n: u64 = rows.len()
     let low: u64 = bits_for(n)
     let take: u64 = std.num.min(bits - same, 64 - low)
@@ -392,7 +449,7 @@ priv fn sort_level(words: Vec<Ranked>, same: u64, bits: u64, mut rows: [u32], mu
     let falls: bool = false
     for i in 1..n { falls = falls || room[i] < room[i - 1] }
     if falls {
-        sort_keyed(mut room, low)
+        sort_keyed_with(mut room, low, mut other)
         let was: Vec<u32> = rows.to_vec()
         for i in 0..n { rows[i] = was[room[i] & low_mask(low)] }
     }
@@ -406,18 +463,28 @@ priv fn sort_level(words: Vec<Ranked>, same: u64, bits: u64, mut rows: [u32], mu
         if j - i > 1 { left.push((i, j)) }
         i = j
     }
-    for (a, b) in left { sort_level(words, same + take, bits, mut rows[a..b], mut room) }
+    for (a, b) in left { sort_level(words, same + take, bits, mut rows[a..b], mut room, mut other) }
 }
 
 /// The rows of `r` in order, after leaving out the first `offset` and at most `limit` of them. Equal
 /// rows keep their order. `names` says where each key's strings are.
 priv fn sort_rows(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Vec<Names>, limit: u64, offset: u64) -> Vec<u32> {
-    cut(sort_words(rank_rows(r, keys, at, own, shared, names), r.n), limit, offset)
+    let bufs = WindowBufs {}
+    sort_rows_with(r, keys, at, own, shared, names, limit, offset, mut bufs)
 }
 
-priv fn cut(order: Vec<u32>, limit: u64, offset: u64) -> Vec<u32> {
+priv fn sort_rows_with(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Vec<Names>, limit: u64, offset: u64, mut bufs: WindowBufs) -> Vec<u32> {
+    let words: Vec<Ranked> = rank_rows(r, keys, at, own, shared, names, mut bufs)
+    cut(sort_words(move words, r.n, mut bufs), limit, offset)
+}
+
+priv fn cut(move order: Vec<u32>, limit: u64, offset: u64) -> Vec<u32> {
     let from: u64 = std.num.min(offset, order.len())
     let to: u64 = std.num.min(std.u64.saturating_add(from, limit), order.len())
+    if from == 0 && (to == order.len() || to * 2 >= order.cap()) {
+        order.truncate(to)
+        return move order
+    }
     order[from..to].to_vec()
 }
 
@@ -426,34 +493,54 @@ priv const SPLIT_ROWS: u64 = 65_536
 
 /// [[sort_marks]] without the marks.
 priv fn sort_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet.StrTable>, names: Vec<Names>, workers: u64, halt: Option<view std.sync.Atomic<bool>> = .None) -> Vec<u32> needs { std.tasks.Tasks } {
-    sort_marks(r, keys, at, shared, names, workers, keys.len(), halt).order
+    let bufs = WindowBufs {}
+    sort_marks_with(r, keys, at, shared, names, workers, keys.len(), halt, 0, mut bufs).order
+}
+
+priv fn sort_wide_with(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet.StrTable>, names: Vec<Names>, workers: u64, halt: Option<view std.sync.Atomic<bool>>, mut bufs: WindowBufs) -> Vec<u32> needs { std.tasks.Tasks } {
+    sort_marks_with(r, keys, at, shared, names, workers, keys.len(), halt, 0, mut bufs).order
 }
 
 /// [[sort_rows]] with every worker: a sample of the first word splits the rows into ranges, a few for
 /// each worker, which are then sorted on their own. Marks where a row differs from the one before, by 1 in any key and
 /// 2 more in one of the first `outer`, unless there are few rows. Once `halt` is set the order is worthless, and maybe empty.
-@overflow(wrap)
 priv fn sort_marks(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet.StrTable>, names: Vec<Names>, workers: u64, outer: u64, halt: Option<view std.sync.Atomic<bool>> = .None, grouped: u64 = 0) -> Sorted needs { std.tasks.Tasks } {
-    if r.n < SPLIT_ROWS || workers <= 1 || keys.len() == 0 { return Sorted { order: sort_rows(r, keys, at, [], shared, names, std.u64.MAX, 0), marks: [] } }
+    let bufs = WindowBufs {}
+    sort_marks_with(r, keys, at, shared, names, workers, outer, halt, grouped, mut bufs)
+}
+
+@overflow(wrap)
+priv fn sort_marks_with(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet.StrTable>, names: Vec<Names>, workers: u64, outer: u64, halt: Option<view std.sync.Atomic<bool>>, grouped: u64, mut bufs: WindowBufs) -> Sorted needs { std.tasks.Tasks } {
+    if r.n < SPLIT_ROWS || workers <= 1 || keys.len() == 0 { return Sorted { order: sort_rows_with(r, keys, at, [], shared, names, std.u64.MAX, 0, mut bufs), marks: [] } }
     let last: u64 = keys.len() - 1
     let runs: Option<ColumnRuns> = if keys[last].descending || !(names[last] is .None) { .None } else { column_runs(r.cols, at[last], r.n) }
     if runs is .Some(c) {
         // No two rows have the same last key, whose order only takes moving runs. A sort by the others keeps it.
         let first: Sorted = if last == 0 { Sorted { order: [], marks: [] } } else {
-            let (words, tail) = rank_wide(r, keys[0..last].to_vec(), at[0..last].to_vec(), shared, names[0..last].to_vec(), std.num.min(outer, last), workers, std.num.min(grouped, last))
-            for w in mut words { w.vals = c.arranged(w.vals) }
-            sort_ranked(words, tail, r.n, workers, halt)
+            let (words, tail) = rank_wide_with(r, keys[0..last].to_vec(), at[0..last].to_vec(), shared, names[0..last].to_vec(), std.num.min(outer, last), workers, std.num.min(grouped, last), mut bufs)
+            for w in mut words {
+                let vals: Vec<u64> = std.mem.take(mut w.vals)
+                w.vals = runs_arranged(c, move vals, mut bufs)
+            }
+            sort_ranked(move words, tail, r.n, workers, halt, mut bufs)
         }
-        return c.whole(move first, r.n, if outer > last { 3 } else { 1 })
+        return runs_whole(c, move first, r.n, if outer > last { 3 } else { 1 }, mut bufs)
     }
-    let (words, tail) = rank_wide(r, keys, at, shared, names, outer, workers, grouped)
-    sort_ranked(words, tail, r.n, workers, halt)
+    let (words, tail) = rank_wide_with(r, keys, at, shared, names, outer, workers, grouped, mut bufs)
+    sort_ranked(move words, tail, r.n, workers, halt, mut bufs)
+}
+
+/// Per-worker scratch reused across ranges in [[sort_ranked]].
+priv struct RangeWorker {
+    priv all: Vec<u64>,
+    priv other: Vec<u64>,
+    priv done: Vec<(u64, Sorted)>,
 }
 
 /// The order of `n` rows with the keys `words`, of which the last `tail` bits aren't in the outer keys. Rows with equal ones keep theirs.
 @overflow(wrap)
-priv fn sort_ranked(words: Vec<Ranked>, tail: u64, n: u64, workers: u64, halt: Option<view std.sync.Atomic<bool>>) -> Sorted needs { std.tasks.Tasks } {
-    if words.len() == 0 { return Sorted { order: sort_words(words, n), marks: [] } }
+priv fn sort_ranked(move words: Vec<Ranked>, tail: u64, n: u64, workers: u64, halt: Option<view std.sync.Atomic<bool>>, mut bufs: WindowBufs) -> Sorted needs { std.tasks.Tasks } {
+    if words.len() == 0 { return Sorted { order: sort_words(move words, n, mut bufs), marks: [] } }
     let lead: Lead = lead_of(words, n)
     // A first word with few bits may have few values, so the bits of the next one that rows are sorted by with it count too.
     let by_lead: bool = lead.more > 0
@@ -476,35 +563,81 @@ priv fn sort_ranked(words: Vec<Ranked>, tail: u64, n: u64, workers: u64, halt: O
         let to: u64 = sample[k * sample.len() / ranges]
         if ends.len() == 0 || to > ends[ends.len() - 1] { ends.push(to) }
     }
-    let stretches: Vec<u64> = [k * RANKED for k in 0..(n + RANKED - 1) / RANKED]
-    let split: Vec<Vec<Vec<u64>>> = std.tasks.par_map_dynamic<u64, Vec<Vec<u64>>>(stretches, 1, |from: u64| -> Vec<Vec<u64>> { if given_up(halt) { [] } else { split_words(words, lead, by_lead, ends, from, std.num.min(RANKED, n - from)) } })
-    if given_up(halt) { return Sorted { order: [], marks: [] } }
-    let jobs: Vec<u64> = [k for k in 0..ends.len() + 1]
-    let done: Vec<Sorted> = std.tasks.par_map_dynamic<u64, Sorted>(jobs, 1, |k: u64| -> Sorted {
-        if given_up(halt) { return Sorted { order: [], marks: [] } }
-        let mine: u64 = 0
-        for x in split { mine += x[k].len() }
-        let all: Vec<u64> = Vec.with_capacity<u64>(mine)
-        for x in split { append_words(mut all, x[k]) }
-        settle_words(words, lead, mut all, .Some(tail))
+    let num_stretches: u64 = (n + SPLIT_STRETCH - 1) / SPLIT_STRETCH
+    let next_split: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let split_parts: Vec<Vec<(u64, Vec<Vec<u64>>)>> = std.tasks.run_workers<Vec<(u64, Vec<Vec<u64>>)>>(std.num.min(workers, num_stretches), |_: u64| -> Vec<(u64, Vec<Vec<u64>>)> {
+        let local: Vec<(u64, Vec<Vec<u64>>)> = []
+        let all: Vec<u64> = []
+        let of: Vec<u8> = []
+        loop {
+            if given_up(halt) { break }
+            let s: u64 = next_split.fetch_add(1u64, .Relaxed)
+            if s >= num_stretches { break }
+            let from: u64 = s * SPLIT_STRETCH
+            let len: u64 = std.num.min(SPLIT_STRETCH, n - from)
+            local.push((s, split_words_with(words, lead, by_lead, ends, from, len, mut all, mut of)))
+        }
+        local
     })
+    if given_up(halt) {
+        for w in move words { bufs.give_u64(move w.vals) }
+        return Sorted { order: [], marks: [] }
+    }
+    let split: Vec<Vec<Vec<u64>>> = [[] for _ in 0..num_stretches]
+    for part in move split_parts {
+        for (s, buckets) in move part { split[s] = move buckets }
+    }
+    let groups: u64 = ends.len() + 1
+    let rw_count: u64 = std.num.min(workers, groups)
+    let rws: Vec<RangeWorker> = [RangeWorker { all: bufs.take_worker_u64(), other: bufs.take_worker_u64(), done: [] } for _ in 0..rw_count]
+    let next_range: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut<RangeWorker>(mut rws.slice_mut(0, rw_count), 1, |_: u64, mut slot: [RangeWorker]| {
+        let room: Vec<u64> = []
+        loop {
+            if given_up(halt) { break }
+            let k: u64 = next_range.fetch_add(1u64, .Relaxed)
+            if k >= groups { break }
+            let mine: u64 = 0
+            for x in split { mine += x[k].len() }
+            slot[0].all.clear()
+            if slot[0].all.cap() < mine { slot[0].all = Vec.with_capacity<u64>(mine) }
+            for x in split { append_words(mut slot[0].all, x[k]) }
+            let res: Sorted = settle_words_with(words, lead, mut slot[0].all, .Some(tail), mut slot[0].other, mut room)
+            slot[0].done.push((k, move res))
+        }
+    })
+    // Drop split buffers before allocating the output arrays.
+    split = []
+    let done: Vec<Sorted> = [Sorted { order: [], marks: [] } for _ in 0..groups]
+    let max_worker_bufs: u64 = workers * 2
+    for rw in move rws {
+        bufs.give_worker_u64(move rw.all, max_worker_bufs)
+        bufs.give_worker_u64(move rw.other, max_worker_bufs)
+        for (k, res) in move rw.done { done[k] = move res }
+    }
+    if given_up(halt) {
+        for w in move words { bufs.give_u64(move w.vals) }
+        return Sorted { order: [], marks: [] }
+    }
     let starts: Vec<u64> = [0]
     for d in done { starts.push(starts[starts.len() - 1] + d.order.len()) }
-    let out = Sorted { order: Vec.filled<u32>(n, 0), marks: [] }
+    let out = Sorted { order: bufs.take_u32(n), marks: [] }
     std.tasks.par_for_chunks_mut<u32>(mut out.order.slice_mut(0, n), RANKED, |k: u64, mut to: [u32]| {
         let from: u64 = k * RANKED
         for q in 0..done.len() { if starts[q] < from + to.len() && starts[q + 1] > from { copy_part(done[q].order, starts[q], from, mut to) } }
     })
-    out.marks = Vec.filled<u8>(n, 0)
+    out.marks = bufs.take_u8(n)
     std.tasks.par_for_chunks_mut<u8>(mut out.marks.slice_mut(0, n), RANKED, |k: u64, mut to: [u8]| {
         let from: u64 = k * RANKED
         for q in 0..done.len() { if starts[q] < from + to.len() && starts[q + 1] > from { copy_part(done[q].marks, starts[q], from, mut to) } }
     })
+    done = []
     // A range doesn't know the row before its first one.
-    for q in 1..done.len() {
+    for q in 1..starts.len() - 1 {
         let first: u64 = starts[q]
         if first > 0 && first < starts[q + 1] { out.marks[first] = step_between(words, out.order[first - 1], out.order[first], tail) }
     }
+    for w in move words { bufs.give_u64(move w.vals) }
     out
 }
 
