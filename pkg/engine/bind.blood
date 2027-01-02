@@ -17,6 +17,8 @@ pub struct RemoteTable {
     pub enums: Vec<Vec<str>>,
     /// Row count from `Iceblood-Estimated-Rows`, if provided by the server.
     pub estimated_rows: Option<u64> = .None,
+    /// Metadata if this table belongs to an attached ADBC database or `adbc_query`.
+    pub adbc: Option<AdbcTableMeta> = .None,
 }
 
 /// A table the query names, as the catalog knows it.
@@ -143,6 +145,8 @@ priv struct ScopeColumn {
     priv inside: bool = false,
     /// The type of a column that can't be read, whose `id` means nothing.
     priv unread: str = "",
+    /// Optional suggestion shown when an unread column is selected (e.g. casting in `adbc_query`).
+    priv unread_hint: str = "",
     /// The table function whose alias became its name, which it answers to as well.
     priv also: str = "",
     /// The catalog and the schema of the table, if it is one and has no alias. `path_fits` compares them.
@@ -202,6 +206,14 @@ priv struct SharedQuery {
     priv ordered: Vec<(Plan, u64)> = [],
     /// Columns beside `output` that readers compare with columns around them: see [[Cycle.around]].
     priv around: Vec<(u64, u64)> = [],
+    /// Whether this entry holds an unflattened correlated CTE (see outer_ctes.blood).
+    priv outer: bool = false,
+    /// Whether an unflattened correlated CTE calls volatile functions (`random()`, `nextval`, `uuid`).
+    priv draws: bool = false,
+    /// Whether `AS MATERIALIZED` was specified on an unflattened correlated CTE.
+    priv materialized: bool = false,
+    /// Whether an unflattened correlated CTE's original column IDs have been claimed by a first flattening.
+    priv used: bool = false,
 }
 
 /// A column a query returns.
@@ -298,6 +310,11 @@ priv struct Binder {
     priv before: Plan,
     /// The recursive queries bound so far, for [[with_movers]].
     priv cycles: Vec<Cycle> = [],
+    /// Whether any unflattened correlated CTE has been recorded in [[Binder.shared]].
+    priv has_outer_cte: bool = false,
+    /// Correlated CTEs already flattened for a domain, and cached sub-domains (see outer_ctes.blood).
+    priv flat_ctes: Vec<FlatCte> = [],
+    priv flat_domains: Vec<FlatDomain> = [],
     /// Whether null does the same as false where the expression being bound goes.
     priv loose: bool,
     /// What the query's parameters stand for.
@@ -318,12 +335,16 @@ priv struct Binder {
     priv bases: Map<u64, (u64, u64)> = Map.new(),
     /// The columns of intervals between two moments, see [[is_gap]].
     priv gaps: Set<u64> = Set.new(),
+    /// The columns of BM25 scores, see [[is_score]].
+    priv scores: Set<u64> = Set.new(),
     /// When the statement started, in microseconds since 1970.
     priv now: i64 = 0,
     /// Where the seeds of random calls come from.
     priv luck: exec.Luck = exec.Luck.seeded(0),
     /// Whether a `SETSEED` chose it.
     priv sown: bool = false,
+    /// Whether there is a SETVAL.
+    priv sets: bool = false,
     /// Whether binding evaluated `current_user` or `iceblood_principal_*`.
     priv used_caller: bool = false,
     /// The seeds of this SELECT's own, by where they are in the text: an alias in `GROUP BY` stands for the same call.
@@ -373,6 +394,7 @@ priv fn base_of(b: Binder, id: u64) -> Option<(u64, u64)> { b.bases.lookup(id) }
 priv fn passed_on(mut b: Binder, from: u64, to: u64) {
     if base_of(b, from) is .Some(at) { b.bases.insert(to, at) }
     if b.gaps.contains(from) { let _ = b.gaps.insert(to) }
+    if b.scores.contains(from) { let _ = b.scores.insert(to) }
 }
 
 priv fn col(b: Binder, id: u64) -> exec.Ex { exec.Ex.col(id, b.columns[id].typ) }
@@ -438,7 +460,7 @@ priv fn finished(mut b: Binder, move plan: Plan, output: Vec<Output>) -> Stateme
     let (top, ids) = told_apart(mut b, move plan, [o.id for o in output])
     let plain_shapes: Vec<u32> = plain_nested_map(mut b.shapes)
     let columns: Vec<ColumnInfo> = std.mem.take(mut b.columns)
-    let shared: Vec<Plan> = [erased(s.plan, plain_shapes) for s in b.shared]
+    let shared: Vec<Plan> = [if s.outer { Plan.One } else { erased(s.plan, plain_shapes) } for s in b.shared]
     let params: Vec<Param> = std.mem.take(mut b.params)
     for p in mut params {
         p.plan = erased(p.plan, plain_shapes)
@@ -447,7 +469,7 @@ priv fn finished(mut b: Binder, move plan: Plan, output: Vec<Output>) -> Stateme
     // Those that are given as text are text by now.
     let types: Vec<exec.Type> = [if ids[i] == output[i].id { kinds[i] } else { columns[ids[i]].typ } for i in 0..ids.len()]
     for c in mut columns { c.typ = erased_type(c.typ, plain_shapes) }
-    let s = Statement { plan: erased(top, plain_shapes), output: move ids, names: move names, columns: move columns, shared: move shared, params: move params, shapes: std.mem.take(mut b.shapes), types: move types, kinds: move kinds, collations: move collations, declared: move declared, said: move said, luck: b.luck, sown: b.sown, regclasses: b.regclasses.clone() ?? "", used_caller: b.used_caller }
+    let s = Statement { plan: erased(top, plain_shapes), output: move ids, names: move names, columns: move columns, shared: move shared, params: move params, shapes: std.mem.take(mut b.shapes), types: move types, kinds: move kinds, collations: move collations, declared: move declared, said: move said, luck: b.luck, sown: b.sown, sets: b.sets, regclasses: b.regclasses.clone() ?? "", used_caller: b.used_caller }
     check_deep(s)?
     s
 }
@@ -465,7 +487,9 @@ priv fn bind_query(mut b: Binder, q: sql.Query) -> (Plan, Vec<Output>) fails { e
     bind_with(mut b, read_with(q))?
     let (plan, output) = bind_body(mut b, q.body, q.order)?
     plan = limited(mut b, plan, q)?
+    let closing: Vec<CteName> = b.scopes[b.scopes.len() - 1].ctes.clone()
     b.scopes.truncate(b.scopes.len() - 1)
+    finish_outer_ctes(mut b, closing, mut plan)
     (move plan, move output)
 }
 
@@ -482,10 +506,28 @@ priv fn named_rows(mut b: Binder, c: sql.Cte) -> (Plan, Vec<Output>) fails { exe
 
 priv fn bind_named(mut b: Binder, c: sql.Cte) fails { exec.Error } {
     if reads_itself(c) { return bind_recursive(mut b, c)? }
-    let (sorted, output) = named_rows(mut b, c)?
     let top: u64 = b.scopes.len() - 1
-    if sorted.outer_columns().len() > 0 {
+    if c.materialized == .Some(false) {
+        let (queries, values, luck, sown): (u64, u64, exec.Luck, bool) = (b.shared.len(), b.params.len(), b.luck, b.sown)
+        let _ = named_rows(mut b, c)?
+        b.shared.truncate(queries)
+        b.params.truncate(values)
+        b.cycles = [o.clone() for o in b.cycles if o.work < queries]
+        b.luck = luck
+        b.sown = sown
         b.scopes[top].ctes.push(CteName { name: c.name.clone(), query: 0, again: [c.clone()] })
+        return
+    }
+    let (sorted, output) = named_rows(mut b, c)?
+    let around: Vec<u64> = sorted.outer_columns()
+    if around.len() > 0 {
+        let place: u64 = new_column(mut b, "", .Int)
+        let ordered: Vec<(Plan, u64)> = if numbered(b, sorted, place) is .Some(_) { [(sorted.clone(), place)] } else { [] }
+        let pairs: Vec<(u64, u64)> = [(new_column(mut b, "", b.columns[o].typ), o) for o in around]
+        let draws: bool = draws_in_b(b, sorted)
+        b.has_outer_cte = true
+        b.shared.push(SharedQuery { plan: unsorted(sorted), output: move output, ordered: move ordered, around: move pairs, outer: true, draws: draws, materialized: c.materialized == .Some(true) })
+        b.scopes[top].ctes.push(CteName { name: c.name.clone(), query: b.shared.len() - 1 })
         return
     }
     sorted = independent(mut b, sorted)?
@@ -497,10 +539,27 @@ priv fn bind_named(mut b: Binder, c: sql.Cte) fails { exec.Error } {
 
 /// Binds a query that reads itself and names it in the innermost scope.
 priv fn bind_recursive(mut b: Binder, c: sql.Cte) fails { exec.Error } {
-    let (plan, output) = recursion(mut b, c)?
     let top: u64 = b.scopes.len() - 1
-    if plan.outer_columns().len() > 0 {
-        b.scopes[top].ctes.push(CteName { name: c.name.clone(), query: 0, again: [c.clone()] })
+    let (queries, values, luck, sown): (u64, u64, exec.Luck, bool) = (b.shared.len(), b.params.len(), b.luck, b.sown)
+    let (plan, output) = recursion(mut b, c)?
+    let around: Vec<u64> = plan.outer_columns()
+    if around.len() > 0 {
+        if c.materialized == .Some(false) {
+            b.shared.truncate(queries)
+            b.params.truncate(values)
+            b.cycles = [o.clone() for o in b.cycles if o.work < queries]
+            b.luck = luck
+            b.sown = sown
+            b.scopes[top].ctes.push(CteName { name: c.name.clone(), query: 0, again: [c.clone()] })
+            return
+        }
+        let place: u64 = new_column(mut b, "", .Int)
+        let ordered: Vec<(Plan, u64)> = if numbered(b, plan, place) is .Some(_) { [(plan.clone(), place)] } else { [] }
+        let pairs: Vec<(u64, u64)> = [(new_column(mut b, "", b.columns[o].typ), o) for o in around]
+        let draws: bool = draws_in_b(b, plan)
+        b.has_outer_cte = true
+        b.shared.push(SharedQuery { plan: unsorted(plan), output: move output, ordered: move ordered, around: move pairs, outer: true, draws: draws, materialized: c.materialized == .Some(true) })
+        b.scopes[top].ctes.push(CteName { name: c.name.clone(), query: b.shared.len() - 1 })
         return
     }
     let place: u64 = new_column(mut b, "", .Int)
@@ -543,7 +602,7 @@ priv fn bind_recursion(mut b: Binder, c: sql.Cte, around: Vec<u64>) -> (Plan, Ve
         let name: str = if i < c.columns.len() { c.columns[i].clone() } else { bo[i].name.clone() }
         let id: u64 = new_column(mut b, name, t)
         ids.push(id)
-        items.push((id, in_session(b, cast(move x, t)?)?))
+        items.push((id, in_session(b, cast_any(mut b, x, t)?)?))
         output.push(Output { id: id, name: move name })
     }
     let columns: u64 = output.len()
@@ -590,6 +649,7 @@ priv fn bind_recursion(mut b: Binder, c: sql.Cte, around: Vec<u64>) -> (Plan, Ve
     if whole is .Some(q) && recurring { b.scopes[scope].ctes.push(CteName { name: "recurring.${c.name}", query: q }) }
     let (next, so) = bind_body(mut b, right, [])?
     let step: Plan = if next.outer_columns().len() == 0 { independent(mut b, next)? } else { move next }
+    let closing: Vec<CteName> = b.scopes[scope].ctes.clone()
     b.scopes.truncate(scope)
     if so.len() != columns { fail wrong("the two parts of ${c.name} have $columns and ${so.len()} columns") }
     let step_ids: Vec<u64> = []
@@ -598,7 +658,7 @@ priv fn bind_recursion(mut b: Binder, c: sql.Cte, around: Vec<u64>) -> (Plan, Ve
         let t: exec.Type = b.columns[raw[i]].typ
         let id: u64 = new_column(mut b, "", t)
         step_ids.push(id)
-        made.push((id, in_session(b, cast(col(b, so[i].id), t)?)?))
+        made.push((id, in_session(b, cast_any(mut b, col(b, so[i].id), t)?)?))
     }
     for o in around {
         let id: u64 = new_column(mut b, "", b.columns[o].typ)
@@ -618,6 +678,7 @@ priv fn bind_recursion(mut b: Binder, c: sql.Cte, around: Vec<u64>) -> (Plan, Ve
         output = move named
     }
     plan = limited(mut b, plan, q)?
+    finish_outer_ctes(mut b, closing, mut plan)
     output.truncate(columns)
     (move plan, move output)
 }
@@ -654,7 +715,7 @@ priv fn with_movers(mut b: Binder, move c: Cycle, values: u64) -> Cycle {
     }
     loop {
         let before: u64 = moving.len() + c.params.len()
-        for i in c.work + 1..b.shared.len() { if !moving.contains(i) && !runs_cycle(b.shared[i].plan, c.work) && depends(b.shared[i].plan, moving, c.params) { moving.push(i) } }
+        for i in c.work + 1..b.shared.len() { if !b.shared[i].outer && !moving.contains(i) && !runs_cycle(b.shared[i].plan, c.work) && depends(b.shared[i].plan, moving, c.params) { moving.push(i) } }
         for i in values..b.params.len() { if !c.params.contains(i) && !runs_cycle(b.params[i].plan, c.work) && depends(b.params[i].plan, moving, c.params) { c.params.push(i) } }
         if moving.len() + c.params.len() == before { break }
     }
@@ -985,7 +1046,7 @@ priv fn rows_of_set(mut b: Binder, op: sql.SetOp, all: bool, l: Plan, lo: Vec<Ou
         ri.push((new_column(mut b, name, t), in_session(b, cast(move y, t)?)?))
         let id: u64 = new_column(mut b, name, t)
         // The rows of both sides are a table's only if both have the same column of it.
-        if base_of(b, lo[i].id) is .Some(at) && base_of(b, ro[i].id) == .Some(at) { passed_on(mut b, lo[i].id, id) }
+        if base_of(b, lo[i].id) is .Some(at) && base_of(b, ro[i].id) == .Some(at) || b.scores.contains(lo[i].id) && b.scores.contains(ro[i].id) { passed_on(mut b, lo[i].id, id) }
         ids.push(id)
         out.push(Output { id: id, name: move name })
     }
@@ -1207,7 +1268,7 @@ priv fn order_outputs(mut b: Binder, p: Plan, out: Vec<Output>, by: Vec<sql.Orde
 priv fn path_text(path: Vec<str>) -> str { std.text.join(path, ".") }
 
 /// Binds the query that `path` names if that is one to bind anew.
-priv fn bind_again(mut b: Binder, path: Vec<str>, alias: str, columns: Vec<str>) -> Option<Plan> fails { exec.Error } {
+priv fn bind_again(mut b: Binder, path: Vec<str>, alias: str, columns: Vec<str>, alone: bool) -> Option<Plan> fails { exec.Error } {
     if path.len() != 1 { return .None }
     for i in 0..b.scopes.len() {
         let at: u64 = b.scopes.len() - 1 - i
@@ -1227,7 +1288,7 @@ priv fn bind_again(mut b: Binder, path: Vec<str>, alias: str, columns: Vec<str>)
             b.scopes[top].columns = move mine
             let (plan, out) = made?
             add_columns(mut b, if alias.len() > 0 { alias } else { path[0] }, out, columns)?
-            return .Some(unsorted(plan))
+            return .Some(numbered_or_not(mut b, plan, alone))
         }
     }
     .None
@@ -1257,12 +1318,17 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
     }
     if t is .Table { path, alias, columns, at } && find_cte(b, path) is .None && find_table(b, path) is .Some(k) && b.tables[k].view.len() > 0 {
         let v: ViewInfo = b.tables[k].view[0].clone()
+        // As in [[bind_instead]]: hidden columns are found by name, and `*` leaves them out.
+        let hidden: Vec<str> = with_virtuals(b, k, mut v)
         let (plan, out) = bind_view(mut b, b.tables[k].path.clone(), v, at)?
-        add_columns(mut b, if alias.len() > 0 { alias } else { path[path.len() - 1] }, out, if columns.len() > 0 { columns } else { v.columns })?
+        let name: str = if alias.len() > 0 { alias.clone() } else { path[path.len() - 1].clone() }
+        add_columns(mut b, name, [Output { id: o.id, name: o.name.clone() } for o in out if !hidden.contains(o.name)], if columns.len() > 0 { columns } else { v.columns })?
+        let top: u64 = b.scopes.len() - 1
+        for o in out { if hidden.contains(o.name) { b.scopes[top].columns.push(ScopeColumn { table: name.clone(), name: o.name.clone(), id: o.id, merged: false, inside: true }) } }
         let made: Plan = numbered_or_not(mut b, plan, alone)
         return if v.secure { Plan.Secure { name: clean_table_name(b.tables[k].path), input: move made } } else { made }
     }
-    if t is .Table { path, alias, columns, .. } { if bind_again(mut b, path, alias, columns)? is .Some(p) { return p.clone() } }
+    if t is .Table { path, alias, columns, .. } { if bind_again(mut b, path, alias, columns, alone)? is .Some(p) { return p.clone() } }
     match t {
         .Sampled { source, sample } => {
             let first: u64 = b.scopes[b.scopes.len() - 1].columns.len()
@@ -1289,12 +1355,6 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                     from.push(o.id)
                     made.push(Output { id: id, name: o.name.clone() })
                 }
-                if alone { for (_, place) in b.shared[q].ordered.clone() {
-                    let id: u64 = new_column(mut b, "", .Int)
-                    ids.push(id)
-                    from.push(place)
-                    b.place = .Some(id)
-                } }
                 let alike: Vec<exec.Ex> = []
                 for (c, o) in b.shared[q].around.clone() {
                     let id: u64 = copies(mut b, [c])[0]
@@ -1302,6 +1362,12 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                     from.push(c)
                     alike.push(same(b, id, o))
                 }
+                if alone { for (_, place) in b.shared[q].ordered.clone() {
+                    let id: u64 = new_column(mut b, "", .Int)
+                    ids.push(id)
+                    from.push(place)
+                    b.place = .Some(id)
+                } }
                 plan = Plan.Shared { query: q, ids: move ids, from: move from }
                 if alike.len() > 0 { plan = Plan.Filter { input: move plan, all: move alike } }
             } else {
@@ -1323,6 +1389,17 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                     let fields: Vec<u64> = []
                     for i in 0..rt_copy.types.len() {
                         let fname: str = b.tables[k].table.fields[i].name.clone()
+                        if rt_copy.adbc is .Some(am) && i < am.unsupported.len() && am.unsupported[i].len() > 0 {
+                            others.push(ScopeColumn {
+                                table: name.clone(),
+                                name: move fname,
+                                id: 0,
+                                merged: false,
+                                unread: am.unsupported[i].clone(),
+                                unread_hint: "cast it in adbc_query('${rt_copy.mount}', ...)",
+                            })
+                            continue
+                        }
                         let ct: exec.Type = match rt_copy.types[i] {
                             .Nested(si) => .Nested(shape_map[si.to_u64()]),
                             .Enum(ei) => .Enum(enum_map[ei.to_u64()]),
@@ -1332,6 +1409,9 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                         ids.push(id)
                         fields.push(i)
                         made.push(Output { id: id, name: move fname })
+                    }
+                    for c in others {
+                        if columns.len() > 0 && !c.inside { fail wrong("$name can't have its columns renamed, as ${c.name} has the type ${c.unread}, which can't be read yet${if c.unread_hint.len() > 0 { "; ${c.unread_hint}" } else { "" }}") }
                     }
                     plan = Plan.Scan { table: k, ids: move ids, fields: move fields, filter: [], extra: [] }
                 } else if b.tables[k].upload is .Some(ut) {
@@ -1533,6 +1613,30 @@ priv fn find_table(b: Binder, path: Vec<str>) -> Option<u64> {
     .None
 }
 
+/// Adds to the `SELECT *` of `v`, which table `k` stands for, those of the table's `hidden` names that are virtual columns of what it
+/// reads, and returns them. The statement may name them for another table: this one can have a column of its own with such a
+/// name, which takes precedence, or a format version without row lineage.
+priv fn with_virtuals(b: Binder, k: u64, mut v: ViewInfo) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.tables[k].hidden.len() == 0 { return out }
+    let .Select { select } = v.query.body else { return out }
+    if select.from.len() != 1 { return out }
+    let (path, at) = match select.from[0] {
+        .Table { path, at, .. } => (path.clone(), at),
+        .Past { at, .. } => (past_path(at, b.tables[k].path), at),
+        _ => { return out }
+    }
+    for t in b.tables {
+        if t.path != path && !t.also.contains(path) { continue }
+        for n in b.tables[k].hidden { if t.table.fields.any(|f: tabular.Field| -> bool { f.hidden && f.name == n }) { out.push(n.clone()) } }
+        break
+    }
+    let s: sql.Select = select.clone()
+    for n in out { s.items.push(sql.SelectItem { expr: .Column { path: [n.clone()], at: at }, alias: n.clone(), text: n.clone() }) }
+    v.query.body = .Select { select: move s }
+    out
+}
+
 /// Binds a view's query, which sees nothing of the query around it.
 priv fn bind_view(mut b: Binder, path: Vec<str>, v: ViewInfo, at: u64) -> (Plan, Vec<Output>) fails { exec.Error } {
     if b.viewing.contains(path) { fail at_error(at, "view ${clean_table_name(path)} reads itself") }
@@ -1655,15 +1759,16 @@ priv fn bind_unnest(mut b: Binder, left: Plan, mine: Vec<u64>, t: sql.TableRef, 
         let typ: exec.Type = element_type(mut b, e)?
         made.push(Output { id: new_column(mut b, name, typ), name: name.clone() })
     }
-    if ordinal { made.push(Output { id: new_column(mut b, "ordinality", .Int), name: "ordinality" }) }
-    if from is .One && !keep && !ordinal && lists.len() == 1 {
+    let want_place: bool = ordinal || rows is .Some(_)
+    if want_place { made.push(Output { id: new_column(mut b, "ordinality", .Int), name: "ordinality" }) }
+    if from is .One && !keep && !want_place && lists.len() == 1 {
         if long_series(mut b, lists[0], made[0].id)? is .Some(p) {
             add_columns(mut b, name, made, columns)?
             if columns.len() == 0 { also_called(mut b, made, lists_of) }
             return p
         }
     }
-    let plan = Plan.Unnest { input: move from, lists: move lists, ids: [o.id for o in made], place: ordinal, keep: keep }
+    let plan = Plan.Unnest { input: move from, lists: move lists, ids: [o.id for o in made], place: want_place, keep: keep }
     if rows is .Some(_) {
         // Each field of the row is a column, before the number of the row if that is asked for.
         let row: exec.Ex = col(b, made[0].id)
@@ -1680,6 +1785,16 @@ priv fn bind_unnest(mut b: Binder, left: Plan, mine: Vec<u64>, t: sql.TableRef, 
             fields.push(made[1].clone())
         }
         add_columns(mut b, name, fields, columns)?
+        let has_rowid: bool = false
+        for i in 0..fields.len() {
+            let col_name: str = if i < columns.len() { columns[i] } else { fields[i].name }
+            if same_name(col_name, ROW_COUNT) { has_rowid = true }
+        }
+        if !has_rowid {
+            let rid: u64 = new_column(mut b, ROW_COUNT, .Int)
+            items.push((rid, exec.Ex.call2(.Sub, .Int, col(b, made[1].id), exec.Ex.int(1))))
+            b.scopes[top].columns.push(ScopeColumn { table: name.clone(), name: ROW_COUNT.clone(), id: rid, merged: false, inside: true })
+        }
         return Plan.Project { input: move plan, items: move items }
     }
     add_columns(mut b, name, made, columns)?
@@ -1965,7 +2080,12 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
     let mid: u64 = b.scopes[top].columns.len()
     b.alone = kind == .Positional
     // It doesn't see the rows of the left side.
-    let r: Plan = if apart && right is .Unnest { alias, columns, .. } { bind_table_ref(mut b, .Derived { query: sql.select_from([sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }], [right.clone()], []), alias: alias.clone(), columns: columns.clone() })? } else { bind_table_ref(mut b, right)? }
+    let r: Plan = if apart && right is .Unnest { .. } {
+        let saved: Plan = std.mem.replace<Plan>(mut b.before, .One)
+        let made: Plan = bind_unnest(mut b, .One, [], right, false)?
+        b.before = move saved
+        numbered_or_not(mut b, made, kind == .Positional)
+    } else { bind_table_ref(mut b, right)? }
     let other: Option<u64> = std.mem.replace<Option<u64>>(mut b.place, .None)
     if kind == .Positional { return side_by_side(mut b, l, r, place, other)? }
     let end: u64 = b.scopes[top].columns.len()
@@ -2622,6 +2742,7 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     b.calls[b.calls.len() - 1].qualify = true
     for e in s.qualify { condition(mut b, e)?.conjuncts(mut qualify) }
     b.calls[b.calls.len() - 1].qualify = false
+    if s.found { if found_by(b, items[items.len() - 1].expr, exprs[exprs.len() - 1]) is .Some(e) { qualify.push(e.clone()) } }
     let sort: Vec<exec.Ex> = []
     for o in order { sort.push(order_expr(mut b, o.expr, items, exprs)?) }
     // What DISTINCT ON names comes after these.
@@ -2890,7 +3011,7 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
         // A column's own name, in whatever case it was asked for.
         if items[i].alias.len() == 0 && exprs[i].op == .Col && (name.starts_with("\0#") || same_name(b.columns[exprs[i].v.to_u64()].name, name)) { name = b.columns[exprs[i].v.to_u64()].name.clone() }
         let id: u64 = new_column(mut b, name, exprs[i].typ)
-        if exprs[i].op == .Col { passed_on(mut b, exprs[i].v.to_u64(), id) } else if exprs[i].typ == .Interval && is_gap(b, exprs[i]) { let _ = b.gaps.insert(id) }
+        if exprs[i].op == .Col { passed_on(mut b, exprs[i].v.to_u64(), id) } else if exprs[i].typ == .Interval && is_gap(b, exprs[i]) { let _ = b.gaps.insert(id) } else if is_score(b, items[i].expr, exprs[i]) { let _ = b.scores.insert(id) }
         made.push((id, exprs[i].clone()))
         out.push(Output { id: id, name: move name, known: read[i].clone() })
     }
@@ -3126,7 +3247,10 @@ priv fn expand_star(mut b: Binder, item: sql.SelectItem) -> Vec<sql.SelectItem> 
         for (k, place) in moved { if place == .Some(n) { c = s.columns[k].clone(); here = true } }
         if !here && moved.any(|m: (u64, Option<u64>)| -> bool { m.0 == n }) { continue }
         if (table.len() == 0 && c.merged) || c.inside { continue }
-        if c.unread.len() > 0 { fail wrong("${c.name} has the type ${c.unread}, which can't be read yet, so name the columns you want instead of `*`") }
+        if c.unread.len() > 0 {
+            let extra: str = if c.unread_hint.len() > 0 { "; or ${c.unread_hint}" } else { "" }
+            fail wrong("${c.name} has the type ${c.unread}, which can't be read yet, so name the columns you want instead of `*`$extra")
+        }
         // The number itself is the name, so that repeated names stay apart.
         out.push(sql.SelectItem { expr: sql.Expr.Column { path: ["\0#${c.id}"], at: 0 }, alias: c.name.clone(), text: "" })
     }

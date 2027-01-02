@@ -1,0 +1,908 @@
+/// Conservative SQL generation for attached ADBC databases: predicate pushdown, dynamic join-key
+/// pushdown, cheap-column selection, and `Iceblood-Column-Types` header encoding.
+///
+/// Every generated query is flat `SELECT cols FROM path [WHERE conds] [LIMIT n]` with plain column
+/// names, no casts, no subqueries, no `ORDER BY`, and no remote joins or aggregates. Every pushed
+/// condition is always re-checked locally in iceblood, so pushed SQL must keep every matching row
+/// and may keep more.
+namespace engine
+
+/// Metadata attached to a [[RemoteTable]] opened from an ADBC mount or `adbc_query`.
+pub struct AdbcTableMeta {
+    pub vendor: str,
+    /// Dialect-quoted table path (`FROM ...`), empty for `adbc_query`.
+    pub sql_path: str,
+    /// Original remote column names in field order.
+    pub col_names: Vec<str>,
+    /// Parallel to `col_names`: true when the driver flagged `iceblood:converted` on the column.
+    pub converted: Vec<bool>,
+    /// Parallel to `col_names`: driver-reported source type (`iceblood:source`), or empty.
+    pub source_types: Vec<str>,
+    /// Parallel to `col_names`: unsupported type name (`iceblood:unsupported`), or empty if readable.
+    pub unsupported: Vec<str> = [],
+    /// Parallel to `col_names`: database-side CAST target (`iceblood:read`), or empty for direct read.
+    pub read_casts: Vec<str> = [],
+    /// Raw SQL passed to `adbc_query(catalog, sql)`, or `.None` for an attached table.
+    pub raw_sql: Option<str> = .None,
+}
+
+/// Validates an `iceblood:read` CAST type specification: non-empty, only ASCII letters, digits,
+/// spaces, brackets (`[`, `]`), and parentheses (`(`, `)`).
+pub fn valid_adbc_read_cast(spec: str) -> bool {
+    let trimmed: str = spec.trim()
+    if trimmed.len() == 0 { return false }
+    for b in std.bytes.of_str(trimmed) {
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == ' ' || b == '[' || b == ']' || b == '(' || b == ')'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Metadata attached to a `Plan.Remote` targeting an ADBC child process.
+pub struct AdbcRemoteMeta {
+    pub vendor: str,
+    /// Dialect-quoted `FROM` target, empty for `adbc_query`.
+    pub from_path: str,
+    /// Dialect-quoted column references in `SELECT` order, parallel to `Plan.Remote.ids`.
+    pub col_exprs: Vec<str>,
+    /// Original un-erased logical types from `/v1/adbc/table`, parallel to `Plan.Remote.ids`.
+    pub col_types: Vec<exec.Type>,
+    /// Parallel to `Plan.Remote.ids`: true when `iceblood:converted` was set.
+    pub converted: Vec<bool>,
+    /// Parallel to `Plan.Remote.ids`: `iceblood:source` metadata string.
+    pub source_types: Vec<str>,
+    /// Static `WHERE` conditions pushed from scan filters.
+    pub base_conds: Vec<str>,
+    /// Optional `LIMIT` pushed from an unsorted `Sort` directly over an unfiltered scan.
+    pub limit: Option<u64> = .None,
+    /// JSON list of SQL type names sent as `Iceblood-Column-Types` on `/v1/query`.
+    pub column_types_header: str,
+    /// True for `adbc_query(catalog, sql)`: sent verbatim with no filters, keys, or limits.
+    pub is_raw: bool = false,
+}
+
+/// Minimum finite DATE day (`0001-01-01`, relative to `1970-01-01`).
+priv const ADBC_MIN_DATE: i64 = -719_162
+/// Maximum finite DATE day (`9999-12-31`, relative to `1970-01-01`).
+priv const ADBC_MAX_DATE: i64 = 2_932_896
+
+/// Minimum safe TIMESTAMP in microseconds (`0001-01-01 00:00:01`, leaving room for `c - 1`).
+priv const ADBC_MIN_TS_US: i64 = -62_135_596_799_000_000
+/// Maximum safe TIMESTAMP in microseconds (`9999-12-31 23:59:58`, leaving room for `c + 1`).
+priv const ADBC_MAX_TS_US: i64 = 253_402_300_798_000_000
+
+/// Maximum timestamp `IN` / join-key items expanded into `OR` of microsecond windows.
+priv const ADBC_MAX_TS_WINDOWS: u64 = 64
+
+/// Encodes `said` (SQL type names in column order) as the JSON array for `Iceblood-Column-Types`.
+pub fn encode_column_types_header(said: [str]) -> str {
+    let parts: Vec<str> = [std.json.encode<str>(s) for s in said]
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Picks the cheapest readable column index to project when a query needs zero columns (e.g. `SELECT count(*)`).
+/// Returns `.None` if every column is unsupported (`iceblood:unsupported`) or the table has no columns.
+pub fn pick_cheap_adbc_column(types: [exec.Type], unsupported: [str] = [], read_casts: [str] = []) -> Option<u64> {
+    if types.len() == 0 { return .None }
+    let best: Option<u64> = .None
+    let best_rank: u64 = 100
+    for i in 0..types.len() {
+        if i < unsupported.len() && unsupported[i].len() > 0 { continue }
+        let has_cast: bool = i < read_casts.len() && read_casts[i].len() > 0
+        let rank: u64 = if has_cast { 40 } else {
+            match types[i] {
+                .Bool | .Whole(.I8) | .Whole(.U8) => 1,
+                .Whole(.I16) | .Whole(.U16) => 2,
+                .Whole(.I32) | .Whole(.U32) | .Date | .Single => 3,
+                .Int | .Whole(.U64) | .Double | .Time | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs => 4,
+                .Uuid | .Decimal { .. } | .Whole(.I128) | .Vast => 5,
+                .Text | .Collated(_) | .Enum(_) => 20,
+                .Blob | .Json | .Bit | .Bignum | .Interval => 30,
+                _ => 50,
+            }
+        }
+        if rank < best_rank {
+            best_rank = rank
+            best = .Some(i)
+            if best_rank == 1 { break }
+        }
+    }
+    best
+}
+
+// ---- Column metadata & type checks ----
+
+priv struct AdbcColInfo {
+    priv quoted: str,
+    priv source_typ: exec.Type,
+    priv converted: bool,
+    priv source_name: str,
+}
+
+/// Whether `t` is an integer type erased to `exec.Type.Int` whose bounds we can safely compare with plain integer literals.
+priv fn is_adbc_whole_type(t: exec.Type) -> bool {
+    match t {
+        .Int | .Whole(.I8) | .Whole(.I16) | .Whole(.I32)
+        | .Whole(.U8) | .Whole(.U16) | .Whole(.U32) => true,
+        _ => false,
+    }
+}
+
+/// Whether `v` (signed 64-bit value) fits inside the remote integer column type `t` without overflow
+/// or `-9223372036854775808` lexer-negation pitfalls.
+priv fn int_fits_adbc_type(t: exec.Type, v: i64) -> bool {
+    match t {
+        .Whole(.I8) => v >= -128 && v <= 127,
+        .Whole(.I16) => v >= -32_768 && v <= 32_767,
+        .Whole(.I32) => v >= -2_147_483_648 && v <= 2_147_483_647,
+        .Int => v > std.i64.MIN,
+        .Whole(.U8) => v >= 0 && v <= 255,
+        .Whole(.U16) => v >= 0 && v <= 65_535,
+        .Whole(.U32) => v >= 0 && v <= 4_294_967_295,
+        _ => false,
+    }
+}
+
+priv fn is_adbc_float_type(t: exec.Type) -> bool { t is .Double | .Single }
+
+priv fn is_adbc_ts_type(t: exec.Type) -> bool { t is .Timestamp | .TimestampS | .TimestampMs | .TimestampNs }
+
+priv fn is_adbc_tstz_type(t: exec.Type) -> bool { t is .TimestampTz | .TimestampTzNs }
+
+priv fn is_oracle_date(d: Dialect, col: AdbcColInfo) -> bool {
+    if !d.is_oracle { return false }
+    if col.source_typ == .Date { return true }
+    std.text.upper(col.source_name.trim()) == "DATE"
+}
+
+/// Whether any predicate (including `IS [NOT] NULL`) may be pushed on `col` in `d`.
+priv fn adbc_col_allows_null_check(d: Dialect, col: AdbcColInfo) -> bool {
+    if col.converted { return false }
+    if is_oracle_date(d, col) { return false }
+    if d.only_whole { return is_adbc_whole_type(col.source_typ) }
+    match col.source_typ {
+        .Bool | .Int | .Whole(_) | .Single | .Double | .Decimal { .. }
+        | .Date | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs
+        | .TimestampTz | .TimestampTzNs | .Text | .Uuid => true,
+        _ => false,
+    }
+}
+
+// ---- Plain literal formatters (no casts) ----
+
+priv fn adbc_date_lit(d: Dialect, days: i64) -> Option<str> {
+    if !d.allow_date || d.date_lit == .None { return .None }
+    if exec.is_far(days, exec.FAR_DAY) || days < ADBC_MIN_DATE || days > ADBC_MAX_DATE { return .None }
+    let s: str = exec.show_date(days)
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    match d.date_lit {
+        .None => .None,
+        .Ansi => .Some("DATE '$s'"),
+        .Text => .Some("'$s'"),
+    }
+}
+
+/// Formats microsecond timestamp `us` as `YYYY-MM-DD HH:MM:SS` or `YYYY-MM-DD HH:MM:SS.ffffff`.
+priv fn format_us_stamp(us: i64) -> Option<str> {
+    if exec.is_far(us, exec.FAR) || us < ADBC_MIN_TS_US - 1 || us > ADBC_MAX_TS_US + 1 { return .None }
+    let s: str = exec.show_value(.Timestamp, us)
+    if s.len() < 19 || s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != ' ' { return .None }
+    .Some(move s)
+}
+
+priv fn adbc_ts_lit(d: Dialect, us: i64) -> Option<str> {
+    if !d.allow_ts || d.ts_lit == .None { return .None }
+    let s: str = format_us_stamp(us)?
+    match d.ts_lit {
+        .None => .None,
+        .Ansi => .Some("TIMESTAMP '$s'"),
+        .Text => .Some("'$s'"),
+        .Datetime => .Some("DATETIME '$s'"),
+        .IsoT => .Some("'${s.replace(" ", "T")}'"),
+    }
+}
+
+priv fn adbc_tstz_lit(d: Dialect, us: i64) -> Option<str> {
+    if !d.allow_ts || d.tstz_lit == .None { return .None }
+    let s: str = format_us_stamp(us)?
+    match d.tstz_lit {
+        .None => .None,
+        .Timestamptz => .Some("TIMESTAMPTZ '$s+00:00'"),
+        .AnsiTz => .Some("TIMESTAMP WITH TIME ZONE '$s+00:00'"),
+        .TimestampOffset => .Some("TIMESTAMP '$s+00:00'"),
+    }
+}
+
+priv fn adbc_float_lit(d: Dialect, bits: i64) -> Option<str> {
+    if !d.allow_float || d.only_whole { return .None }
+    let u: u64 = bits.to_u64()
+    let x: f64 = std.f64.from_bits(u)
+    // Reject NaN and +/-Infinity.
+    if x != x || x == std.f64.INFINITY || x == 0.0 - std.f64.INFINITY { return .None }
+    if x == 0.0 { return .Some("0.0") }
+    let s: str = "$x"
+    let .Some(back) = (try std.num.parse_f64(s)).ok() else { return .None }
+    if back.to_bits() != u { return .None }
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        s = "$s.0"
+    }
+    .Some(move s)
+}
+
+priv fn adbc_decimal_lit(d: Dialect, typ: exec.Type, w: exec.Wide) -> Option<str> {
+    if !d.allow_decimal || d.only_whole { return .None }
+    let .Decimal { precision, scale } = typ else { return .None }
+    if precision < 1 || precision > 38 || scale > precision { return .None }
+    let digits: str = w.show(scale)
+    let .Some(back) = exec.parse_value(std.bytes.of_str(digits), typ) else { return .None }
+    if back != w { return .None }
+    .Some(move digits)
+}
+
+priv fn adbc_text_lit(d: Dialect, col: AdbcColInfo, text: str) -> Option<str> {
+    if !d.allow_text || d.only_whole { return .None }
+    if d.is_sqlite && !sqlite_text_pushable(text, col.source_name) { return .None }
+    dialect_quote_text(d, text)
+}
+
+priv fn adbc_uuid_lit(d: Dialect, raw: [u8]) -> Option<str> {
+    if !d.allow_uuid || d.only_whole { return .None }
+    if raw.len() != 16 { return .None }
+    let s: str = exec.show_bytes(.Uuid, raw)
+    .Some("'$s'")
+}
+
+/// Floor division of signed nanoseconds by 1000 to yield microsecond epoch.
+priv fn ns_to_us_floor(ns: i64) -> i64 {
+    let q: i64 = ns / 1000
+    let r: i64 = ns % 1000
+    if r < 0 { q - 1 } else { q }
+}
+
+/// Converts a timestamp constant `e` (`.Timestamp` or `.TimestampNs`, or TZ equivalents) to microsecond epoch.
+priv fn const_to_ts_us(e: exec.Ex) -> Option<(i64, bool)> {
+    match e.typ {
+        .Timestamp | .TimestampTz => {
+            if exec.is_far(e.v, exec.FAR) || e.v < ADBC_MIN_TS_US || e.v > ADBC_MAX_TS_US { return .None }
+            .Some((e.v, false))
+        }
+        .TimestampNs | .TimestampTzNs => {
+            if exec.is_far(e.v, exec.FAR) { return .None }
+            let us: i64 = ns_to_us_floor(e.v)
+            if us < ADBC_MIN_TS_US || us > ADBC_MAX_TS_US { return .None }
+            .Some((us, true))
+        }
+        _ => .None,
+    }
+}
+
+/// Emits a chunked `IN` expression (splitting by `d.max_in`, e.g. Oracle 1000).
+priv fn format_adbc_in(d: Dialect, col_ref: str, lits: Vec<str>) -> Option<str> {
+    if lits.len() == 0 { return .None }
+    if lits.len() == 1 { return .Some("($col_ref = ${lits[0]})") }
+    let limit: u64 = if d.max_in > 0 { d.max_in } else { 1000 }
+    if lits.len() <= limit {
+        return .Some("($col_ref IN (${std.text.join(lits, ", ")}))")
+    }
+    let chunks: Vec<str> = []
+    let i: u64 = 0
+    while i < lits.len() {
+        let end: u64 = std.num.min(i + limit, lits.len())
+        let slice: Vec<str> = lits[i..end].to_vec()
+        if slice.len() == 1 {
+            chunks.push("($col_ref = ${slice[0]})")
+        } else {
+            chunks.push("($col_ref IN (${std.text.join(slice, ", ")}))")
+        }
+        i = end
+    }
+    .Some("(${std.text.join(chunks, " OR ")})")
+}
+
+// ---- Predicate translation ----
+
+@derive(Copy, Eq)
+priv enum CmpOp {
+    Eq
+    NotEq
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+priv fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        .Eq => .Eq,
+        .NotEq => .NotEq,
+        .Lt => .Gt,
+        .Le => .Ge,
+        .Gt => .Lt,
+        .Ge => .Le,
+    }
+}
+
+priv fn cmp_sym(op: CmpOp) -> str {
+    match op {
+        .Eq => "=",
+        .NotEq => "<>",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+    }
+}
+
+/// Extracts `(col_id, col_info)` if `e` is a direct `Op.Col` or a lossless `DECIMAL -> DECIMAL` widening cast.
+priv fn adbc_col_of(e: exec.Ex, cols: Map<u64, AdbcColInfo>) -> Option<(u64, AdbcColInfo)> {
+    match e.op {
+        .Col => {
+            let id: u64 = e.v.to_u64()
+            let .Some(ci) = cols.lookup(id) else { return .None }
+            .Some((id, ci))
+        }
+        .Cast if e.args.len() == 1 && e.args[0].op == .Col => {
+            let id: u64 = e.args[0].v.to_u64()
+            let .Some(ci) = cols.lookup(id) else { return .None }
+            match (ci.source_typ, e.typ) {
+                (.Decimal { precision: sp, scale: ss }, .Decimal { precision: tp, scale: ts }) => {
+                    if sp <= 38 && tp <= 38 && tp >= sp && ts >= ss && (tp - ts) >= (sp - ss) {
+                        return .Some((id, ci))
+                    }
+                }
+                _ => {}
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Flattens top-level `Op.And` trees into a flat list of conjuncts.
+priv fn flatten_and(exprs: [exec.Ex], mut out: Vec<exec.Ex>) {
+    for e in exprs {
+        if e.op == .And {
+            flatten_and(e.args, mut out)
+        } else {
+            out.push(e.clone())
+        }
+    }
+}
+
+/// Records which floating-point column IDs have a finite upper bound (`< c` or `<= c`) among `conjuncts`.
+priv fn collect_float_uppers(d: Dialect, conjuncts: [exec.Ex], cols: Map<u64, AdbcColInfo>) -> Vec<u64> {
+    let uppers: Vec<u64> = []
+    if !d.allow_float || d.only_whole || d.nan_is_largest { return uppers }
+    for e in conjuncts {
+        if !(e.op is .Less | .LessEq) || e.args.len() != 2 { continue }
+        if adbc_col_of(e.args[0], cols) is .Some((id, ci)) && e.args[1].op == .Const && e.args[1].typ == .Double {
+            if !ci.converted && is_adbc_float_type(ci.source_typ) && adbc_float_lit(d, e.args[1].v) is .Some(_) {
+                if !uppers.contains(id) { uppers.push(id) }
+            }
+        }
+    }
+    uppers
+}
+
+priv fn adbc_stamp_lit(d: Dialect, t: i64, is_tz: bool) -> Option<str> {
+    if is_tz { adbc_tstz_lit(d, t) } else { adbc_ts_lit(d, t) }
+}
+
+/// Translates a timestamp comparison (`col op c`) using conservative microsecond widening.
+priv fn translate_ts_cmp(d: Dialect, col_ref: str, op: CmpOp, us: i64, from_ns: bool, is_tz: bool) -> Option<str> {
+    let lo_us: i64 = if us < 0 { us - 1 } else { us }
+    let hi_us: i64 = us + 1
+    match op {
+        .Eq => {
+            let lo: str = adbc_stamp_lit(d, lo_us, is_tz)?
+            let hi: str = adbc_stamp_lit(d, hi_us, is_tz)?
+            .Some("($col_ref >= $lo AND $col_ref < $hi)")
+        }
+        .NotEq => .None,
+        .Le => {
+            let hi: str = adbc_stamp_lit(d, hi_us, is_tz)?
+            .Some("($col_ref < $hi)")
+        }
+        .Lt => {
+            let bound: i64 = if from_ns || us < 0 { hi_us } else { us }
+            let lit: str = adbc_stamp_lit(d, bound, is_tz)?
+            .Some("($col_ref < $lit)")
+        }
+        .Ge => {
+            let lo: str = adbc_stamp_lit(d, lo_us, is_tz)?
+            .Some("($col_ref >= $lo)")
+        }
+        .Gt => {
+            let bound: i64 = if from_ns || us < 0 { lo_us } else { hi_us }
+            let lit: str = adbc_stamp_lit(d, bound, is_tz)?
+            .Some("($col_ref >= $lit)")
+        }
+    }
+}
+
+/// Translates `col op const_ex` in `d`, returning `.None` if not soundly pushable.
+priv fn translate_adbc_cmp(
+    d: Dialect,
+    id: u64,
+    col: AdbcColInfo,
+    op: CmpOp,
+    c: exec.Ex,
+    float_uppers: Vec<u64>,
+) -> Option<str> {
+    if col.converted || is_oracle_date(d, col) { return .None }
+    if c.op != .Const { return .None }
+    if d.only_whole && !is_adbc_whole_type(col.source_typ) { return .None }
+    let q: view str = col.quoted
+    let sym: str = cmp_sym(op)
+
+    // Whole numbers
+    if is_adbc_whole_type(col.source_typ) {
+        if c.typ != .Int { return .None }
+        if !int_fits_adbc_type(col.source_typ, c.v) { return .None }
+        return .Some("($q $sym ${c.v})")
+    }
+
+    // Floating-point (`DOUBLE` / `REAL`): finite ranges only; never `=` or `<>`.
+    if is_adbc_float_type(col.source_typ) {
+        if c.typ != .Double { return .None }
+        if op is .Eq | .NotEq { return .None }
+        if (op is .Gt | .Ge) && !d.nan_is_largest && !float_uppers.contains(id) {
+            return .None
+        }
+        let lit: str = adbc_float_lit(d, c.v)?
+        return .Some("($q $sym $lit)")
+    }
+
+    // Exact decimal (`DECIMAL(p, s)`, p <= 38)
+    if col.source_typ is .Decimal { precision, .. } && precision <= 38 {
+        if !(c.typ is .Decimal { .. }) { return .None }
+        let lit: str = adbc_decimal_lit(d, c.typ, c.value())?
+        return .Some("($q $sym $lit)")
+    }
+
+    // Date (finite 0001..9999)
+    if col.source_typ == .Date {
+        if c.typ != .Date { return .None }
+        let lit: str = adbc_date_lit(d, c.v)?
+        return .Some("($q $sym $lit)")
+    }
+
+    // Timestamps (without time zone)
+    if is_adbc_ts_type(col.source_typ) {
+        if !(c.typ is .Timestamp | .TimestampNs) { return .None }
+        let (us, from_ns) = const_to_ts_us(c)?
+        return translate_ts_cmp(d, q, op, us, from_ns, false)
+    }
+
+    // Timestamps with time zone
+    if is_adbc_tstz_type(col.source_typ) {
+        if !(c.typ is .TimestampTz | .TimestampTzNs) { return .None }
+        let (us, from_ns) = const_to_ts_us(c)?
+        return translate_ts_cmp(d, q, op, us, from_ns, true)
+    }
+
+    // Text: `=` only (never `<`, `<=`, `>`, `>=`, `<>`, never collated)
+    if col.source_typ == .Text {
+        if op != .Eq || c.typ != .Text { return .None }
+        let lit: str = adbc_text_lit(d, col, c.s)?
+        return .Some("($q = $lit)")
+    }
+
+    // Boolean: `=` / `<>` when allowed
+    if col.source_typ == .Bool {
+        if !d.allow_bool || !(op is .Eq | .NotEq) || c.typ != .Bool { return .None }
+        let lit: str = if c.v != 0 { "TRUE" } else { "FALSE" }
+        return .Some("($q $sym $lit)")
+    }
+
+    // UUID
+    if col.source_typ == .Uuid {
+        if !d.allow_uuid || c.typ != .Uuid { return .None }
+        let .Some(raw) = exec.parse_bytes(.Uuid, c.s) else { return .None }
+        let lit: str = adbc_uuid_lit(d, raw)?
+        return .Some("($q $sym $lit)")
+    }
+
+    .None
+}
+
+/// Translates `col IN (c1, c2, ...)` in `d`.
+priv fn translate_adbc_in(d: Dialect, col: AdbcColInfo, items: [exec.Ex]) -> Option<str> {
+    if col.converted || is_oracle_date(d, col) { return .None }
+    if d.only_whole && !is_adbc_whole_type(col.source_typ) { return .None }
+    if items.len() == 0 { return .None }
+    // Never push `IN` on floats (precision/NaN/-0.0 semantics).
+    if is_adbc_float_type(col.source_typ) { return .None }
+
+    // Timestamps: expand small lists into OR of microsecond windows.
+    if is_adbc_ts_type(col.source_typ) || is_adbc_tstz_type(col.source_typ) {
+        let is_tz: bool = is_adbc_tstz_type(col.source_typ)
+        let windows: Vec<str> = []
+        for item in items {
+            if item.op == .Null { continue }
+            if item.op != .Const { return .None }
+            if is_tz && !(item.typ is .TimestampTz | .TimestampTzNs) { return .None }
+            if !is_tz && !(item.typ is .Timestamp | .TimestampNs) { return .None }
+            let (us, from_ns) = const_to_ts_us(item)?
+            windows.push(translate_ts_cmp(d, col.quoted, .Eq, us, from_ns, is_tz)?)
+            if windows.len() > ADBC_MAX_TS_WINDOWS { return .None }
+        }
+        if windows.len() == 0 { return .None }
+        if windows.len() == 1 { return .Some(windows[0].clone()) }
+        return .Some("(${std.text.join(windows, " OR ")})")
+    }
+
+    let lits: Vec<str> = []
+    for item in items {
+        if item.op == .Null { continue }
+        if item.op != .Const { return .None }
+        if is_adbc_whole_type(col.source_typ) {
+            if item.typ != .Int || !int_fits_adbc_type(col.source_typ, item.v) { return .None }
+            lits.push("${item.v}")
+        } else if col.source_typ is .Decimal { precision, .. } && precision <= 38 {
+            if !(item.typ is .Decimal { .. }) { return .None }
+            lits.push(adbc_decimal_lit(d, item.typ, item.value())?)
+        } else if col.source_typ == .Date {
+            if item.typ != .Date { return .None }
+            lits.push(adbc_date_lit(d, item.v)?)
+        } else if col.source_typ == .Text {
+            if item.typ != .Text { return .None }
+            lits.push(adbc_text_lit(d, col, item.s)?)
+        } else if col.source_typ == .Bool {
+            if !d.allow_bool || item.typ != .Bool { return .None }
+            lits.push(if item.v != 0 { "TRUE" } else { "FALSE" })
+        } else if col.source_typ == .Uuid {
+            if !d.allow_uuid || item.typ != .Uuid { return .None }
+            let .Some(raw) = exec.parse_bytes(.Uuid, item.s) else { return .None }
+            lits.push(adbc_uuid_lit(d, raw)?)
+        } else {
+            return .None
+        }
+    }
+    if lits.len() == 0 { return .None }
+    let out: str = format_adbc_in(d, col.quoted, lits)?
+    if out.len() > MAX_SQL_LEN { return .None }
+    .Some(move out)
+}
+
+/// Translates one predicate expression `e` for ADBC pushdown, or `.None` if it must stay local-only.
+priv fn translate_adbc_expr(
+    d: Dialect,
+    e: exec.Ex,
+    cols: Map<u64, AdbcColInfo>,
+    float_uppers: Vec<u64>,
+    depth: u64,
+) -> Option<str> {
+    if depth > MAX_SQL_DEPTH { return .None }
+    match e.op {
+        .And => {
+            let flat: Vec<exec.Ex> = []
+            flatten_and(e.args, mut flat)
+            let local_uppers: Vec<u64> = collect_float_uppers(d, flat, cols)
+            for id in float_uppers { if !local_uppers.contains(id) { local_uppers.push(id) } }
+            let parts: Vec<str> = []
+            for a in flat {
+                parts.push(translate_adbc_expr(d, a, cols, local_uppers, depth + 1)?)
+            }
+            if parts.len() == 0 { return .None }
+            if parts.len() == 1 { return .Some(parts[0].clone()) }
+            .Some("(${std.text.join(parts, " AND ")})")
+        }
+        .Or => {
+            if e.args.len() == 0 { return .None }
+            let empty_uppers: Vec<u64> = []
+            let parts: Vec<str> = []
+            for a in e.args {
+                parts.push(translate_adbc_expr(d, a, cols, empty_uppers, depth + 1)?)
+            }
+            .Some("(${std.text.join(parts, " OR ")})")
+        }
+        .IsNull if e.args.len() == 1 => {
+            let .Some((_, ci)) = adbc_col_of(e.args[0], cols) else { return .None }
+            if !adbc_col_allows_null_check(d, ci) { return .None }
+            .Some("(${ci.quoted} IS NULL)")
+        }
+        .Not if e.args.len() == 1 && e.args[0].op == .IsNull && e.args[0].args.len() == 1 => {
+            let .Some((_, ci)) = adbc_col_of(e.args[0].args[0], cols) else { return .None }
+            if !adbc_col_allows_null_check(d, ci) { return .None }
+            .Some("(${ci.quoted} IS NOT NULL)")
+        }
+        .Not => .None,
+        .Eq | .NotEq | .Less | .LessEq if e.args.len() == 2 => {
+            let op: CmpOp = match e.op {
+                .Eq => .Eq,
+                .NotEq => .NotEq,
+                .Less => .Lt,
+                _ => .Le,
+            }
+            if adbc_col_of(e.args[0], cols) is .Some((id, ci)) && e.args[1].op == .Const {
+                return translate_adbc_cmp(d, id, ci, op, e.args[1], float_uppers)
+            }
+            if e.args[0].op == .Const && adbc_col_of(e.args[1], cols) is .Some((id, ci)) {
+                return translate_adbc_cmp(d, id, ci, flip_cmp(op), e.args[0], float_uppers)
+            }
+            .None
+        }
+        .In if e.args.len() >= 2 => {
+            let .Some((_, ci)) = adbc_col_of(e.args[0], cols) else { return .None }
+            translate_adbc_in(d, ci, e.args[1..e.args.len()])
+        }
+        _ => .None,
+    }
+}
+
+/// Translates as many top-level conjuncts of `filter` as possible into dialect-appropriate SQL conditions.
+/// The caller MUST ALWAYS keep the full original `filter` as a local `Plan.Filter` above the `Plan.Remote`.
+priv fn adbc_filter_to_sql(
+    d: Dialect,
+    rt: RemoteTable,
+    am: AdbcTableMeta,
+    id_to_field: [(u64, u64)],
+    filter: [exec.Ex],
+) -> Vec<str> {
+    if filter.len() == 0 { return [] }
+    let cols: Map<u64, AdbcColInfo> = Map.new()
+    for (id, fidx) in id_to_field {
+        if fidx >= rt.types.len() || fidx >= am.col_names.len() { continue }
+        let .Some(quoted) = dialect_quote_ident(d, am.col_names[fidx]) else { continue }
+        let conv: bool = (fidx < am.converted.len() && am.converted[fidx]) || (fidx < am.read_casts.len() && am.read_casts[fidx].len() > 0)
+        let src: str = if fidx < am.source_types.len() { am.source_types[fidx].clone() } else { "" }
+        cols.insert(id, AdbcColInfo { quoted: move quoted, source_typ: rt.types[fidx], converted: conv, source_name: move src })
+    }
+    let flat: Vec<exec.Ex> = []
+    flatten_and(filter, mut flat)
+    let uppers: Vec<u64> = collect_float_uppers(d, flat, cols)
+    let out: Vec<str> = []
+    let total_len: u64 = 0
+    for cond in flat {
+        if translate_adbc_expr(d, cond, cols, uppers, 0) is .Some(s) {
+            if total_len + s.len() + 5 <= MAX_SQL_LEN {
+                total_len += s.len() + 5
+                out.push(move s)
+            }
+        }
+    }
+    out
+}
+
+// ---- Dynamic join-key pushdown for ADBC ----
+
+/// Formats an `IN (...)` list (chunked by `d.max_in`) or falls back to `BETWEEN lo AND hi` for ordered
+/// non-text types if the list exceeds `MAX_REMOTE_KEY_SQL`.
+priv fn adbc_in_or_range(d: Dialect, col_ref: str, lits: Vec<str>, lo_sql: str, hi_sql: str, allow_range: bool) -> Option<str> {
+    if lits.len() == 0 { return .None }
+    let total: u64 = 0
+    for s in lits { total += s.len() + 2 }
+    if total > MAX_REMOTE_KEY_SQL {
+        if allow_range { return .Some("($col_ref BETWEEN $lo_sql AND $hi_sql)") }
+        return .None
+    }
+    let out: str = format_adbc_in(d, col_ref, lits)?
+    if out.len() > MAX_REMOTE_KEY_SQL {
+        if allow_range { return .Some("($col_ref BETWEEN $lo_sql AND $hi_sql)") }
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Builds dynamic join-key predicates for an ADBC `Plan.Remote` using the exact same dialect/type rules
+/// as static predicate pushdown (never on `adbc_query`, never on `LIMIT`, never on converted/float/collated
+/// columns, never `BETWEEN` on text, always microsecond-widened ranges for timestamps).
+/// Returns `(short_circuit_empty, conds, keys_count)`.
+priv fn build_adbc_key_conds(r: Runner, ids: Vec<u64>, meta: AdbcRemoteMeta, ks: Vec<Keys>) -> (bool, Vec<str>, u64) needs { std.sys.Fs } fails { exec.Error } {
+    if ks.len() == 0 || meta.is_raw || meta.limit is .Some(_) { return (false, [], 0) }
+    let d: Dialect = dialect_for_vendor(meta.vendor)
+    let conds: Vec<str> = []
+    let total_keys: u64 = 0
+    for k in ks {
+        let pos_opt: Option<u64> = (try ids.index_of(k.id)).ok()
+        let .Some(pos) = pos_opt else { continue }
+        if pos >= meta.col_exprs.len() || pos >= meta.col_types.len() { continue }
+        let conv: bool = pos < meta.converted.len() && meta.converted[pos]
+        let src_name: str = if pos < meta.source_types.len() { meta.source_types[pos].clone() } else { "" }
+        let src_typ: exec.Type = meta.col_types[pos]
+        let col_info = AdbcColInfo { quoted: meta.col_exprs[pos].clone(), source_typ: src_typ, converted: conv, source_name: move src_name }
+        if conv || is_oracle_date(d, col_info) { continue }
+        if d.only_whole && !is_adbc_whole_type(src_typ) { continue }
+        let col_typ: exec.Type = r.columns[k.id].typ
+        if col_typ is .Double | .Single | .Collated(_) | .Nested(_) | .Null { continue }
+        if is_adbc_float_type(src_typ) { continue }
+        let col_ref: view str = meta.col_exprs[pos]
+
+        if k.origin is .Some((bt, bc)) {
+            if bc >= r.columns.len() || r.columns[bc].typ != col_typ { continue }
+            let .Some(btype) = (try r.ctx.type_of(bt, bc)).ok() else { continue }
+            if btype != col_typ { continue }
+            match r.ctx.collect_join_keys(bt, bc, MAX_REMOTE_IN_KEYS)? {
+                .Unsupported => {}
+                .Empty => return (true, [], 0),
+                .Ints(vals) => {
+                    if is_adbc_whole_type(src_typ) {
+                        let lits: Vec<str> = []
+                        let ok: bool = for v in vals {
+                            if int_fits_adbc_type(src_typ, v) { lits.push("$v") } else { break false }
+                        } else { true }
+                        if ok && lits.len() > 0 {
+                            if adbc_in_or_range(d, col_ref, lits, lits[0], lits[lits.len() - 1], true) is .Some(c) {
+                                conds.push(move c)
+                                total_keys += vals.len()
+                            }
+                        }
+                    } else if src_typ == .Date {
+                        let lits: Vec<str> = []
+                        let ok: bool = for v in vals {
+                            if adbc_date_lit(d, v) is .Some(s) { lits.push(move s) } else { break false }
+                        } else { true }
+                        if ok && lits.len() > 0 {
+                            if adbc_in_or_range(d, col_ref, lits, lits[0], lits[lits.len() - 1], true) is .Some(c) {
+                                conds.push(move c)
+                                total_keys += vals.len()
+                            }
+                        }
+                    } else if src_typ == .Bool && d.allow_bool {
+                        let lits: Vec<str> = [if v != 0 { "TRUE" } else { "FALSE" } for v in vals]
+                        if lits.len() > 0 {
+                            if format_adbc_in(d, col_ref, lits) is .Some(c) {
+                                conds.push(move c)
+                                total_keys += vals.len()
+                            }
+                        }
+                    } else if is_adbc_ts_type(src_typ) || is_adbc_tstz_type(src_typ) {
+                        let is_tz: bool = is_adbc_tstz_type(src_typ)
+                        let from_ns: bool = col_typ is .TimestampNs | .TimestampTzNs
+                        if vals.len() > 0 && vals.len() <= ADBC_MAX_TS_WINDOWS {
+                            let wins: Vec<str> = []
+                            let ok: bool = for v in vals {
+                                let ex = exec.Ex { op: .Const, typ: col_typ, v: v }
+                                let .Some((us, fn_flag)) = const_to_ts_us(ex) else { break false }
+                                let .Some(w) = translate_ts_cmp(d, col_ref, .Eq, us, fn_flag, is_tz) else { break false }
+                                wins.push(move w)
+                            } else { true }
+                            if ok && wins.len() > 0 {
+                                conds.push(if wins.len() == 1 { wins[0].clone() } else { "(${std.text.join(wins, " OR ")})" })
+                                total_keys += vals.len()
+                            }
+                        } else if vals.len() > ADBC_MAX_TS_WINDOWS {
+                            let lo_ex = exec.Ex { op: .Const, typ: col_typ, v: vals[0] }
+                            let hi_ex = exec.Ex { op: .Const, typ: col_typ, v: vals[vals.len() - 1] }
+                            match (const_to_ts_us(lo_ex), const_to_ts_us(hi_ex)) {
+                                (.Some((lo_us, _)), .Some((hi_us, _))) => {
+                                    let lo_l: Option<str> = if is_tz { adbc_tstz_lit(d, if lo_us < 0 { lo_us - 1 } else { lo_us }) } else { adbc_ts_lit(d, if lo_us < 0 { lo_us - 1 } else { lo_us }) }
+                                    let hi_l: Option<str> = if is_tz { adbc_tstz_lit(d, hi_us + 1) } else { adbc_ts_lit(d, hi_us + 1) }
+                                    match (lo_l, hi_l) {
+                                        (.Some(ls), .Some(hs)) => {
+                                            conds.push("($col_ref >= $ls AND $col_ref < $hs)")
+                                            total_keys += vals.len()
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = from_ns
+                    }
+                }
+                .IntRange { lo, hi, count } => {
+                    if is_adbc_whole_type(src_typ) {
+                        if int_fits_adbc_type(src_typ, lo) && int_fits_adbc_type(src_typ, hi) {
+                            conds.push("($col_ref BETWEEN $lo AND $hi)")
+                            total_keys += count
+                        }
+                    } else if src_typ == .Date {
+                        match (adbc_date_lit(d, lo), adbc_date_lit(d, hi)) {
+                            (.Some(ls), .Some(hs)) => {
+                                conds.push("($col_ref BETWEEN $ls AND $hs)")
+                                total_keys += count
+                            }
+                            _ => {}
+                        }
+                    } else if is_adbc_ts_type(src_typ) || is_adbc_tstz_type(src_typ) {
+                        let is_tz: bool = is_adbc_tstz_type(src_typ)
+                        let lo_ex = exec.Ex { op: .Const, typ: col_typ, v: lo }
+                        let hi_ex = exec.Ex { op: .Const, typ: col_typ, v: hi }
+                        match (const_to_ts_us(lo_ex), const_to_ts_us(hi_ex)) {
+                            (.Some((lo_us, _)), .Some((hi_us, _))) => {
+                                let lo_l: Option<str> = if is_tz { adbc_tstz_lit(d, if lo_us < 0 { lo_us - 1 } else { lo_us }) } else { adbc_ts_lit(d, if lo_us < 0 { lo_us - 1 } else { lo_us }) }
+                                let hi_l: Option<str> = if is_tz { adbc_tstz_lit(d, hi_us + 1) } else { adbc_ts_lit(d, hi_us + 1) }
+                                match (lo_l, hi_l) {
+                                    (.Some(ls), .Some(hs)) => {
+                                        conds.push("($col_ref >= $ls AND $col_ref < $hs)")
+                                        total_keys += count
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .Wides(vals) => {
+                    if src_typ is .Decimal { precision, .. } && precision <= 38 && col_typ is .Decimal { .. } {
+                        let lits: Vec<str> = []
+                        let ok: bool = for w in vals {
+                            if adbc_decimal_lit(d, col_typ, w) is .Some(s) { lits.push(move s) } else { break false }
+                        } else { true }
+                        if ok && lits.len() > 0 {
+                            if adbc_in_or_range(d, col_ref, lits, lits[0], lits[lits.len() - 1], true) is .Some(c) {
+                                conds.push(move c)
+                                total_keys += vals.len()
+                            }
+                        }
+                    }
+                }
+                .WideRange { lo, hi, count } => {
+                    if src_typ is .Decimal { precision, .. } && precision <= 38 && col_typ is .Decimal { .. } {
+                        match (adbc_decimal_lit(d, col_typ, lo), adbc_decimal_lit(d, col_typ, hi)) {
+                            (.Some(ls), .Some(hs)) => {
+                                conds.push("($col_ref BETWEEN $ls AND $hs)")
+                                total_keys += count
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .Bytes(vals) => {
+                    if src_typ == .Text {
+                        let lits: Vec<str> = []
+                        let ok: bool = for b in vals {
+                            if !std.bytes.is_valid_utf8(b) { break false }
+                            let s: str = std.text.from_utf8_lossy(b)
+                            if adbc_text_lit(d, col_info, s) is .Some(q) { lits.push(move q) } else { break false }
+                        } else { true }
+                        // Never fall back to BETWEEN for TEXT (collations differ across databases).
+                        if ok && lits.len() > 0 {
+                            if adbc_in_or_range(d, col_ref, lits, "", "", false) is .Some(c) {
+                                conds.push(move c)
+                                total_keys += vals.len()
+                            }
+                        }
+                    } else if src_typ == .Uuid && d.allow_uuid {
+                        let lits: Vec<str> = []
+                        let ok: bool = for b in vals {
+                            if adbc_uuid_lit(d, b) is .Some(q) { lits.push(move q) } else { break false }
+                        } else { true }
+                        if ok && lits.len() > 0 {
+                            if adbc_in_or_range(d, col_ref, lits, lits[0], lits[lits.len() - 1], true) is .Some(c) {
+                                conds.push(move c)
+                                total_keys += vals.len()
+                            }
+                        }
+                    }
+                }
+                .BytesRange { lo, hi, count } => {
+                    // Never push BytesRange on TEXT (collation order differs); UUID only.
+                    if src_typ == .Uuid && d.allow_uuid {
+                        match (adbc_uuid_lit(d, lo), adbc_uuid_lit(d, hi)) {
+                            (.Some(ls), .Some(hs)) => {
+                                conds.push("($col_ref BETWEEN $ls AND $hs)")
+                                total_keys += count
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if is_adbc_whole_type(src_typ) && is_whole(col_typ) && !can_be_wide(col_typ) && (k.lo != std.i64.MIN || k.hi != std.i64.MAX) {
+            if k.lo > k.hi { return (true, [], 0) }
+            if k.lo != std.i64.MIN && k.hi != std.i64.MAX {
+                if int_fits_adbc_type(src_typ, k.lo) && int_fits_adbc_type(src_typ, k.hi) {
+                    conds.push("($col_ref BETWEEN ${k.lo} AND ${k.hi})")
+                    total_keys += 1
+                }
+            } else if k.lo != std.i64.MIN {
+                if int_fits_adbc_type(src_typ, k.lo) {
+                    conds.push("($col_ref >= ${k.lo})")
+                    total_keys += 1
+                }
+            } else if k.hi != std.i64.MAX {
+                if int_fits_adbc_type(src_typ, k.hi) {
+                    conds.push("($col_ref <= ${k.hi})")
+                    total_keys += 1
+                }
+            }
+        }
+    }
+    (false, move conds, total_keys)
+}

@@ -4,7 +4,7 @@ The [release workflow](../.github/workflows/release.yml) is started by hand. It 
 
 1. Set the version in `pkg/version/version.blood`, on main or on a branch for the release. A published version is never replaced. Afterwards main gets the next one with `-dev0` after it, such as `0.5.0-dev0`, which can't be published.
 2. Try it without publishing: `gh workflow run release.yml -R nicosuave/iceblood`, or **Run workflow** on the Actions page. The files are in the run's `release-*` artifacts.
-3. Publish: `gh workflow run release.yml -R nicosuave/iceblood -f publish=true`. Add `-f commit=SHA` in both to release that commit, of main or of a branch with fixes for a release, rather than the newest of main. This tags the commit as `vVERSION` and creates the release with [these notes](notes.md).
+3. Publish: `gh workflow run release.yml -R nicosuave/iceblood -f publish=true`. Add `-f commit=SHA` in both to release that commit, of main or of a branch with fixes for a release, rather than the newest of main. This tags the commit as `vVERSION` and creates the release with [these notes](notes.md). It builds everything again, about an hour. To publish the very files that were tested, push the commit to a `claude/` branch with `[wheels] [wasm]` in its message and add `-f run=RUN`, the number of its successful [release builds](../.github/workflows/wheels.yml) run.
 4. Sign, notarize and publish the notebook's Mac app of that run, see below.
 5. PyPI and npm take their packages from the same run. With their [trusted publishers](#pypi-and-npm-without-tokens) set up, add `-f packages=true` in step 3. By hand: see [python/RELEASE.md](../python/RELEASE.md) and [node/RELEASE.md](../node/RELEASE.md).
 
@@ -29,7 +29,7 @@ With `packages=true` the workflow uploads the wheels and npm packages itself. Py
    done
    ```
 
-Each release then waits on its page under Actions until the reviewer presses **Review deployments** and approves it.
+Each release then waits on its page under Actions until the reviewer presses **Review deployments** and approves it. If an upload fails, **Re-run failed jobs** passes over what is already there.
 
 ## The notebook's Mac app
 
@@ -58,7 +58,7 @@ Set `BLOOD_NO_RELR=1` on Linux: by default Blood packs relocations, and glibc be
 ```sh
 export BLOOD_NO_RELR=1
 pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
-pkg/version/stamp.sh blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so
+pkg/version/stamp.sh packaging/driver.sh libadbc_driver_iceblood.so --release
 packaging/archive.sh ./iceblood ./libadbc_driver_iceblood.so linux-x86_64    # dist/iceblood-VERSION-linux-x86_64.tar.gz
 packaging/linux.sh ./iceblood ./libadbc_driver_iceblood.so                   # dist/*.deb and dist/*.rpm
 packaging/check.sh dist                                                      # installs them in Docker containers

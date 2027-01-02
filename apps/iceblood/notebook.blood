@@ -28,71 +28,99 @@ priv struct WindowRequest {
     priv bytes: u64,
 }
 
+/// The most queries that run at once. Each more one shares the same cores, memory and connections.
+priv const MOST_LANES: u64 = 4
+
+/// What all lanes work with.
+priv struct Window {
+    priv stop: Interrupts,
+    /// Only one of those that answer may write at a time.
+    priv line: std.sync.Mutex<()>,
+    priv results: std.sync.Mutex<desk.Desk>,
+    priv names: std.sync.Mutex<desk.Suggester>,
+    /// The session of the first lane as it is now.
+    priv now: std.sync.Mutex<Model>,
+    /// How many asks each lane has.
+    priv busy: Vec<std.sync.Atomic<u64>>,
+    /// How many have been given a query and don't have the session for it yet.
+    priv starting: std.sync.Atomic<u64>,
+    priv lost: std.sync.WaitFlag,
+}
+
+/// What the other lanes make their sessions of.
+priv struct Model {
+    priv lake: Option<engine.Lake> = .None,
+    /// Whether there can't be another one in its state. Then `lake` is how it was when there could.
+    priv alone: bool = true,
+    /// Goes up with each change of the session, and with each new pool.
+    priv version: u64 = 0,
+    priv pool: u64 = 0,
+    priv caches: Vec<objstore.Caches>,
+}
+
+/// The session and the pool of a lane other than the first.
+priv struct Lane {
+    priv lake: engine.Lake,
+    priv pool: objstore.Pool,
+    priv version: u64,
+    priv of_pool: u64,
+}
+
 /// Answers the window until it closes standard input.
+///
+/// The first lane has the session, and answers all asks in their order. Queries that change nothing in it go to whichever lane has nothing to
+/// do, and to the first last, so that what changes the session needn't wait for them. Each sees the session as it was when the window asked. The window
+/// doesn't ask for what has to wait for a run that isn't over.
 priv fn answer_window(a: Args, out: Option<view otlp.Exporter>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
     fails { engine.Error, objstore.StoreError, std.sys.IoError }
 {
     std.sys.Process.ignore_sigpipe()
-    let lake: engine.Lake = engine.Lake.start(a.start)?
-    defer lake.close()
-    let pool: objstore.Pool = open_pool(a, lake.grants())?
-    defer pool.close()
-    let names = desk.Suggester.new(false)
-    // Only one of the two that answer may write at a time.
-    let line: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
-    defer { let _ = line.into_inner() }
-    say(line, .Ready { version: version.text(), place: std.text.join(lake.whereabouts(), "."), loud: engine.words().loud.clone() })?
+    let lanes: u64 = std.num.clamp(a.opt.workers, 1, MOST_LANES)
+    // One for all lanes, since those beside the first have no environment to read it from.
     let watch: Watch = watcher(a)
     watch.shown.timer = false
+    let lake: engine.Lake = engine.Lake.start(a.start)?
+    defer lake.close()
+    let cfg: objstore.StoreConfig = store_config(a)?
+    let pool: objstore.Pool = open_pool(a, lake.grants())?
+    defer pool.close()
+    let w = Window {
+        stop: interrupts(lanes), line: std.sync.Mutex.new<()>(()), results: std.sync.Mutex.new<desk.Desk>(desk.Desk.new()), names: std.sync.Mutex.new<desk.Suggester>(desk.Suggester.new(false)),
+        now: std.sync.Mutex.new<Model>(Model { caches: Vec.new_linear<objstore.Caches>() }), busy: Vec.new_linear<std.sync.Atomic<u64>>(), starting: std.sync.Atomic.new(0u64), lost: std.sync.WaitFlag.new(),
+    }
+    for _ in 0..lanes { w.busy.push_linear(std.sync.Atomic.new(0u64)) }
+    defer close_window(move w)
+    w.show_session(lake, pool, true)
+    say(w.line, .Ready { version: version.text(), place: std.text.join(lake.whereabouts(), "."), loud: engine.words().loud.clone(), lanes: lanes })?
     let asks: std.sync.Channel<WindowRequest> = std.sync.Channel.unbounded<WindowRequest>()
     defer asks.release()
+    let first: std.sync.Channel<WindowRequest> = std.sync.Channel.unbounded<WindowRequest>()
+    defer first.release()
+    let others: Vec<std.sync.Channel<WindowRequest>> = Vec.new_linear<std.sync.Channel<WindowRequest>>()
+    for _ in 1..lanes { others.push_linear(std.sync.Channel.unbounded<WindowRequest>()) }
+    defer others.drain_with(|move c: std.sync.Channel<WindowRequest>| { c.release() })
     let blocks: std.sync.Channel<WindowRequest> = std.sync.Channel.unbounded<WindowRequest>()
     defer blocks.release()
-    let results: std.sync.Mutex<desk.Desk> = std.sync.Mutex.new<desk.Desk>(desk.Desk.new())
-    defer {
-        let last: desk.Desk = results.into_inner()
-        last.close()
-    }
-    let stop: Interrupts = interrupts()
-    defer close_interrupts(move stop)
+    let wrote: Result<(), std.sys.IoError> = .Ok(())
     scope {
-        let ear: std.tasks.Task<(), std.tasks.NoError> = fork { listen(asks, blocks, stop) }
+        let ear: std.tasks.Task<(), std.tasks.NoError> = fork { listen(asks, blocks, w.stop) }
         defer ear.join_ok()
-        let lost = std.sync.WaitFlag.new()
         let hand: std.tasks.Task<(), std.tasks.NoError> = fork {
-            if (try send_blocks(blocks, asks, results, line, stop)).is_err() {
-                lost.notify_all()
-                disconnected(stop)
-                asks.close()
-            }
+            if (try send_blocks(blocks, asks, w.results, w.line, w.stop)).is_err() { w.lose(asks) }
         }
-        let wrote: Result<(), std.sys.IoError> = try {
-            while (try asks.recv()).ok() is .Some(request) {
-                let WindowRequest { ask, bytes } = move request
-                received(stop, bytes)
-                if lost.is_set() || stop.bad_input.is_set() { break }
-                defer { if request_id(ask) is .Some(id) { finish_request(stop, id) } }
-                match ask {
-                    .Run { id, text } => {
-                        let forget: bool = run_cell(a, id, text, stop, results, line, mut lake, mut pool, out, mut watch)?
-                        if forget { names.forget() }
-                    }
-                    .Stop { .. } => {}
-                    .Look { path } => say(line, desk.look(path, mut lake, pool))?,
-                    .Columns { path } => say(line, desk.columns(path, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
-                    .Define { path } => say(line, desk.define(path, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
-                    .Suggest { id, text, at } => say(line, names.suggest(id, text, at, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
-                    .Forget { results: ids } => results.with(|mut d: desk.Desk| { d.forget(ids) }),
-                    _ => about_result(a, ask, stop, results, line, mut lake, pool)?,
-                }
-            }
-        }
+        let guide: std.tasks.Task<(), std.tasks.NoError> = fork { hand_out(asks, first, others, w) }
+        let beside: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for k in 1..lanes { beside.push_linear(fork { provide { std.sys.Env.Empty } { if (try work_beside(a, cfg, k, others[k - 1], w, out, watch)).is_err() { w.lose(asks) } } }) }
+        wrote = try work_first(a, first, w, mut lake, mut pool, out, watch)
+        if wrote.is_err() { w.lose(asks) }
         blocks.close()
         hand.join_ok()
-        if wrote.is_err() || lost.is_set() {
+        guide.join_ok()
+        beside.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { t.join_ok() })
+        if w.lost.is_set() {
             // The input reader can still be blocked when stdout is gone. Clean up before exiting this subprocess.
-            results.with(|mut d: desk.Desk| {
+            w.results.with(|mut d: desk.Desk| {
                 let last: desk.Desk = std.mem.replace(mut d, desk.Desk.new())
                 last.close()
             })
@@ -102,7 +130,157 @@ priv fn answer_window(a: Args, out: Option<view otlp.Exporter>) -> u8
         }
     }
     let _ = lake.leave(pool)
-    if stop.bad_input.is_set() { 1 } else { 0 }
+    if w.stop.bad_input.is_set() { 1 } else { 0 }
+}
+
+priv fn close_window(move w: Window) needs { std.sys.Fs, std.tasks.Tasks } {
+    let Window { stop, line, results, names, now, busy, starting: _, lost } = move w
+    close_interrupts(move stop)
+    let _ = line.into_inner()
+    let last: desk.Desk = results.into_inner()
+    last.close()
+    let _ = names.into_inner()
+    let Model { caches, .. } = now.into_inner()
+    caches.drain_with(|move c: objstore.Caches| { c.close() })
+    busy.drain_with(|move _: std.sync.Atomic<u64>| {})
+    lost.close()
+}
+
+/// Nobody reads what is said any more.
+priv fn Window.lose(w: Window, asks: std.sync.Channel<WindowRequest>) {
+    w.lost.notify_all()
+    disconnected(w.stop)
+    asks.close()
+}
+
+/// Has the other lanes go by what `lake` is now, and by `pool` if that is a new one.
+priv fn Window.show_session(w: Window, lake: engine.Lake, pool: objstore.Pool, renewed: bool) needs { std.sys.Fs } {
+    if w.busy.len() == 1 { return }
+    w.now.with(|mut m: Model| {
+        let twin: Option<engine.Lake> = lake.twin()
+        m.alone = twin is .None
+        if twin is .Some(_) { m.lake = move twin; m.version += 1 }
+        if !renewed { return }
+        m.pool += 1
+        let old: Vec<objstore.Caches> = std.mem.replace(mut m.caches, Vec.new_linear<objstore.Caches>())
+        old.drain_with(|move c: objstore.Caches| { c.close() })
+        m.caches.push_linear(pool.caches())
+    })
+}
+
+/// How many lanes have something to do.
+priv fn Window.at_work(w: Window) -> u64 {
+    let n: u64 = 0
+    for k in 0..w.busy.len() { if w.busy[k].load(.Acquire) > 0 { n += 1 } }
+    n
+}
+
+/// How long to leave lanes that are taking over the session.
+priv const STARTING_NS: u64 = 100_000
+
+/// Gives each ask to a lane.
+priv fn hand_out(asks: std.sync.Channel<WindowRequest>, first: std.sync.Channel<WindowRequest>, others: Vec<std.sync.Channel<WindowRequest>>, w: Window) needs { std.sys.Clock } {
+    // A channel closes with its last sink.
+    let into: Vec<std.sync.Sink<WindowRequest>> = Vec.new_linear<std.sync.Sink<WindowRequest>>()
+    into.push_linear(first.sink())
+    for c in others { into.push_linear(c.sink()) }
+    while (try asks.recv()).ok() is .Some(request) {
+        let to: u64 = 0
+        if request.ask is .Run { effect, .. } && effect == .Reads && w.now.with(|mut m: Model| -> bool { !m.alone }) {
+            for k in 1..w.busy.len() { if w.busy[k].load(.Acquire) == 0 { to = k; break } }
+        }
+        if to > 0 { let _ = w.starting.fetch_add(1, .AcqRel) } else if request.ask is .Run { effect, .. } && effect != .Reads {
+            while w.starting.load(.Acquire) > 0 && !w.lost.is_set() && !w.stop.bad_input.is_set() { std.sys.Clock.sleep(std.time.nanos(STARTING_NS)) }
+        }
+        let _ = w.busy[to].fetch_add(1, .AcqRel)
+        let _ = into[to].send(move request)
+    }
+    into.drain_with(|move s: std.sync.Sink<WindowRequest>| { s.release() })
+    first.close()
+    for c in others { c.close() }
+}
+
+/// Answers what the first lane is given.
+priv fn work_first(a: Args, asks: std.sync.Channel<WindowRequest>, w: Window, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, watch: Watch)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } fails { std.sys.IoError }
+{
+    while (try asks.recv()).ok() is .Some(request) {
+        let WindowRequest { ask, bytes } = move request
+        received(w.stop, bytes)
+        if w.lost.is_set() || w.stop.bad_input.is_set() { break }
+        defer { if request_id(ask) is .Some(id) { finish_request(w.stop, id) } }
+        let (line, limits): (view std.sync.Mutex<()>, engine.Limits) = (w.line, engine.Limits { scan: a.opt, dir: a.temp.clone() })
+        match ask {
+            // That says itself when it is over.
+            .Run { id, text, effect } => { run_cell(a, id, text, effect, 0, w, mut lake, mut pool, out, watch)?; continue }
+            .Stop { .. } => {}
+            .Look { path } => say(line, desk.look(path, mut lake, pool))?,
+            .Columns { path } => say(line, desk.columns(path, mut lake, pool, limits))?,
+            .Define { path } => say(line, desk.define(path, mut lake, pool, limits))?,
+            .Suggest { id, text, at } => say(line, w.names.with(|mut names: desk.Suggester| -> notebook.Reply { names.suggest(id, text, at, mut lake, pool, limits) }))?,
+            .Forget { results: ids } => w.results.with(|mut d: desk.Desk| { d.forget(ids) }),
+            _ => about_result(a, ask, w, mut lake, pool)?,
+        }
+        let _ = w.busy[0].fetch_sub(1, .AcqRel)
+    }
+}
+
+/// Runs the queries that lane `k` is given. None of them reads the environment, whose C functions aren't for several threads.
+priv fn work_beside(a: Args, cfg: objstore.StoreConfig, k: u64, asks: std.sync.Channel<WindowRequest>, w: Window, out: Option<view otlp.Exporter>, watch: Watch)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } fails { std.sys.IoError }
+{
+    // One or none.
+    let at: Vec<Lane> = Vec.new_linear<Lane>()
+    defer at.drain_with(|move l: Lane| { l.close() })
+    while (try asks.recv()).ok() is .Some(request) {
+        let WindowRequest { ask, bytes } = move request
+        received(w.stop, bytes)
+        if w.lost.is_set() || w.stop.bad_input.is_set() { break }
+        let .Run { id, text, effect } = ask else { continue }
+        defer finish_request(w.stop, id)
+        let ready: Result<(), objstore.StoreError> = try prepare_lane(cfg, a.opt.workers, w, mut at)
+        let _ = w.starting.fetch_sub(1, .AcqRel)
+        if ready is .Err(e) {
+            let _ = w.busy[k].fetch_sub(1, .AcqRel)
+            say(w.line, .Failed { id: id, line: 0, column: 0, what: engine.reason(store_error(e)), us: 0 })?
+            continue
+        }
+        let .Some(l) = at.try_pop() else { continue }
+        let Lane { lake, pool, version, of_pool } = move l
+        let said: Result<(), std.sys.IoError> = try run_cell(a, id, text, effect, k, w, mut lake, mut pool, out, watch)
+        at.push_linear(Lane { lake: move lake, pool: move pool, version: version, of_pool: of_pool })
+        said?
+    }
+}
+
+priv fn Lane.close(move l: Lane) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Lane { lake, pool, .. } = move l
+    lake.end_twin()
+    pool.close()
+}
+
+/// Brings the session and the pool in `at` to where those of the first lane are.
+priv fn prepare_lane(cfg: objstore.StoreConfig, workers: u64, w: Window, mut at: Vec<Lane>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { objstore.StoreError } {
+    let (version, of_pool): (u64, u64) = w.now.with(|mut m: Model| -> (u64, u64) { (m.version, m.pool) })
+    if at.len() > 0 && at[0].version == version { return }
+    if at.len() > 0 && at[0].of_pool != of_pool { if at.try_pop() is .Some(l) { l.close() } }
+    let made: Result<(), objstore.StoreError> = w.now.with(|mut m: Model| -> Result<(), objstore.StoreError> { try follow(cfg, workers, m, mut at) })
+    made?
+}
+
+priv fn follow(cfg: objstore.StoreConfig, workers: u64, m: Model, mut at: Vec<Lane>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { objstore.StoreError } {
+    let .Some(model) = m.lake else { return }
+    let .Some(lake) = model.twin() else { return }
+    if at.len() > 0 {
+        let old: engine.Lake = std.mem.replace(mut at[0].lake, move lake)
+        old.end_twin()
+        at[0].version = m.version
+        return
+    }
+    let own: objstore.StoreConfig = cfg.clone()
+    own.others.append_cloned(lake.grants())
+    let pool: objstore.Pool = objstore.Pool.beside(own, workers, m.caches[0])?
+    at.push_linear(Lane { lake: move lake, pool: move pool, version: m.version, of_pool: m.pool })
 }
 
 priv fn say(line: view std.sync.Mutex<()>, r: notebook.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } { say_with(line, r, std.bytes.Bytes.new())? }
@@ -190,14 +368,14 @@ priv fn request_id(ask: notebook.Ask) -> Option<u64> {
 priv const REPORT_NS: u64 = 200_000_000
 
 /// Stops `pool` when the window says so, or is gone, before `done`. Until then it reports how far the run is, if anyone asked.
-priv fn attend(id: u64, stop: Interrupts, done: std.sync.WaitFlag, pool: objstore.Pool, line: Option<view std.sync.Mutex<()>>) needs { std.sys.Stdio } {
+priv fn attend(id: u64, lane: u64, stop: Interrupts, done: std.sync.WaitFlag, pool: objstore.Pool, line: Option<view std.sync.Mutex<()>>) needs { std.sys.Stdio } {
     let told: u64 = 0
     while !done.is_set() {
         if interrupted(stop, id) {
             pool.stop()
             return
         }
-        if !(stop.changes.recv_timeout(REPORT_NS) is .Err(.Timeout)) { continue }
+        if !(stop.changes[lane].recv_timeout(REPORT_NS) is .Err(.Timeout)) { continue }
         let ppm: u64 = pool.progress.ppm() ?? 0
         if line is .Some(l) && ppm != told {
             told = ppm
@@ -207,11 +385,13 @@ priv fn attend(id: u64, stop: Interrupts, done: std.sync.WaitFlag, pool: objstor
     }
 }
 
-/// Runs the statements of a cell, whose result is that of the last one with any. Returns whether names may have changed.
-priv fn run_cell(a: Args, id: u64, text: str, stop: Interrupts, results: view std.sync.Mutex<desk.Desk>, tell: view std.sync.Mutex<()>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> bool
+/// Runs the statements of a cell in lane `k`, whose result is that of the last one with any.
+priv fn run_cell(a: Args, id: u64, text: str, effect: notebook.Effect, k: u64, w: Window, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, watch: Watch)
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } fails { std.sys.IoError }
 {
     let t0: u64 = std.sys.Clock.now()
+    let (stop, results, renewed): (view Interrupts, view std.sync.Mutex<desk.Desk>, bool) = (w.stop, w.results, false)
+    pool.among(w.at_work())
     let last = desk.Sent { table: notebook.Table {}, rows: std.bytes.Bytes.new() }
     let at: u64 = sql.script_start(text, 0)
     let wrong: Option<(u64, u64, str)> = try {
@@ -219,7 +399,7 @@ priv fn run_cell(a: Args, id: u64, text: str, stop: Interrupts, results: view st
             let end: u64 = sql.statement_end(text, at)
             let one: str = text[at..end].clone()
             if interrupted(stop, id) || pool.was_cancelled() { fail engine.Error.Scan { error: .Cancelled } }
-            if one != ";" && run_piece(a, id, one, stop, results, tell, mut lake, mut pool, out, mut watch)? is .Some(t) {
+            if one != ";" && run_piece(a, id, one, k, w, mut lake, mut pool, out, watch, mut renewed)? is .Some(t) {
                 if last.table.result > 0 { results.with(|mut d: desk.Desk| { d.forget([last.table.result]) }) }
                 last = move t
             }
@@ -233,23 +413,26 @@ priv fn run_cell(a: Args, id: u64, text: str, stop: Interrupts, results: view st
     }
     pool.resume()
     let us: u64 = (std.sys.Clock.now() - t0) / 1000
-    let forget: bool = !shell.only_reads(text)
+    if !shell.only_reads(text) { w.names.with(|mut n: desk.Suggester| { n.forget() }) }
+    if effect != .Reads || renewed { w.show_session(lake, pool, renewed) }
+    // The window may have more to run as soon as it hears of this.
+    let _ = w.busy[k].fetch_sub(1, .AcqRel)
     if wrong is .Some((row, column, what)) {
         if last.table.result > 0 { results.with(|mut d: desk.Desk| { d.forget([last.table.result]) }) }
-        say(tell, .Failed { id: id, line: row, column: column, what: what, us: us })?
-        return forget
+        say(w.line, .Failed { id: id, line: row, column: column, what: what, us: us })?
+        return
     }
     last.table.us = us
-    say_with(tell, .Done { id: id, table: last.table.clone(), place: std.text.join(lake.whereabouts(), ".") }, last.rows)?
+    say_with(w.line, .Done { id: id, table: last.table.clone(), place: std.text.join(lake.whereabouts(), ".") }, last.rows)?
     // Queries to come need the room more than what is no longer looked at much.
     results.with(|mut d: desk.Desk| { d.settle(whole_memory(a) / 4) })
-    forget
 }
 
 /// Answers what concerns a result, which nobody else reads meanwhile.
-priv fn about_result(a: Args, ask: notebook.Ask, stop: Interrupts, results: view std.sync.Mutex<desk.Desk>, line: view std.sync.Mutex<()>, mut lake: engine.Lake, pool: objstore.Pool)
+priv fn about_result(a: Args, ask: notebook.Ask, w: Window, mut lake: engine.Lake, pool: objstore.Pool)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, objstore.Host, objstore.Machine } fails { std.sys.IoError }
 {
+    let (stop, results, line): (view Interrupts, view std.sync.Mutex<desk.Desk>, view std.sync.Mutex<()>) = (w.stop, w.results, w.line)
     let of: u64 = match ask { .Arrange { result, .. } | .Query { result, .. } | .Value { result, .. } | .Text { result, .. } => result, .Rows { spans } if spans.len() > 0 => spans[0].result, _ => return }
     let id: u64 = match ask { .Query { id, .. } | .Value { id, .. } | .Text { id, .. } => id, _ => std.u64.MAX }
     let .Some(got) = results.with(|mut d: desk.Desk| -> Option<engine.Retained> { d.lend(of) }) else {
@@ -262,7 +445,7 @@ priv fn about_result(a: Args, ask: notebook.Ask, stop: Interrupts, results: view
     let limits = engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }
     let done = std.sync.WaitFlag.new()
     let (reply, rows): (notebook.Reply, std.bytes.Bytes) = scope {
-        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { attend(id, stop, done, pool, .None) }
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { attend(id, 0, stop, done, pool, .None) }
         defer beside.join_ok()
         defer finish_watch(stop, done)
         desk.answer(ask, mut r, mut lake, pool, limits)
@@ -275,32 +458,34 @@ priv fn about_result(a: Args, ask: notebook.Ask, stop: Interrupts, results: view
 }
 
 /// Runs one statement. `.None` if it has nothing to show.
-priv fn run_piece(a: Args, id: u64, text: str, stop: Interrupts, results: view std.sync.Mutex<desk.Desk>, line: view std.sync.Mutex<()>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<desk.Sent>
+priv fn run_piece(a: Args, id: u64, text: str, k: u64, w: Window, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, watch: Watch, mut renewed: bool) -> Option<desk.Sent>
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
     fails { engine.Error, std.sys.IoError }
 {
     let keys: Vec<objstore.Grant> = lake.grants()
     if engine.set_up(text, mut lake)? {
         lake.reap_servers()
-        if lake.grants() != keys { renew_pool(a, mut lake, mut pool) catch { e => fail store_error(e) } }
+        if lake.grants() != keys {
+            renew_pool(a, mut lake, mut pool) catch { e => fail store_error(e) }
+            renewed = true
+        }
         return .None
     }
     let memory: u64 = whole_memory(a)
     pool.limit_pages(memory)
     let done = std.sync.WaitFlag.new()
     let tell: Telling = Telling.new(watch, out, true)
-    defer { let _ = tell.line.into_inner() }
     pool.progress.reset()
     let r: engine.Answer = scope {
-        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { attend(id, stop, done, pool, .Some(line)) }
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { attend(id, k, w.stop, done, pool, .Some(w.line)) }
         defer beside.join_ok()
-        defer finish_watch(stop, done)
-        run_watched(a, text, engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }, mut lake, pool, out, mut watch, tell, false)?
+        defer finish_watch(w.stop, done, k)
+        run_watched(a, text, engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }, mut lake, pool, out, watch, tell, false)?
     }
     if r.silent { r.close(); return .None }
     let limits = engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }
     let one: Vec<engine.Answer> = [move r]
-    let sent: Result<desk.Sent, engine.Error> = results.with(|mut d: desk.Desk| -> Result<desk.Sent, engine.Error> {
+    let sent: Result<desk.Sent, engine.Error> = w.results.with(|mut d: desk.Desk| -> Result<desk.Sent, engine.Error> {
         match one.try_pop() { .Some(x) => try d.keep(move x, mut lake, pool, limits), .None => .Err(desk.gone()) }
     })
     .Some(sent?)

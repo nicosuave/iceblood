@@ -9,14 +9,13 @@ priv fn settled_build(r: Runner, table: u64) -> bool {
     !r.ctx.on_disk(table) && !r.ctx.has_pieces(table) && !r.ctx.too_large(table)
 }
 
-/// Whether `join` is a plain equality-capable inner or (when `allow_semi`) semi join without extra modifiers.
-priv fn plain_step_join(join: JoinInfo, allow_semi: bool) -> bool {
-    let ok_kind: bool = join.kind == .Inner || (allow_semi && join.kind == .Semi)
-    ok_kind && !join.nearest && join.latest is .None && !join.single && !join.null_aware && !join.depend && !join.lone && !join.positional
+/// Whether `join` is a plain inner, left, semi, or anti join without extra modifiers.
+priv fn plain_step_join(join: JoinInfo) -> bool {
+    (join.kind is .Inner | .Left | .Semi | .Anti) && !join.nearest && join.latest is .None && !join.single && !join.null_aware && !join.depend && !join.lone && !join.positional
 }
 
-/// Counts references to `work_q` in `p` when `p` is a repeatable step shape (chain of Project/Filter/Region/Inner Join over `work_q`
-/// and settled `Stored` tables, plus a single `Stored SEMI JOIN work_q` when `allow_semi` holds under `UNION`).
+/// Counts references to `work_q` in `p` when `p` is a repeatable step shape (chain of Project/Filter/Region/Inner/Left/Semi/Anti Join
+/// over `work_q` and settled `Stored` tables, plus a single `Stored SEMI JOIN work_q` when `allow_semi` holds under `UNION`).
 /// Returns `.None` if any unsupported node is present.
 priv fn repeatable_refs(r: Runner, p: Plan, work_q: u64, allow_semi: bool) -> Option<u64> {
     match p {
@@ -24,9 +23,14 @@ priv fn repeatable_refs(r: Runner, p: Plan, work_q: u64, allow_semi: bool) -> Op
         .Filter { input, .. } => repeatable_refs(r, input, work_q, allow_semi),
         .Project { input, .. } => if has_lists(input) { .None } else { repeatable_refs(r, input, work_q, allow_semi) },
         .Join { left, right, join } => {
-            if !plain_step_join(join, allow_semi) { return .None }
+            if !plain_step_join(join) { return .None }
+            if join.kind is .Left | .Anti {
+                if right is .Stored { table, .. } && settled_build(r, table) { return repeatable_refs(r, left, work_q, allow_semi) }
+                return .None
+            }
             if join.kind == .Semi {
-                if left is .Stored { table, ids: bids, .. } && settled_build(r, table) {
+                if right is .Stored { table, .. } && settled_build(r, table) { return repeatable_refs(r, left, work_q, allow_semi) }
+                if allow_semi && left is .Stored { table, ids: bids, .. } && settled_build(r, table) {
                     if repeatable_refs(r, right, work_q, false) == .Some(1) && join.on.any(|e: exec.Ex| -> bool { joins_by_eq(e, right.outputs(), bids) }) { return .Some(1) }
                 }
                 return .None
@@ -37,19 +41,20 @@ priv fn repeatable_refs(r: Runner, p: Plan, work_q: u64, allow_semi: bool) -> Op
         }
         .Region { inner } => {
             if inner.parts.len() == 0 { return .None }
-            if inner.hung.len() == 1 {
-                if !allow_semi || inner.parts.len() != 1 { return .None }
-                let .Stored { table, ids: bids, .. } = inner.parts[0] else { return .None }
-                if !settled_build(r, table) || !inner.all.all(|e: exec.Ex| -> bool { e.within(bids) }) { return .None }
-                let h: view Hung = inner.hung[0]
-                if h.join.kind != .Semi || !plain_step_join(h.join, true) { return .None }
-                if repeatable_refs(r, h.plan, work_q, false) != .Some(1) { return .None }
-                if !h.join.on.any(|e: exec.Ex| -> bool { joins_by_eq(e, h.plan.outputs(), bids) }) { return .None }
-                return .Some(1)
+            if inner.hung.len() == 1 && allow_semi && inner.parts.len() == 1 {
+                if inner.parts[0] is .Stored { table, ids: bids, .. } && settled_build(r, table)
+                    && inner.all.all(|e: exec.Ex| -> bool { e.within(bids) })
+                    && inner.hung[0].join.kind == .Semi && plain_step_join(inner.hung[0].join)
+                    && repeatable_refs(r, inner.hung[0].plan, work_q, false) == .Some(1)
+                    && inner.hung[0].join.on.any(|e: exec.Ex| -> bool { joins_by_eq(e, inner.hung[0].plan.outputs(), bids) })
+                {
+                    return .Some(1)
+                }
             }
-            if inner.hung.len() > 0 { return .None }
             let refs: u64 = 0
+            let have: Vec<u64> = []
             for part in inner.parts {
+                have.append_copy(part.outputs())
                 if part is .Stored { table, .. } {
                     if !settled_build(r, table) { return .None }
                     continue
@@ -57,10 +62,50 @@ priv fn repeatable_refs(r: Runner, p: Plan, work_q: u64, allow_semi: bool) -> Op
                 let n: u64 = repeatable_refs(r, part, work_q, allow_semi)?
                 refs += n
             }
-            if refs == 1 { .Some(1) } else { .None }
+            if refs != 1 { return .None }
+            for h in inner.hung {
+                if !(h.join.kind is .Left | .Anti | .Semi) || !plain_step_join(h.join) { return .None }
+                let .Stored { table, ids: bids, .. } = h.plan else { return .None }
+                if !settled_build(r, table) { return .None }
+                let both: Vec<u64> = have.clone()
+                both.append_copy(bids)
+                if !h.join.on.all(|e: exec.Ex| -> bool { e.within(both) }) { return .None }
+                if h.join.kind == .Left { have = move both }
+            }
+            .Some(1)
         }
         _ => .None,
     }
+}
+
+/// Unwraps a top-level `SELECT DISTINCT` (`Aggregate` with no agg calls, grouping sets, or grouping() calls,
+/// optionally under a bijective column-rename `Project`) into a plain `Project` so `exec.Rerun` can compile the step.
+priv fn strip_top_distinct(p: Plan, step_ids: Vec<u64>) -> (Plan, bool) {
+    let outer: Option<Vec<(u64, exec.Ex)>> = .None
+    let core: Plan = p.clone()
+    if p is .Project { input, items } && input is .Aggregate { .. } {
+        outer = .Some(items.clone())
+        core = input.clone()
+    }
+    let .Aggregate { input, agg } = core else { return (p.clone(), false) }
+    if agg.aggs.len() > 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.keys.len() == 0 || agg.keys.len() != step_ids.len() {
+        return (p.clone(), false)
+    }
+    if agg.keys.any(|x: (u64, exec.Ex)| -> bool { x.1.counts() }) { return (p.clone(), false) }
+    let key_ids: Vec<u64> = [id for (id, _) in agg.keys]
+    if outer is .Some(items) {
+        if items.len() != key_ids.len() { return (p.clone(), false) }
+        let seen: Vec<u64> = []
+        for (_, e) in items {
+            if e.op != .Col { return (p.clone(), false) }
+            let src: u64 = e.v.to_u64()
+            if !key_ids.contains(src) || seen.contains(src) { return (p.clone(), false) }
+            seen.push(src)
+        }
+    }
+    let proj: Plan = Plan.Project { input: input.clone(), items: agg.keys.clone() }
+    let out: Plan = if outer is .Some(items) { Plan.Project { input: move proj, items: items } } else { move proj }
+    (move out, true)
 }
 
 /// Whether `step` can run via [[exec.Rerun]] after `settled`.
@@ -68,11 +113,12 @@ priv fn can_repeat(r: Runner, step: Plan, c: Cycle, ids: Vec<u64>, step_ids: Vec
     if c.keyed is .Some(_) || c.unseen.len() > 0 || c.whole is .Some(_) { return false }
     if c.params.len() > 0 || c.shared.len() > 0 || c.within.len() > 0 || c.values.len() > 0 { return false }
     if ids.len() != step_ids.len() || ids.len() == 0 || draws_in(step) { return false }
-    if !c.all {
+    let (body, is_distinct) = strip_top_distinct(step, step_ids)
+    if !c.all || is_distinct {
         if ids.len() > exec.MAX_KNOWN_KEYS { return false }
         for id in ids { if !exec.can_know_type(r.columns[id].typ) { return false } }
     }
-    repeatable_refs(r, step, c.work, !c.all) == .Some(1)
+    repeatable_refs(r, body, c.work, !c.all) == .Some(1)
 }
 
 /// Whether predicate `e` is an equality joining columns in `have` with columns in `bids`.
@@ -84,28 +130,134 @@ priv fn joins_by_eq(e: exec.Ex, have: Vec<u64>, bids: Vec<u64>) -> bool {
         || (rr.touches(have) && l.touches(bids) && rr.within(have) && l.within(bids))
 }
 
-/// Picks the next settled part to inner-join onto `have`, preferring one connected by an equality predicate.
-priv fn pick_build(parts: Vec<Plan>, left: Vec<u64>, preds: Vec<exec.Ex>, have: Vec<u64>) -> u64 {
-    let any_link: Option<u64> = .None
-    for idx in 0..left.len() {
-        let bids: Vec<u64> = parts[left[idx]].outputs()
-        let both: Vec<u64> = have.clone()
-        both.append_copy(bids)
-        for e in preds {
-            if !e.touches(bids) || !e.within(both) { continue }
-            if joins_by_eq(e, have, bids) { return idx }
-            if any_link is .None { any_link = .Some(idx) }
-        }
+/// Returns the build-side key expression if `e` forms a hash key between `have` and `bids`
+/// (either directly or via additive term rearrangement).
+priv fn eq_build_expr(r: Runner, e: exec.Ex, have: Vec<u64>, bids: Vec<u64>, bt: u64) -> Option<exec.Ex> needs { std.tasks.Tasks } {
+    if !(e.op is .Eq | .Same) || e.args.len() != 2 { return .None }
+    let l: view exec.Ex = e.args[0]
+    let rr: view exec.Ex = e.args[1]
+    if l.touches(have) && rr.touches(bids) && l.within(have) && rr.within(bids) { return .Some(e.args[1].clone()) }
+    if rr.touches(have) && l.touches(bids) && rr.within(have) && l.within(bids) { return .Some(e.args[0].clone()) }
+    if e.op == .Eq {
+        if split_sum_eq(r, e, bids, .Some(bt)) is .Some((_, bk)) { return .Some(move bk) }
     }
-    any_link ?? 0
+    .None
 }
 
-/// Lowers a repeatable region with `work_q` as the probe pipeline and every settled `Stored` part as an inner-join build side.
+/// Distinct-value estimate for build-side key expression `expr` on settled in-memory table `bt`.
+priv fn build_key_distinct(r: Runner, bt: u64, bids: Vec<u64>, expr: exec.Ex, rows: f64) -> f64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error }
+{
+    let cur: exec.Ex = expr.clone()
+    loop {
+        if cur.op == .Cast && cur.args.len() == 1 && !can_fail(cur) {
+            cur = cur.args[0].clone()
+        } else if cur.op is .Call(.Maths(.Within)) | .Call(.Maths(.WrapLow)) && cur.args.len() >= 1 {
+            cur = cur.args[0].clone()
+        } else { break }
+    }
+    if cur.op == .Col {
+        let col: u64 = cur.v.to_u64()
+        if bids.contains(col) {
+            if r.known.lookup(col) is .Some(s) && !s.assumed {
+                return std.num.min(std.num.max(s.distinct, 1.0), rows)
+            }
+            if r.columns[col].typ.is_bytes() {
+                if r.ctx.text_count(bt, col) is .Some(n) {
+                    return std.num.min(std.num.max(n.to_f64(), 1.0), rows)
+                }
+            } else if r.ctx.key_filter(bt, col, SPARSE_WORDS)? is .Some(f) {
+                if f.count() is .Some(cnt) {
+                    return std.num.min(std.num.max(cnt.to_f64(), 1.0), rows)
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Picks the next settled part to inner-join onto `have` by lowest expected probe fanout.
+/// Zero- and one-row tables never increase cardinality and run early; a small factor that unlocks
+/// an unresolved multi-table equality (e.g. `x + dx = x2`) competes by its row count against
+/// low-selectivity partial-key joins, while pure unrelated cross-joins stay behind linked parts.
+/// Predicates that can fail are only counted as usable when `is_last` matches `lower_repeatable_region`.
+priv fn pick_build(r: Runner, parts: Vec<Plan>, left: Vec<u64>, preds: Vec<exec.Ex>, have: Vec<u64>, has_hung: bool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error }
+{
+    let is_last: bool = left.len() == 1 && !has_hung
+    let best_linked: Option<(u64, f64, bool, bool, u64)> = .None
+    let best_cross: Option<(u64, u64, bool)> = .None
+    for idx in 0..left.len() {
+        let part: view Plan = parts[left[idx]]
+        let bt_opt: Option<u64> = if part is .Stored { table, .. } { .Some(table) } else { .None }
+        let rows: u64 = if bt_opt is .Some(bt) { r.ctx.rows(bt) } else { std.u64.MAX }
+        let rows_f: f64 = std.num.max(rows.to_f64(), 1.0)
+        let bids: Vec<u64> = part.outputs()
+        let both: Vec<u64> = have.clone()
+        both.append_copy(bids)
+        let has_eq: bool = false
+        let has_pred: bool = false
+        let unlocks_eq: bool = false
+        let key_distinct: f64 = 1.0
+        for e in preds {
+            if !e.touches(bids) { continue }
+            if e.within(both) {
+                if !is_last && can_fail(e) { continue }
+                has_pred = true
+                if bt_opt is .Some(bt) {
+                    if eq_build_expr(r, e, have, bids, bt) is .Some(bk) {
+                        has_eq = true
+                        let d: f64 = build_key_distinct(r, bt, bids, bk, rows_f)?
+                        key_distinct = std.num.min(key_distinct * d, rows_f)
+                    }
+                } else if joins_by_eq(e, have, bids) {
+                    has_eq = true
+                    key_distinct = rows_f
+                }
+            } else if e.op is .Eq | .Same && e.touches(have) {
+                unlocks_eq = true
+            }
+        }
+        if has_eq || unlocks_eq || rows <= 1 {
+            let fanout: f64 = if rows == 0 {
+                0.0
+            } else if has_eq {
+                rows_f / std.num.max(key_distinct, 1.0)
+            } else if rows == 1 && has_pred {
+                0.5
+            } else {
+                rows_f
+            }
+            let better: bool = match best_linked {
+                .None => true,
+                .Some((_, bf, beq, bp, br)) => {
+                    fanout < bf
+                        || (fanout == bf && ((has_eq && !beq) || (has_eq == beq && ((has_pred && !bp) || (has_pred == bp && rows < br)))))
+                }
+            }
+            if better { best_linked = .Some((idx, fanout, has_eq, has_pred, rows)) }
+        } else {
+            let better: bool = match best_cross {
+                .None => true,
+                .Some((_, best_r, best_p)) => rows < best_r || (rows == best_r && has_pred && !best_p),
+            }
+            if better { best_cross = .Some((idx, rows, has_pred)) }
+        }
+    }
+    if best_linked is .Some((idx, _, _, _, _)) { idx } else if best_cross is .Some((idx, _, _)) { idx } else { 0 }
+}
+
+/// Lowers a repeatable region with `work_q` as the probe pipeline and every settled `Stored` part or hung join as a build side.
 /// Under `UNION`, a single `Stored SEMI JOIN work` is lowered as `work INNER JOIN Stored` since `Known` drops duplicate outputs.
 priv fn lower_repeatable_region(mut r: Runner, inner: Region, work_q: u64, work_table: u64, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    if inner.hung.len() == 1 {
+    let wp: Option<u64> = .None
+    let left: Vec<u64> = []
+    for i in 0..inner.parts.len() {
+        if inner.parts[i] is .Stored { .. } { left.push(i) } else { wp = .Some(i) }
+    }
+    let .Some(w_idx) = wp else {
         let .Stored { table: bt, ids: bids, .. } = inner.parts[0] else { fail wrong("a stored table was expected") }
         let build_table: u64 = bt
         if inner.all.len() > 0 {
@@ -120,34 +272,44 @@ priv fn lower_repeatable_region(mut r: Runner, inner: Region, work_q: u64, work_
         if inner.spelled.len() > 0 { out.steps.push(.Compute { items: inner.spelled.clone() }) }
         return out
     }
-    let wp: u64 = 0
-    let left: Vec<u64> = []
-    for i in 0..inner.parts.len() {
-        if inner.parts[i] is .Stored { .. } { left.push(i) } else { wp = i }
-    }
-    let out: Pipe = lower_repeatable(mut r, inner.parts[wp], work_q, work_table, pool)?
-    let have: Vec<u64> = inner.parts[wp].outputs()
+    let out: Pipe = lower_repeatable(mut r, inner.parts[w_idx], work_q, work_table, pool)?
+    let have: Vec<u64> = inner.parts[w_idx].outputs()
+    let more_joins: bool = left.len() > 0 || inner.hung.len() > 0
     let early: Vec<exec.Ex> = []
     let preds: Vec<exec.Ex> = []
     for e in inner.all {
-        if e.within(have) && (left.len() == 0 || e.column_list().len() > 0) { early.push(e.clone()) } else { preds.push(e.clone()) }
+        if e.within(have) && (!more_joins || e.column_list().len() > 0 && !can_fail(e)) { early.push(e.clone()) } else { preds.push(e.clone()) }
     }
     with_filter(mut out, early)
     while left.len() > 0 {
-        let pick: u64 = pick_build(inner.parts, left, preds, have)
+        let pick: u64 = pick_build(r, inner.parts, left, preds, have, inner.hung.len() > 0)?
         let part_i: u64 = left[pick]
         let next_left: Vec<u64> = [left[i] for i in 0..left.len() if i != pick]
         left = move next_left
         let .Stored { table: bt, ids: bids, .. } = inner.parts[part_i] else { fail wrong("a stored table was expected") }
         let both: Vec<u64> = have.clone()
         both.append_copy(bids)
+        let last_join: bool = left.len() == 0 && inner.hung.len() == 0
         let (on, rest): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
         for e in preds {
-            if e.touches(bids) && e.within(both) { on.push(e.clone()) } else { rest.push(e.clone()) }
+            if e.touches(bids) && e.within(both) && (last_join || !can_fail(e)) { on.push(e.clone()) } else { rest.push(e.clone()) }
         }
         out = joined(mut r, move out, table_pipe(bt), bids, .Inner, JoinInfo { kind: .Inner, on: move on }, pool)?
         have = move both
         preds = move rest
+    }
+    if inner.hung.len() > 0 && preds.len() > 0 {
+        let (pre_hung, rest): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+        for e in preds {
+            if e.within(have) && e.column_list().len() > 0 && !can_fail(e) { pre_hung.push(e.clone()) } else { rest.push(e.clone()) }
+        }
+        with_filter(mut out, pre_hung)
+        preds = move rest
+    }
+    for h in inner.hung {
+        let .Stored { table: bt, ids: bids, .. } = h.plan else { fail wrong("a stored table was expected") }
+        out = joined(mut r, move out, table_pipe(bt), bids, plain_kind(h.join.kind), h.join, pool)?
+        if h.join.kind == .Left { have.append_copy(bids) }
     }
     with_filter(mut out, preds)
     if inner.made.len() > 0 { out.steps.push(.Compute { items: inner.made.clone() }) }
@@ -173,7 +335,16 @@ priv fn lower_repeatable(mut r: Runner, p: Plan, work_q: u64, work_table: u64, p
             out
         }
         .Join { left, right, join } => {
+            if join.kind is .Left | .Anti {
+                let .Stored { table, ids, .. } = right else { fail wrong("a stored table was expected") }
+                let probe: Pipe = lower_repeatable(mut r, left, work_q, work_table, pool)?
+                return joined(mut r, move probe, table_pipe(table), ids, plain_kind(join.kind), join, pool)?
+            }
             if join.kind == .Semi {
+                if right is .Stored { table, ids, .. } {
+                    let probe: Pipe = lower_repeatable(mut r, left, work_q, work_table, pool)?
+                    return joined(mut r, move probe, table_pipe(table), ids, .Semi, join, pool)?
+                }
                 let .Stored { table, ids, .. } = left else { fail wrong("a stored table was expected") }
                 let probe: Pipe = lower_repeatable(mut r, right, work_q, work_table, pool)?
                 return joined(mut r, move probe, table_pipe(table), ids, .Inner, JoinInfo { kind: .Inner, on: join.on.clone() }, pool)?
@@ -233,6 +404,16 @@ priv fn union_to_slow(mut r: Runner, mut runner: exec.Rerun, mut done_parts: Vec
     }
 }
 
+/// Compiles `Cycle.keep` once for fast per-turn filtering and projection from `work_table` into `out_table`.
+priv fn build_keep_rerun(mut r: Runner, c: Cycle, work_table: u64, out_table: u64, out_ids: Vec<u64>, out_dicts: Vec<u64>, out_types: Vec<exec.Type>, pool: objstore.Pool) -> Option<exec.Rerun>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let pipe: Pipe = table_pipe(work_table)
+    with_filter(mut pipe, c.keep)
+    let exec_p: exec.Pipeline = pipe_to_collect(move pipe, out_ids)?
+    exec.Rerun.for_keep(mut r.ctx, work_table, out_table, out_dicts, out_types, move exec_p, pool.halted())?
+}
+
 /// Runs a `UNION ALL` or `UNION` recursion with a compiled step when repeatable. Returns `.None` to use the general loop.
 priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u64>, step_ids: Vec<u64>, c: Cycle, shared: Vec<Plan>, known: Vec<exec.Ex>, pool: objstore.Pool) -> Option<u64>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
@@ -242,6 +423,18 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
     let fixed_step: Plan = fixed.with_params(known)?
     if draws_in(fixed_step) { return .None }
     let col_types: Vec<exec.Type> = [r.columns[id].typ for id in ids]
+    let has_keep: bool = c.all && c.keep.len() > 0
+    let batch_keep: bool = has_keep && c.limit is .None && c.reader is .None
+    let narrowed: bool = c.all && (has_keep || c.keep_ids is .Some(_))
+    let out_ids: Vec<u64> = if narrowed { c.keep_ids.clone() ?? ids.clone() } else { ids.clone() }
+    let keep_cols: Option<Vec<u64>> = if c.all && c.keep_ids is .Some(ks) {
+        .Some([k for k in 0..ids.len() if ks.contains(ids[k])])
+    } else { .None }
+    let pending_cols_opt: Option<Vec<u64>> = if batch_keep {
+        let pcols: Vec<u64> = [k for k in 0..ids.len() if out_ids.contains(ids[k]) || c.keep.any(|e: exec.Ex| -> bool { e.touches([ids[k]]) })]
+        if pcols.len() == 0 { pcols.push(0) }
+        .Some(move pcols)
+    } else { .None }
     let total: u64 = 0
     let kept: u64 = 0
     let prep: exec.Prepared = exec.Prepared { work: 0, out: 0, dicts: [], types: [] }
@@ -262,37 +455,77 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
         }
     } else {
         total = r.ctx.rows(base_table)
-        kept = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), base_table, pool)? } else { total }
-        if c.limit is .Some(n) && kept >= n {
-            r.trace.push("recursion: 0 turns, $total rows")
-            restore(mut r, c, shared, known.clone())
-            return .Some(base_table)
+        if !narrowed {
+            kept = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), base_table, pool)? } else { total }
+            if c.limit is .Some(n) && kept >= n {
+                r.trace.push("recursion: 0 turns, $total rows")
+                restore(mut r, c, shared, known.clone())
+                return .Some(base_table)
+            }
         }
-        let .Some(p) = r.ctx.prepare_rerun(base_table, ids, col_types) else { return .None }
+        let .Some(p) = r.ctx.prepare_rerun(base_table, ids, col_types, keep_cols, has_keep, pending_cols_opt) else { return .None }
         prep = move p
     }
     let work_table: u64 = prep.work
     let out_table: u64 = prep.out
-    let step_pipe: Pipe = lower_repeatable(mut r, fixed_step, c.work, work_table, pool)?
+    let pending_table: Option<u64> = prep.pending
+    let pending_cols: Vec<u64> = prep.pending_cols.clone()
+    let keep_src: u64 = pending_table ?? work_table
+    let keep_rr: Vec<exec.Rerun> = if has_keep {
+        let .Some(kr) = build_keep_rerun(mut r, c, keep_src, out_table, out_ids, prep.out_dicts, prep.out_types, pool)? else {
+            r.ctx.empty(work_table)
+            r.ctx.empty(out_table)
+            if pending_table is .Some(pt) { r.ctx.empty(pt) }
+            return .None
+        }
+        [move kr]
+    } else { [] }
+    let (step_body, is_distinct) = strip_top_distinct(fixed_step, step_ids)
+    let step_pipe: Pipe = lower_repeatable(mut r, step_body, c.work, work_table, pool)?
     let .Some(exec_pipe) = pipe_to_collect(move step_pipe, step_ids) else {
         if std.mem.replace<Option<exec.Known>>(mut seen, .None) is .Some(k2) { k2.release() }
         r.ctx.empty(work_table)
         r.ctx.empty(out_table)
+        if pending_table is .Some(pt) { r.ctx.empty(pt) }
         return .None
     }
     let built: Option<exec.Rerun> = if std.mem.replace<Option<exec.Known>>(mut seen, .None) is .Some(k2) {
         exec.Rerun.new_union(mut r.ctx, move prep, move k2, move exec_pipe, pool.halted())?
+    } else if is_distinct {
+        exec.Rerun.new_distinct(mut r.ctx, move prep, move exec_pipe, pool.halted())?
     } else {
         exec.Rerun.new(mut r.ctx, move prep, move exec_pipe, pool.halted())?
     }
     let .Some(runner) = built else {
         r.ctx.empty(work_table)
         r.ctx.empty(out_table)
+        if pending_table is .Some(pt) { r.ctx.empty(pt) }
         return .None
     }
     if r.ctx.is_alone(base_table) { r.ctx.empty(base_table) }
+    if narrowed {
+        if batch_keep {
+            if total >= exec.BATCH {
+                let _ = keep_rr[0].filter_table_into_out(mut r.ctx, work_table, pending_cols, pool.halted())?
+            } else if total > 0 {
+                runner.append_work_to_pending(mut r.ctx)
+            }
+        } else {
+            let first_kept: u64 = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { total }
+            kept = if c.reader is .Some(reader) {
+                if first_kept > 0 { rows_read(mut r, c, reader.view(), work_table, pool)? } else { 0 }
+            } else { first_kept }
+            if c.limit is .Some(n) && kept >= n {
+                r.ctx.empty(work_table)
+                r.trace.push("recursion: 0 turns, $total rows")
+                restore(mut r, c, shared, known.clone())
+                return .Some(out_table)
+            }
+        }
+    }
     let reader_rr: Vec<exec.Rerun> = build_reader_rerun(mut r, c, work_table, pool)?
     let m: exec.Mark = r.ctx.mark()
+    let around: u64 = std.mem.replace<u64>(mut r.before_turns, m.tables)
     let turns: u64 = 0
     let done_parts: Vec<u64> = []
     let parts: Vec<u64> = []
@@ -308,6 +541,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
         if pool.stopped() { fail .Scan { error: .Cancelled } }
         turns += 1
         let added: u64 = 0
+        let added_out: u64 = 0
         let cur_work: u64 = work_table
         let fast_cap: u64 = if union_mode && runner.has_joins() && !runner.near_limit(r.ctx, pool.tight()) { MAX_JOIN_RERUN } else { exec.BATCH }
         if !slow && r.ctx.rows(work_table) <= fast_cap {
@@ -315,6 +549,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                 .Rows(n) => {
                     added = n
                     if union_mode {
+                        added_out = added
                         if added > 0 && runner.over_known_limit(r.ctx, pool.tight()) {
                             union_to_slow(mut r, mut runner, mut done_parts, out_table, work_table, .None, mut parts)?
                             slow = true
@@ -324,32 +559,106 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                             if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) { done_parts.push(part) }
                         }
                     } else if added > 0 {
-                        if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
-                            done_parts.push(part)
-                            if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                        if batch_keep {
+                            if added >= exec.BATCH {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                let _ = keep_rr[0].filter_table_into_out(mut r.ctx, work_table, pending_cols, pool.halted())?
+                            } else if runner.pending_over_limit(r.ctx, pool.tight()) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                            }
+                            if runner.needs_compact_work_dicts(r.ctx) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                if runner.compact_work_dicts(mut r.ctx) { keep_rr[0].reset_caches() }
+                            }
+                            if runner.would_spill(r.ctx, pool.tight()) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                    done_parts.push(part)
+                                    keep_rr[0].reset_caches()
+                                }
+                            }
+                        } else {
+                            added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                            if runner.maybe_compact_work_dicts(mut r.ctx) {
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
+                            if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                done_parts.push(part)
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
                         }
                     }
                 }
                 .OverLimit(raw_work) => {
-                    union_to_slow(mut r, mut runner, mut done_parts, out_table, work_table, .Some(raw_work), mut parts)?
-                    slow = true
-                    let next_work: u64 = exec.set_op(mut r.ctx, .Except, raw_work, parts[0])?
-                    added = r.ctx.rows(next_work)
-                    parts[0] = exec.set_op(mut r.ctx, .UnionAll, parts[0], next_work)?
-                    parts.push(next_work)
-                    parts = drop_turn(mut r, c, m, parts)
-                    spilled_work = parts[parts.len() - 1]
-                    parts.truncate(parts.len() - 1)
-                    cur_work = spilled_work
+                    if !union_mode {
+                        let dedup: u64 = exec.set_op(mut r.ctx, .Intersect, raw_work, raw_work)?
+                        added = r.ctx.rows(dedup)
+                        runner.take_table(mut r.ctx, dedup)
+                        r.ctx.empty(raw_work)
+                        r.ctx.empty(dedup)
+                        if added > 0 {
+                            if batch_keep {
+                                if added >= exec.BATCH {
+                                    let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                    let _ = keep_rr[0].filter_table_into_out(mut r.ctx, work_table, pending_cols, pool.halted())?
+                                } else {
+                                    runner.append_work_to_pending(mut r.ctx)
+                                    if runner.pending_over_limit(r.ctx, pool.tight()) {
+                                        let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                    }
+                                }
+                                if runner.needs_compact_work_dicts(r.ctx) {
+                                    let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                    if runner.compact_work_dicts(mut r.ctx) { keep_rr[0].reset_caches() }
+                                }
+                                if runner.would_spill(r.ctx, pool.tight()) {
+                                    let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                    if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                        done_parts.push(part)
+                                        keep_rr[0].reset_caches()
+                                    }
+                                }
+                            } else {
+                                added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                                if runner.maybe_compact_work_dicts(mut r.ctx) {
+                                    if has_keep { keep_rr[0].reset_caches() }
+                                    if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                                }
+                                if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                    done_parts.push(part)
+                                    if has_keep { keep_rr[0].reset_caches() }
+                                    if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                                }
+                            }
+                        }
+                    } else {
+                        union_to_slow(mut r, mut runner, mut done_parts, out_table, work_table, .Some(raw_work), mut parts)?
+                        slow = true
+                        let next_work: u64 = exec.set_op(mut r.ctx, .Except, raw_work, parts[0])?
+                        added = r.ctx.rows(next_work)
+                        added_out = added
+                        parts[0] = exec.set_op(mut r.ctx, .UnionAll, parts[0], next_work)?
+                        parts.push(next_work)
+                        parts = drop_turn(mut r, c, m, parts)
+                        spilled_work = parts[parts.len() - 1]
+                        parts.truncate(parts.len() - 1)
+                        cur_work = spilled_work
+                    }
                 }
             }
         } else {
+            if !slow && batch_keep {
+                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+            }
             r.made[c.work] = .Some(if slow { spilled_work } else { work_table })
             let next: Pipe = lower(mut r, fixed_step, [], pool)?
             let t: u64 = finish(mut r, next, .Collect { ids: step_ids.clone() }, pool)?
             if !slow && !union_mode {
                 if runner.absorb_evicted(mut r.ctx) is .Some(part) {
                     done_parts.push(part)
+                    if has_keep { keep_rr[0].reset_caches() }
                     if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
                 }
             }
@@ -361,6 +670,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                 } else { .None }
                 if took is .Some(kept_n) {
                     added = kept_n
+                    added_out = added
                     if done_parts.len() == 0 { let _ = drop_turn(mut r, c, m, []) } else { r.ctx.empty(next_work) }
                     if added > 0 && runner.over_known_limit(r.ctx, pool.tight()) {
                         union_to_slow(mut r, mut runner, mut done_parts, out_table, work_table, .None, mut parts)?
@@ -377,6 +687,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                     }
                     let dedup: u64 = exec.set_op(mut r.ctx, .Except, next_work, parts[0])?
                     added = r.ctx.rows(dedup)
+                    added_out = added
                     parts[0] = exec.set_op(mut r.ctx, .UnionAll, parts[0], dedup)?
                     parts.push(dedup)
                     parts = drop_turn(mut r, c, m, parts)
@@ -391,9 +702,37 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                     runner.take_table(mut r.ctx, next_work)
                     if done_parts.len() == 0 { let _ = drop_turn(mut r, c, m, []) } else { r.ctx.empty(next_work) }
                     if added > 0 {
-                        if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
-                            done_parts.push(part)
-                            if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                        if batch_keep {
+                            if added >= exec.BATCH {
+                                let _ = keep_rr[0].filter_table_into_out(mut r.ctx, work_table, pending_cols, pool.halted())?
+                            } else {
+                                runner.append_work_to_pending(mut r.ctx)
+                                if runner.pending_over_limit(r.ctx, pool.tight()) {
+                                    let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                }
+                            }
+                            if runner.needs_compact_work_dicts(r.ctx) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                if runner.compact_work_dicts(mut r.ctx) { keep_rr[0].reset_caches() }
+                            }
+                            if runner.would_spill(r.ctx, pool.tight()) {
+                                let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
+                                if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                    done_parts.push(part)
+                                    keep_rr[0].reset_caches()
+                                }
+                            }
+                        } else {
+                            added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                            if runner.maybe_compact_work_dicts(mut r.ctx) {
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
+                            if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
+                                done_parts.push(part)
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
                         }
                     }
                 } else {
@@ -401,15 +740,36 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                         slow = true
                         for p in done_parts { parts.push(p) }
                         done_parts.clear()
-                        if r.ctx.rows(out_table) > 0 { parts.push(out_table) }
+                        if r.ctx.rows(out_table) > 0 || parts.len() == 0 { parts.push(out_table) }
                     }
-                    parts.push(next_work)
-                    while parts.len() > 1 {
-                        let z: u64 = parts[parts.len() - 1]
-                        let a: u64 = parts[parts.len() - 2]
-                        if r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
-                        parts.truncate(parts.len() - 2)
-                        parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+                    if narrowed {
+                        if added > 0 {
+                            let kept_turn: u64 = keep_turn(mut r, next_work, c, out_ids, pool)?
+                            added_out = r.ctx.rows(kept_turn)
+                            if added_out > 0 {
+                                if parts.len() == 1 && r.ctx.rows(parts[0]) == 0 { parts[0] = kept_turn }
+                                else {
+                                    parts.push(kept_turn)
+                                    while parts.len() > 1 {
+                                        let z: u64 = parts[parts.len() - 1]
+                                        let a: u64 = parts[parts.len() - 2]
+                                        if r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
+                                        parts.truncate(parts.len() - 2)
+                                        parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        added_out = added
+                        parts.push(next_work)
+                        while parts.len() > 1 {
+                            let z: u64 = parts[parts.len() - 1]
+                            let a: u64 = parts[parts.len() - 2]
+                            if r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
+                            parts.truncate(parts.len() - 2)
+                            parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+                        }
                     }
                     parts.push(next_work)
                     parts = drop_turn(mut r, c, m, parts)
@@ -421,7 +781,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
         }
         total += added
         if c.reader is .Some(reader) {
-            if added > 0 {
+            if added_out > 0 {
                 if !slow && added <= exec.BATCH && reader_rr.len() > 0 {
                     kept += reader_rr[0].count(mut r.ctx, pool.halted())?
                 } else {
@@ -436,6 +796,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                         } else {
                             if runner.absorb_evicted(mut r.ctx) is .Some(part) {
                                 done_parts.push(part)
+                                if has_keep { keep_rr[0].reset_caches() }
                                 if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
                             }
                             if done_parts.len() == 0 { let _ = drop_turn(mut r, c, m, []) }
@@ -443,12 +804,17 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                     }
                 }
             }
-        } else { kept += added }
+        } else { kept += added_out }
+    }
+    if !slow && batch_keep {
+        let _ = keep_rr[0].flush_pending_into_out(mut r.ctx, pool.halted())?
     }
     r.trace.push("recursion: $turns turns, $total rows")
+    r.before_turns = around
     restore(mut r, c, shared, known.clone())
     runner.drop_known()
     if !slow || spilled_work != work_table { r.ctx.empty(work_table) }
+    if pending_table is .Some(pt) { r.ctx.empty(pt) }
     if slow {
         let out: u64 = parts[parts.len() - 1]
         for i in 1..parts.len() { out = exec.set_op(mut r.ctx, .UnionAll, parts[parts.len() - 1 - i], out)? }

@@ -5,7 +5,7 @@ exports `LLVMFuzzerTestOneInput`, and `run.py` links it with [libFuzzer](https:/
 depends on it.
 
 ```sh
-pip install -r tests/requirements.txt                    # pyarrow and fastavro write the seeds
+pip install -r tests/requirements.txt                    # pyarrow, DuckDB and fastavro write the seeds
 python3 apps/fuzz/run.py all --seconds 600               # every target for 10 minutes, one process per core
 python3 apps/fuzz/run.py parquet sql_run --asan          # with AddressSanitizer
 python3 apps/fuzz/run.py snappy lz4 zstd --asan          # after a change to a decompressor: builds in a minute
@@ -54,7 +54,7 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 
 - **Isolation:** files are in memory (`std.sys.MemFs`), the network is simulated, and there are no processes or environment
   variables. An input such as `COPY t TO '/etc/x'` changes nothing.
-- **Seeds:** `seeds.py` generates a small valid file for each type, encoding, codec and page version. SQL starts from the statements
+- **Seeds:** `seeds.py` generates a small valid file for each type, encoding, codec and page version. Those with `VARIANT` columns come from DuckDB. SQL starts from the statements
   of the unit tests and the examples in `docs/functions`, with a dictionary of all function names. No corpus is committed.
 - **Mutations of SQL:** `mutate.blood` drops, repeats, moves and replaces whole tokens and bracketed pieces, and takes pieces from other inputs. One in three
   mutations is libFuzzer's own. The `accents` targets change three tokens of an input, chosen by its hash, and all of them when one file is run.

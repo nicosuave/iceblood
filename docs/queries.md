@@ -322,7 +322,7 @@ SELECT list(node ORDER BY node) AS nodes FROM reachable;
 └──────────────┘
 ```
 
-A query that stops at `LIMIT` stops the recursion too, also through filters, so a recursion without an end of its own can be read in part. An iteration that `LIMIT` does not need is not run.
+A query that stops at `LIMIT` stops the recursion too, also through filters, so a recursion without an end of its own can be read in part. An iteration that `LIMIT` does not need is not run. For `UNION ALL` without `USING KEY` or `recurring`, a reader's deterministic filters over the CTE's columns are applied as each iteration's rows are stored, and only the columns it reads are kept in the result while the working table for the next iteration stays whole.
 
 With `USING KEY`, the CTE keeps one row per key and updates it, instead of adding rows. This computes shortest paths without enumerating all of them:
 

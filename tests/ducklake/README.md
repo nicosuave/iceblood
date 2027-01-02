@@ -32,13 +32,24 @@ with `--duckdb` beside two of DuckDB's. It takes the same servers.
 python3 writers.py ./iceblood 1 20 --mysql 'host=127.0.0.1 port=3306 user=root password=..'
 ```
 
+`transactions.py ICEBLOOD` holds transactions over several tables open in an iceblood server while other processes write to the catalog, and has
+DuckDB read what they commit. It takes the same servers.
+
+`races.py ICEBLOOD [NAME..]` lets another writer commit while one statement runs, after it has read the table and before its own commit. The
+statement waits for a file over HTTP meanwhile, so the order is the same each time. It takes the same servers.
+
 `live.py ICEBLOOD` reads a catalog while DuckDB commits to it, with SQLite's rollback journal, with its write-ahead log and on PostgreSQL.
 Each snapshot has 10 rows in succession, so an answer that mixes two of them shows.
 
 `crashes.py ICEBLOOD` lets several processes write to a catalog at once, SQLite's own among them, and kills a write at each of its system calls
 (with `strace`). Every change that was reported as done must be there, and SQLite, DuckDB and iceblood must find the state before or after it.
 
+`during_checkpoint.py ICEBLOOD` reads a catalog in a DuckDB file while DuckDB writes a checkpoint of it, and the files that a crash would leave then.
+
 `codecs.py ICEBLOOD` compares rows that are inlined in catalogs in DuckDB files, with each of DuckDB's codecs, in blocks of 16 and 256 KiB
 and with texts longer than a block.
+
+`checkpoints.py ICEBLOOD` has DuckDB change a catalog in a DuckDB file at random and write checkpoints of it, and compares what both engines
+read, from the file and from the logs beside it. It takes about a minute.
 
 `hostile.py ICEBLOOD` attaches PostgreSQL servers that break the protocol. Each has to end in an error, without the password in it.

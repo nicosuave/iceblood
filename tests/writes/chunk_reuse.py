@@ -9,7 +9,8 @@ Runs whole-table and partly proven UPDATEs and rewrite_data_files compactions, v
 - Every output Parquet file readable by PyArrow
 - EXPLAIN ANALYZE reports `"N column chunks reused"` with N > 0
 - Exact Iceberg manifest metrics match a build of main when --main MAIN_BIN is passed
-- Corrupt/truncated source column chunks fail instead of being copied blindly.
+- Corrupt/truncated source column chunks fail instead of being copied blindly
+- Random values, UUIDs and sequence numbers don't repeat between row groups.
 """
 import atexit, csv, io, os, random, re, shutil, subprocess, sys, tempfile
 import duckdb, pyarrow.parquet as pq
@@ -485,6 +486,22 @@ left = [t.file.file_path.removeprefix("file://") for t in st_many.scan().plan_fi
 n_groups = sum(pq.ParquetFile(p).metadata.num_row_groups for p in left)
 assert n_groups <= 40, f"120 small files became {n_groups} row groups"
 assert run_ice(ICE_BIN, folder_many, "SELECT count(*), sum(a), sum(c) FROM m")[1] == [["6000", str(sum(range(6000))), "6000"]]
+
+# 11) What differs for each row differs between row groups too, and what doesn't still reuses chunks
+folder_vol = os.path.join(W, "volatile")
+os.makedirs(folder_vol, exist_ok=True)
+assert run_ice(ICE_BIN, folder_vol, "CREATE TABLE v (a BIGINT, b VARCHAR, r DOUBLE, u UUID DEFAULT gen_random_uuid(), k BIGINT); CREATE SEQUENCE s")[0] == "OK"
+for k in range(2):
+    assert run_ice(ICE_BIN, folder_vol, f"INSERT INTO v (a, b) SELECT i, 'v' || i FROM range({k * 200000}, {k * 200000 + 200000}) t(i)")[0] == "OK"
+for column, value in [("r", "random()"), ("u", "gen_random_uuid()"), ("u", "uuidv7()"), ("u", "DEFAULT"), ("k", "nextval('s')")]:
+    for where in ("", " WHERE a >= 200000"):
+        r_vol = run_ice(ICE_BIN, folder_vol, f"UPDATE v SET {column} = {value}{where}")
+        assert r_vol[0] == "OK", r_vol
+        r_vol = run_ice(ICE_BIN, folder_vol, f"SELECT count(DISTINCT {column}) FROM v")
+        assert r_vol[1] == [["400000"]], f"SET {column} = {value}{where}: {r_vol[1]} different values in 400000 rows"
+for column, value in [("r", "epoch(now())"), ("k", "a + 1")]:
+    r_vol = run_ice(ICE_BIN, folder_vol, f"EXPLAIN ANALYZE UPDATE v SET {column} = {value}")
+    assert r_vol[0] == "OK" and parse_reused(r_vol[2]) > 0, f"SET {column} = {value} reused 0 chunks"
 
 print(
     f"seed {SEED} rounds {ROUNDS} reused_update {total_update_reused} "

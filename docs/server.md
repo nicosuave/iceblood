@@ -49,7 +49,7 @@ The [ADBC driver](../pkg/adbc/README.md) is a native shared library. It contains
 To keep the engine out of the client's process, set `adbc.iceblood.process` to `true`: the driver then starts the `iceblood` on the `PATH`, or the one that `ICEBLOOD_BINARY` or `adbc.iceblood.engine` names. [What a crash in the engine means for the client](../pkg/adbc/README.md#limits). To build the driver from source:
 
 ```sh
-blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
+packaging/driver.sh libadbc_driver_iceblood.so --release   # .dylib on macOS, .dll on Windows
 ```
 
 From Python, it needs `pip install adbc_driver_manager pyarrow`:
@@ -87,6 +87,8 @@ with adbc.connect(driver=driver, db_kwargs=options) as conn:
 
 > [!NOTE]
 > Reads also open a transaction, which occupies one of the server's `--transactions` slots until it ends. Use `autocommit=True` for read-only connections.
+
+If the answer to a commit is lost, or with autocommit on the answer to a statement that may change something, the call fails with SQLSTATE `08007`: the change may have been made, so check the tables before running it again.
 
 ### HTTP
 
@@ -223,7 +225,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 | `--wait-timeout SECONDS` | none | How long a query may wait for its turn, within 2 seconds, before it is refused with 503 `53300` |
 | `--query-timeout SECONDS` | none | How long a statement may run, from 1 to 86,400 (waiting for a turn doesn't count), before it is cancelled with 499 `57014` |
 | `--max-result MB` | none | Maximum uncompressed Arrow buffer bytes of one statement's result before it fails with 413 `54000`, or ends early once rows were sent |
-| `--transactions N` | `4` | Maximum open transactions (up to 64), each pinned to an engine process. Requires `--allow-writes` |
+| `--transactions N` | `4` | Maximum open transactions (up to 64), each pinned to an engine process. Without `--allow-writes`, only [PostgreSQL clients](postgresql.md#transactions) have them, read-only |
 | `--transaction-timeout SECONDS` | `3600` | Maximum duration of a transaction, at most 86400 |
 | `--max-upload-bytes BYTES` | `10000000000` (10 GB) | Maximum raw upload bytes held at once per caller across open transactions (with `--auth-config`/OAuth), or per transaction without identities |
 | `--max-uploads-total BYTES` | `20000000000` (20 GB) | Maximum total raw upload bytes held across all open transactions on the server |
@@ -248,7 +250,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 
 ## Execution
 
-- **Process isolation**: Queries execute in managed engine subprocesses (up to `3 * --queries + --trials + 2`, plus `--transactions` with `--allow-writes`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. The backtrace goes to standard error; on Linux, engines write no core dump, since clients would wait for it. An engine that doesn't acknowledge a cancel within about 5 s (60 s if it buffers unread results of other queries) is terminated and respawned. Spill files are written to a new directory with mode `0700` (`iceblood-serve-*` in `--temp`) and are cleaned up on query completion, worker crash, or server exit.
+- **Process isolation**: Queries execute in managed engine subprocesses (up to `3 * --queries + --trials + 2`, plus `--transactions` with `--allow-writes` or `--pg-listen`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. The backtrace goes to standard error; on Linux, engines write no core dump, since clients would wait for it. An engine that doesn't acknowledge a cancel within about 5 s (60 s if it buffers unread results of other queries) is terminated and respawned. Spill files are written to a new directory with mode `0700` (`iceblood-serve-*` in `--temp`) and are cleaned up on query completion, worker crash, or server exit.
 - **Memory limit**: Each engine holds its query to its part of `--total-memory` (or `--memory`) plus its share of the part of `--cache-memory` that `/dev/shm` doesn't hold (at least an eighth of its share): it evicts cached blocks, then spills, and fails a query that can do neither with SQLSTATE `53200` (see [memory and spilling](performance.md#memory)). An engine whose query keeps growing after that exits, which its clients see as `53200` too. On Linux, `--engine-memory` is a hard limit per engine process: exceeding it terminates the engine and fails its queries, and engines are preferred OOM-killer victims. Raise it if a legitimate query fails with "crashed". macOS and Windows have no equivalent; run the server in a container or VM if clients are untrusted.
 - **Memory runs short** (Linux): The server looks 20 times a second at what the machine, or the cgroup with the least limit, has left. Queries that start get no more than there is, whatever `--total-memory` says, and otherwise wait. Below a tenth, running queries spill what they hold, and idle engines that hold more than 64 MB end. Below a twentieth, when several queries run, the query furthest beyond its part ends with `53200`, one at a time, and transactions last. When only one query runs, it is given a chance to spill: with free swap of at least a tenth of RAM, it is ended only as a last resort if its private and swapped memory exceeds all physical RAM without shrinking for 2 s; without swap, it gets 500 ms unless less than a fortieth of RAM is left. Should the kernel be faster, it ends an engine rather than the server (`oom_score_adj`).
 - **Connection limits**: At most 4,096 concurrent connections, or less if the hard `RLIMIT_NOFILE` is lower (the server raises the soft limit itself). At the limit, a connection that has been silent for a second makes room for a new one. If there is none, new clients wait in the backlog of the operating system (4,096 on Linux, less if `net.core.somaxconn` is), and the server closes connections after each answer until all have been let in. With 6,000 clients that ask for one row again and again (3 cores), the server gives 1,670 answers a second and refuses nobody. See [timeouts](protocol.md#timeouts-and-connection-limits).

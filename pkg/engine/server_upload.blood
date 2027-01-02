@@ -154,7 +154,7 @@ priv fn check_upload_tx_preflight(lake: Lake, server_name: str) fails { Error } 
     let .Some(t) = lake.turn else { return }
     if t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
     if t.reads { fail said("Cannot write to $server_name - transaction is launched in read-only mode") }
-    let local_wrote: bool = lake.turn_dropped.len() > 0 || lake.turn_changed.any(|c: HeldTable| -> bool { !lake.is_temp_place(c.open.name) })
+    let local_wrote: bool = lake.has_local_changes()
     if local_wrote {
         fail said("a transaction can't change both local tables and $server_name: only one database can be written in a transaction")
     }
@@ -495,6 +495,46 @@ priv fn put_opt_client(mut slot: Option<client.Client>, move c: client.Client) n
     if std.mem.replace<Option<client.Client>>(mut slot, .Some(move c)) is .Some(old) { old.close() }
 }
 
+priv fn takes_no_uploads(server_name: str) -> Error { said("server $server_name does not support uploads (it needs a newer iceblood started with --allow-writes)") }
+
+/// Takes the sender's connection out of `held`, or opens one: like that of `existing_slot`, or else a new one, of which it leaves another
+/// in `created_slot` if there was no slot. Fails if the server takes no uploads.
+priv fn sender_client(mut held: Option<client.Client>, mut created_slot: u64, config: client.Config, server_name: str, existing_slot: u64, pool: objstore.Pool) -> client.Client needs { client.Host } fails { Error } {
+    if std.mem.replace<Option<client.Client>>(mut held, .None) is .Some(c) { return move c }
+    if existing_slot != 0 && lease_server_slot(existing_slot) is .Some((lease, ls)) {
+        if !ls.info.supports_uploads() {
+            restore_server_lease(move lease, move ls)
+            fail takes_no_uploads(server_name)
+        }
+        let twin: Option<client.Client> = (try ls.conn.twin()).ok()
+        restore_server_lease(move lease, move ls)
+        if move twin is .Some(c) { return move c }
+    }
+    let (c, info): (client.Client, client.ServerInfo) = client.Client.connect_interruptible(config, || pool.stopped()) catch { ce => fail stopped_or(upload_client_error(ce, server_name), pool) }
+    if !info.supports_uploads() {
+        c.close()
+        fail takes_no_uploads(server_name)
+    }
+    if existing_slot == 0 && created_slot == 0 && (try c.twin()) is .Ok(other) {
+        if exec.create_server_slot(exec.LiveServer { conn: move other, info: info.clone() }) is .Some(h) { created_slot = h }
+    }
+    c
+}
+
+/// Keeps transaction `tx_id` of the server at `slot` alive until `over`, while a local source that reads the same server runs. Its requests go over the
+/// same connection, which the source takes for each of its own, so that they never meet in the transaction.
+priv fn keep_turn_alive(slot: u64, tx_id: str, over: std.sync.Semaphore, pool: objstore.Pool) needs { client.Host } {
+    while !over.acquire_timeout(1, std.time.nanos(UPLOAD_IDLE_KEEPALIVE_NS)) {
+        // Busy, the transaction isn't idle.
+        if lease_server_slot(slot) is .Some((lease, ls)) {
+            let sent: Result<(), client.Error> = try ls.conn.keepalive(tx_id, || pool.stopped())
+            restore_server_lease(move lease, move ls)
+            // Otherwise the source or the first part says why, or the next one gets through.
+            if sent is .Err(_) && pool.stopped() { return }
+        }
+    }
+}
+
 /// Sender task: reads complete IPC parts from `pipe`, opens the remote transaction on part 0,
 /// retries transient part failures (cut connection, 409 55006, 503 53300) with 50 ms..2 s backoff
 /// up to 60 s, and sends a cheap keepalive statement if idle for 20 s between parts.
@@ -525,20 +565,18 @@ priv fn run_upload_sender(
         }
         let msg_opt: Option<UploadMsg> = pipe.with(|p: UploadPipe| -> Option<UploadMsg> { p.pop_timeout(UPLOAD_POLL_MS.to_i64()) })
         let .Some(msg) = move msg_opt else {
-            // Keep an already-open remote transaction alive if the local source is slow (> 20 s between parts).
-            if tx_id.len() > 0 && parts_sent > 0 {
-                let now: u64 = std.sys.Clock.now()
-                if now > last_tx_ns && now - last_tx_ns >= UPLOAD_IDLE_KEEPALIVE_NS {
-                    if std.mem.replace<Option<client.Client>>(mut conn_opt, .None) is .Some(c) {
-                        let ka: Result<(), client.Error> = try c.keepalive(tx_id, || pool.stopped())
-                        put_opt_client(mut conn_opt, move c)
-                        last_tx_ns = std.sys.Clock.now()
-                        if ka is .Err(ce) && (ce.kind == .Cancelled || pool.stopped()) {
-                            final_err = .Some(.Scan { error: .Cancelled })
-                            break
-                        }
+            // Keep an already-open remote transaction alive if the local source is slow (> 20 s before the first part or between parts).
+            if tx_id.len() > 0 && std.sys.Clock.now() - last_tx_ns >= UPLOAD_IDLE_KEEPALIVE_NS {
+                // If there is no connection, the next part says why.
+                if move (try sender_client(mut conn_opt, mut created_slot, config, server_name, existing_slot, pool)) is .Ok(c) {
+                    let ka: Result<(), client.Error> = try c.keepalive(tx_id, || pool.stopped())
+                    put_opt_client(mut conn_opt, move c)
+                    if ka is .Err(ce) && (ce.kind == .Cancelled || pool.stopped()) {
+                        final_err = .Some(.Scan { error: .Cancelled })
+                        break
                     }
                 }
+                last_tx_ns = std.sys.Clock.now()
             }
             continue
         }
@@ -546,55 +584,12 @@ priv fn run_upload_sender(
         match move msg {
             .Done | .Abort => break
             .Part { index, bytes } => {
-                // Connect and verify server upload capability on part 0.
-                let taken: Option<client.Client> = std.mem.replace<Option<client.Client>>(mut conn_opt, .None)
-                let conn: client.Client = match move taken {
-                    .Some(c) => move c,
-                    .None => {
-                        let twinned: Option<client.Client> = if existing_slot != 0 {
-                            if lease_server_slot(existing_slot) is .Some((lease, ls)) {
-                                let ok_up: bool = ls.info.supports_uploads()
-                                if !ok_up {
-                                    restore_server_lease(move lease, move ls)
-                                    final_err = .Some(said("server $server_name does not support uploads (it needs a newer iceblood started with --allow-writes)"))
-                                    pipe.with(|p: UploadPipe| { p.close() })
-                                    break
-                                }
-                                let tw: Option<client.Client> = (try ls.conn.twin()).ok()
-                                restore_server_lease(move lease, move ls)
-                                move tw
-                            } else { .None }
-                        } else { .None }
-
-                        match move twinned {
-                            .Some(c) => move c,
-                            .None => {
-                                let connected: Result<(client.Client, client.ServerInfo), client.Error> = try client.Client.connect_interruptible(config, || pool.stopped())
-                                match move connected {
-                                    .Ok((c, info)) => {
-                                        if !info.supports_uploads() {
-                                            c.close()
-                                            final_err = .Some(said("server $server_name does not support uploads (it needs a newer iceblood started with --allow-writes)"))
-                                            pipe.with(|p: UploadPipe| { p.close() })
-                                            break
-                                        }
-                                        if existing_slot == 0 && created_slot == 0 {
-                                            if (try c.twin()) is .Ok(slot_c) {
-                                                if exec.create_server_slot(exec.LiveServer { conn: move slot_c, info: info.clone() }) is .Some(h) {
-                                                    created_slot = h
-                                                }
-                                            }
-                                        }
-                                        move c
-                                    }
-                                    .Err(ce) => {
-                                        final_err = .Some(stopped_or(upload_client_error(ce, server_name), pool))
-                                        pipe.with(|p: UploadPipe| { p.close() })
-                                        break
-                                    }
-                                }
-                            }
-                        }
+                let conn: client.Client = match move (try sender_client(mut conn_opt, mut created_slot, config, server_name, existing_slot, pool)) {
+                    .Ok(c) => move c,
+                    .Err(e) => {
+                        final_err = .Some(e)
+                        pipe.with(|p: UploadPipe| { p.close() })
+                        break
                     }
                 }
 
@@ -878,7 +873,14 @@ priv fn run_upload_statement(
     let pipe: std.sync.Shared<UploadPipe> = std.sync.Shared.new<UploadPipe>(UploadPipe.new())
     let local_err: Option<Error> = .None
     let send_outcome: UploadSendOutcome = if defer_stream {
-        let ans_res: Result<Answer, Error> = try prepared.run_keeping(pool, j.limits.scan, local_mem, j.limits.dir, false, .None, .None, 0)
+        let ans_res: Result<Answer, Error> = scope {
+            let over: std.sync.Semaphore = std.sync.Semaphore.new(0)
+            let keeper = fork { keep_turn_alive(existing_slot, existing_tx_id, over, pool) }
+            let r: Result<Answer, Error> = try prepared.run_keeping(pool, j.limits.scan, local_mem, j.limits.dir, false, .None, .None, 0)
+            over.release(1)
+            keeper.join_ok()
+            move r
+        }
         match move ans_res {
             .Err(e) => {
                 drop_upload_pipe(move pipe)

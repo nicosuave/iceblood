@@ -1,0 +1,252 @@
+/// Reclaiming stores, dictionaries and nests made during a recursion turn.
+namespace exec
+
+/// Store, dictionary and nest counts currently held by the context.
+pub fn Context.counts(cx: Context) -> (u64, u64, u64) { (cx.stores.len(), cx.dicts.len(), cx.nests.len()) }
+
+priv fn has_chunks(r: Rows) -> bool {
+    if r.chunks.len() > 0 { return true }
+    for p in r.pieces { if has_chunks(p) { return true } }
+    false
+}
+
+/// Adds every dictionary number `>= from` referenced by `r` or its pieces to `out`.
+/// Returns `false` if any reference is out of range of `n_dicts`.
+priv fn collect_rows_dicts(r: Rows, from: u64, n_dicts: u64, mut out: Vec<u64>) -> bool {
+    for c in r.cols {
+        if !c.typ.is_bytes() || c.dict < from { continue }
+        if c.dict >= n_dicts { return false }
+        if !out.contains(c.dict) { out.push(c.dict) }
+    }
+    for p in r.pieces { if !collect_rows_dicts(p, from, n_dicts, mut out) { return false } }
+    true
+}
+
+/// Follows live nests whose `dict` is in `dicts` transitively to every `.Shared` dictionary they reach.
+/// Returns `false` if any reachable nest has a naming form that cannot be followed safely.
+priv fn expand_nests(nests: Vec<Nest>, from: u64, n_dicts: u64, mut dicts: Vec<u64>) -> bool {
+    let at: u64 = 0
+    while at < dicts.len() {
+        let d: u64 = dicts[at]
+        at += 1
+        for x in nests {
+            if x.dict != d || x.kids.len() == 0 { continue }
+            if x.names.len() != x.shape.len() || x.kids.len() != x.shape.len() { return false }
+            for nm in x.names {
+                match nm {
+                    .None => {}
+                    .Shared(child) => {
+                        if child >= n_dicts { return false }
+                        if child >= from && !dicts.contains(child) { dicts.push(child) }
+                    }
+                    _ => { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn renumber_rows_dicts(mut r: Rows, dicts: Vec<u64>, base: u64) {
+    for c in mut r.cols {
+        if c.typ.is_bytes() {
+            if index_in(dicts, c.dict) is .Some(d) { c.dict = base + d }
+        }
+    }
+    for p in mut r.pieces { renumber_rows_dicts(mut p, dicts, base) }
+}
+
+priv fn remap_store(s: u64, base: u64, stores: Vec<u64>) -> Option<u64> {
+    if s < base { return .Some(s) }
+    if index_in(stores, s) is .Some(k) { return .Some(base + k) }
+    .None
+}
+
+priv fn count_rows_refs(r: Rows, dict: u64) -> u64 {
+    let n: u64 = 0
+    for c in r.cols { if c.typ.is_bytes() && c.dict == dict { n += c.vals.len() } }
+    for p in r.pieces { n += count_rows_refs(p, dict) }
+    n
+}
+
+@overflow(wrap)
+priv fn compact_col_dict(mut c: Col, old: parquet.StrTable, mut fresh: parquet.StrTable, mut map: Vec<i64>) {
+    let n: u64 = c.vals.len()
+    let limit: u64 = old.len()
+    for i in 0..n {
+        if !c.has(i) { c.vals[i] = 0; continue }
+        let raw: i64 = c.vals[i]
+        if raw < 0 { continue }
+        let id: u64 = raw.to_u64()
+        if id >= limit { continue }
+        let to: i64 = map[id]
+        if to < 0 {
+            to = fresh.intern(old.at(id)).to_i64()
+            map[id] = to
+        }
+        c.vals[i] = to
+    }
+}
+
+priv fn compact_rows_dict(mut r: Rows, dict: u64, old: parquet.StrTable, mut fresh: parquet.StrTable, mut map: Vec<i64>) {
+    for c in mut r.cols { if c.typ.is_bytes() && c.dict == dict { compact_col_dict(mut c, old, mut fresh, mut map) } }
+    for p in mut r.pieces { compact_rows_dict(mut p, dict, old, mut fresh, mut map) }
+}
+
+@overflow(wrap)
+priv fn compact_slots_dict(mut s: scan.Slots, old: parquet.StrTable, mut fresh: parquet.StrTable, mut map: Vec<i64>) {
+    let n: u64 = s.vals.len()
+    let limit: u64 = old.len()
+    for i in 0..n {
+        if s.nulls && !bit(s.valid, i) { s.vals[i] = 0; continue }
+        let raw: i64 = s.vals[i]
+        if raw < 0 { continue }
+        let id: u64 = raw.to_u64()
+        if id >= limit { continue }
+        let to: i64 = map[id]
+        if to < 0 {
+            to = fresh.intern(old.at(id)).to_i64()
+            map[id] = to
+        }
+        s.vals[i] = to
+    }
+}
+
+priv fn is_bloated(dlen: u64, dsize: u64, refs: u64) -> bool {
+    (dlen > 64 || dsize > 4096) && dlen > refs * 2
+}
+
+/// Compacts bloated kept dictionaries `>= m.dicts` in place (when not pinned by settled stores or nests),
+/// and detaches kept store columns that point into a bloated settled dictionary `< m.dicts`.
+priv fn Context.compact_kept_dicts(mut cx: Context, m: Mark, is_pinned: Vec<bool>, is_nest: Vec<bool>) {
+    for k in 0..is_pinned.len() {
+        if is_pinned[k] || is_nest[k] { continue }
+        let d: u64 = m.dicts + k
+        let dlen: u64 = cx.dicts[d].len()
+        if dlen == 0 { continue }
+        let refs: u64 = 0
+        for s in m.stores..cx.stores.len() { refs += count_rows_refs(cx.stores[s], d) }
+        for x in cx.nests {
+            if x.dict < m.dicts || x.kids.len() == 0 { continue }
+            for q in 0..x.names.len() { if x.names[q] == .Shared(d) { refs += x.kids[q].vals.len() } }
+        }
+        if refs == 0 {
+            cx.dicts[d] = parquet.StrTable.new()
+            continue
+        }
+        if !is_bloated(dlen, cx.dicts[d].size(), refs) { continue }
+        let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut cx.dicts[d], parquet.StrTable.new())
+        let fresh: parquet.StrTable = parquet.StrTable.new()
+        let map: Vec<i64> = Vec.filled<i64>(old.len(), -1)
+        for s in m.stores..cx.stores.len() { compact_rows_dict(mut cx.stores[s], d, old, mut fresh, mut map) }
+        for x in mut cx.nests {
+            if x.dict < m.dicts || x.kids.len() == 0 { continue }
+            for q in 0..x.names.len() { if x.names[q] == .Shared(d) { compact_slots_dict(mut x.kids[q], old, mut fresh, mut map) } }
+        }
+        cx.dicts[d] = move fresh
+    }
+    for s in m.stores..cx.stores.len() {
+        if cx.stores[s].pieces.len() > 0 { continue }
+        let ncols: u64 = cx.stores[s].cols.len()
+        for c in 0..ncols {
+            let col_typ: Type = cx.stores[s].cols[c].typ
+            let d: u64 = cx.stores[s].cols[c].dict
+            if !col_typ.is_bytes() || d == 0 || d >= m.dicts { continue }
+            if cx.nest_of(cx.stores[s].cols[c]) is .Some(_) { continue }
+            let refs: u64 = cx.stores[s].cols[c].vals.len()
+            if refs == 0 { cx.stores[s].cols[c].dict = 0; continue }
+            let dlen: u64 = cx.dicts[d].len()
+            if !is_bloated(dlen, cx.dicts[d].size(), refs) { continue }
+            let fresh: parquet.StrTable = parquet.StrTable.new()
+            let map: Vec<i64> = Vec.filled<i64>(dlen, -1)
+            let taken: Col = std.mem.replace<Col>(mut cx.stores[s].cols[c], Col.new(.Int, 0))
+            compact_col_dict(mut taken, cx.dicts[d], mut fresh, mut map)
+            taken.dict = cx.add_dict(move fresh)
+            cx.stores[s].cols[c] = move taken
+        }
+    }
+}
+
+/// Forgets the tables made since `m` but `tables`, which get new numbers, returned in their order.
+/// Follows list, struct and map columns transitively through live nests, keeping and renumbering only
+/// reachable dictionaries and nests `>= m.dicts`. Dicts below `m.dicts` stay untouched.
+/// Returns `.None` if rows since `m` are on disk, held on to, or a reachable nest cannot be followed safely.
+pub fn Context.keep_since(mut cx: Context, m: Mark, tables: Vec<u64>) -> Option<Vec<u64>> {
+    if cx.held_on.any(|s: u64| -> bool { s >= m.stores }) { return .None }
+    for t in 0..m.tables { if cx.tables[t].store >= m.stores { return .None } }
+    for s in m.stores..cx.stores.len() { if has_chunks(cx.stores[s]) { return .None } }
+    let stores: Vec<u64> = []
+    for t in tables {
+        let s: u64 = cx.tables[t].store
+        if s >= m.stores && !stores.contains(s) { stores.push(s) }
+    }
+    let n_dicts: u64 = cx.dicts.len()
+    let pinned: Vec<u64> = []
+    for s in 0..m.stores { if !collect_rows_dicts(cx.stores[s], m.dicts, n_dicts, mut pinned) { return .None } }
+    for x in cx.nests {
+        if x.dict >= m.dicts || x.kids.len() == 0 { continue }
+        for nm in x.names {
+            if nm is .Shared(d) {
+                if d >= n_dicts { return .None }
+                if d >= m.dicts && !pinned.contains(d) { pinned.push(d) }
+            }
+        }
+    }
+    if !expand_nests(cx.nests, m.dicts, n_dicts, mut pinned) { return .None }
+    let dicts: Vec<u64> = pinned.clone()
+    for s in stores { if !collect_rows_dicts(cx.stores[s], m.dicts, n_dicts, mut dicts) { return .None } }
+    if !expand_nests(cx.nests, m.dicts, n_dicts, mut dicts) { return .None }
+    // In their order, so that each only moves towards the front.
+    stores.sort()
+    dicts.sort()
+    for i in 0..dicts.len() { cx.dicts.swap(m.dicts + i, dicts[i]) }
+    cx.dicts.truncate(m.dicts + dicts.len())
+    let is_pinned: Vec<bool> = [pinned.contains(d) for d in dicts]
+    let is_nest: Vec<bool> = Vec.filled<bool>(dicts.len(), false)
+    let old_nests: Vec<Nest> = std.mem.replace<Vec<Nest>>(mut cx.nests, [])
+    for x in move old_nests {
+        if x.dict < m.dicts {
+            for nm in mut x.names {
+                if nm is .Shared(d) { if index_in(dicts, d) is .Some(k) { nm = .Shared(m.dicts + k) } }
+            }
+            cx.nests.push(move x)
+        } else if x.kids.len() > 0 {
+            if index_in(dicts, x.dict) is .Some(k) {
+                is_nest[k] = true
+                x.dict = m.dicts + k
+                for nm in mut x.names {
+                    if nm is .Shared(d) { if index_in(dicts, d) is .Some(c) { nm = .Shared(m.dicts + c) } }
+                }
+                cx.nests.push(move x)
+            }
+        }
+    }
+    for s in 0..m.stores { renumber_rows_dicts(mut cx.stores[s], dicts, m.dicts) }
+    for i in 0..stores.len() {
+        cx.stores.swap(m.stores + i, stores[i])
+        renumber_rows_dicts(mut cx.stores[m.stores + i], dicts, m.dicts)
+    }
+    cx.stores.truncate(m.stores + stores.len())
+    let moved: Vec<Table> = [cx.tables[t].clone() for t in tables]
+    let out: Vec<u64> = []
+    cx.tables.truncate(m.tables)
+    for i in 0..tables.len() {
+        if tables[i] < m.tables { out.push(tables[i]); continue }
+        if index_in(stores, moved[i].store) is .Some(s) { moved[i].store = m.stores + s }
+        out.push(cx.tables.len())
+        cx.tables.push(moved[i].clone())
+    }
+    let all: Vec<Index> = std.mem.replace<Vec<Index>>(mut cx.indexes, [])
+    for x in move all { if x.store < m.stores { cx.indexes.push(move x) } }
+    let highs: Vec<(u64, u64, u64)> = []
+    for h in cx.highs { if remap_store(h.0, m.stores, stores) is .Some(ns) { highs.push((ns, h.1, h.2)) } }
+    cx.highs = move highs
+    let grouped: Vec<(u64, u64)> = []
+    for g in cx.grouped { if remap_store(g.0, m.stores, stores) is .Some(ns) { grouped.push((ns, g.1)) } }
+    cx.grouped = move grouped
+    let numbered: Vec<(u64, u64, u64)> = []
+    for h in cx.numbered { if remap_store(h.0, m.stores, stores) is .Some(ns) { numbered.push((ns, h.1, h.2)) } }
+    cx.numbered = move numbered
+    cx.compact_kept_dicts(m, is_pinned, is_nest)
+    .Some(move out)
+}

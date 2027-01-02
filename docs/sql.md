@@ -16,7 +16,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `SHOW CREATE [TABLE \| VIEW \| MATERIALIZED VIEW]`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version`, `PRAGMA enable_profiling`, `PRAGMA disable_profiling` |
 | Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `pg_matviews`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_triggers()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_secrets()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
-| Import / export | `COPY ... TO`, `COPY ... FROM`, [`COPY FROM DATABASE`](storage.md#copying-a-database-copy-from-database), [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database), [`iceblood_upload('NAME')`](protocol.md#uploads) (table function over Arrow IPC uploads staged in the current server transaction; usable in `SELECT`, `JOIN`, `INSERT`, `CREATE TABLE AS`, and `MERGE`, refused in views, materialized views, and stored macros) |
+| Import / export | `COPY ... TO`, `COPY ... FROM`, [`COPY FROM DATABASE`](storage.md#copying-a-database-copy-from-database), [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database), [`iceblood_upload('NAME')`](protocol.md#uploads) (table function over Arrow IPC uploads staged in the current server transaction; usable in `SELECT`, `JOIN`, `INSERT`, `CREATE TABLE AS`, and `MERGE`, refused in views, materialized views, and stored macros), [`adbc_query(catalog, sql)`](#adbc-pass-through-queries-adbc_query) (read-only raw SQL against an attached `TYPE adbc` database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)`. `CHECKPOINT`, `VACUUM`, and `ANALYZE` are accepted for scripts written for DuckDB and do nothing: every commit is durable, and the procedures compact files and collect statistics |
 | Indexes for lookups and search | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
@@ -56,6 +56,11 @@ EXECUTE recent(region := 'eu');
 - **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
 - **Views** can't use macros, types, sequences, variables, or temporary tables, since other sessions and engines read them.
 - **Secure views** (`CREATE [OR REPLACE] [TEMP] SECURE VIEW`) act as a security barrier: outer predicates, expressions, and join keys are not pushed below the view's query, underlying column statistics do not cross the barrier, and `EXPLAIN` / `EXPLAIN ANALYZE` show a single `Secure View` node hiding the view's internal plan. Persistent secure views store `iceblood.secure = 'true'` in Iceberg view metadata properties.
+- **ADBC secrets**: `CREATE SECRET name (TYPE adbc, DRIVER '...', [ENTRYPOINT '...'], OPTIONS MAP { 'key': getenv('ENV_VAR'), ... })` stores driver paths and key/value options for [`ATTACH ... (TYPE adbc)`](adbc.md). `MAP { ... }` option values accept `getenv('VAR')`, empty maps, and trailing commas. Secret values never appear in `duckdb_secrets()`, errors, `EXPLAIN`, or logs, and `CREATE SECRET (TYPE adbc)` is refused when `enable_external_access` is `false` (`--safe-mode`) or from `iceblood serve` clients.
+
+### ADBC pass-through queries (`adbc_query`)
+
+`adbc_query(catalog, sql)` runs one read-only statement in the dialect of an [attached ADBC database](adbc.md) and returns its result as a table. Rules and examples are in [Queries in the database's own SQL](adbc.md#queries-in-the-databases-own-sql).
 
 | Option | Default | Description |
 |---|---|---|
@@ -292,8 +297,10 @@ What a DuckDB user may notice. See [Functions](functions.md#intentional-differen
 
 - **`CREATE TYPE`**: Lasts for the session. A column of an `ENUM` type keeps the names itself.
 - **`HUGEINT` in files**: `COPY` writes `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
+- **Lists of old Parquet writers**: If the repeated group of a `LIST` has no annotation and a single field, which repeats too, the elements are structs with a list in them, as the format's rules and PyArrow have it. DuckDB leaves the struct out.
 - **Errors in pruned rows**: Files, row groups, and rows that a filter, a top-N query, `MIN`, or `MAX` rules out are not evaluated, so an expression that would fail for them raises no error.
 - **`MERGE`**: Raises an error if several source rows match one target row. DuckDB takes one of them.
+- **`MAP_KEY_VALUE` in Parquet files**: An optional or required group without an annotation around one of `MAP_KEY_VALUE` is the map itself, null where the group is. DuckDB reads a struct with the map in it.
 
 ### Different results
 
@@ -365,7 +372,7 @@ The `VARIANT` type stores arbitrary semi-structured values using the Parquet/Ice
 
 ### Storage, shredding, and Arrow
 
-- **Reading**: Supported in Parquet, ORC, and Avro, including inside structs, lists, and maps. Shredded variant columns are reconstructed across heterogeneous file schemas. Field-only projections (`v.a`, `v.b.c::DATE`, `v.l[1].x`) read only the relevant shredded sub-columns, and predicates on shredded fields prune files and row groups using column min/max bounds.
+- **Reading**: Supported in Parquet, ORC, and Avro, including inside structs, lists, and maps. Shredded variant columns are reconstructed across heterogeneous file schemas. Field-only projections (`v.a`, `v.b.c::DATE`, `v.l[1].x`) read only the relevant shredded sub-columns, and predicates on shredded fields prune files and row groups using column min/max bounds. A variant whose `metadata` is null, and a `value` or `typed_value` that repeats, raise an error.
 - **Writing & Spark interop**: Variant shredding is controlled by the table property `write.parquet.shred-variants = 'true'` (off by default in Iceberg). When creating a table with a `VARIANT` column, `CREATE TABLE` automatically sets `write.parquet.shred-variants = 'true'` (unless overridden) for fast field projections, and sets `read.parquet.vectorization.enabled = 'false'` so Spark (Iceberg 1.12's vectorized reader currently fails on files containing shredded variants) can still read the table. If Spark is the primary reader, set `write.parquet.shred-variants = 'false'` instead.
 - **Shredding layout**: When enabled, top-level `VARIANT` columns are shredded per insert: any object field present in at least 10% of rows is promoted to a typed sub-column using its dominant type (up to 300 shredded columns), with min/max bounds written to Parquet and (when all values match the shredded type) Iceberg manifests. Mixed integer widths in a shredded field are widened to the largest integer type present. Variants nested inside lists or structs are written unshredded.
 - **Arrow**: Exposed as the `arrow.parquet.variant` extension type (a struct of `metadata` and `value` binary fields).

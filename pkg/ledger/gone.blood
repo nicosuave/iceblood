@@ -1,9 +1,9 @@
-/// Tables in a directory, without a catalog, that are dropped while others commit to them.
+/// Tables and views in a directory, without a catalog, that are dropped while others commit to them.
 ///
-/// DROP doesn't exclude a commit, as a rename does with [[objstore.hold_place]], which not every file system has. So a
-/// commit looks for the version before its own once more after it wrote, and takes its version back if that is gone. DROP moves the directory away in
-/// one step, or, where that can't be, looks for versions that came while it removed files. One of the two sees the other: a version is either written
-/// before DROP's last look, or after the version before it was removed.
+/// On a local disk DROP has the place for itself, see [[objstore.hold_place]]: it looks once more whether the table is still there, and moves the directory
+/// away in one step. Not every file system has locks, though, and no store does. So a commit looks for the version before its own once more after it
+/// wrote, and takes its version back if that is gone, and DROP looks for versions that came while it removed files. One of the two sees the other: a version
+/// is either written before DROP's last look, or after the version before it was removed.
 namespace ledger
 
 priv const REMOVE_TRIES: u64 = 10
@@ -74,7 +74,8 @@ priv fn taken_back(o: Open, dir: str, v: u64, body: Vec<u8>, pool: objstore.Pool
     true
 }
 
-/// The metadata files in `dir` with their versions. Without the directory there are none.
+/// The metadata files in `dir` with their versions, lowest first: whoever removes old ones has to go by number, as a stop on the way would leave a gap
+/// otherwise, and a writer that holds the version below it would fill the gap and take that for a commit. Without the directory there are none.
 priv fn versions_in(dir: str, pool: objstore.Pool) -> Vec<(u64, str)> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let names: Vec<str> = pool.list("$dir/metadata") catch {
         objstore.StoreError.Local { kind: .Some(.NotFound), .. } => return []
@@ -82,6 +83,7 @@ priv fn versions_in(dir: str, pool: objstore.Pool) -> Vec<(u64, str)> needs { ob
     }
     let out: Vec<(u64, str)> = []
     for n in names { if version_in(n) is .Some(v) { out.push((v, "$dir/metadata/$n")) } }
+    out.sort_by(|a: (u64, str), b: (u64, str)| -> std.Ordering { a.0.cmp(b.0) })
     out
 }
 
@@ -91,31 +93,154 @@ priv fn version_in(name: str) -> Option<u64> {
     try std.text.parse_u64(name[1..name.find(".") ?? name.len()])
 }
 
-/// Removes the table `o`, with everything in its directory.
-pub fn drop_folder(o: Open, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
-    let .Folder { dir, .. } = o.home.clone() else { return }
+/// Removes the table `o`, with everything in its directory, and says whether it was still there. Another table or view that has the name by now stays. Fails
+/// if there are other tables in the directory.
+pub fn drop_folder(o: Open, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let .Folder { dir, .. } = o.home.clone() else { return false }
     pool.forget_meta(dir)
     if objstore.is_local(dir) {
-        let at: str = objstore.local_path(dir).clone()
-        let id: std.Uuid = std.Uuid.v4() catch { _ => fail .Unsupported { what: "dropping a table without random numbers" } }
-        // Listings leave out names with a dot. A link would move without what it leads to.
-        let away: str = "${at[0..at.rfind("/") ?? 0]}/.dropped-${id.text()}"
-        if at.contains("/") && (try std.sys.Fs.read_link(at)).is_err() && (try std.sys.Fs.rename(at, away)).is_ok() {
-            // A writer that found its way into the directory before it moved can still make a file there.
-            for _ in 0..REMOVE_TRIES { if (try std.sys.Fs.remove_tree(away)).is_ok() { return } }
-            fail .Wrong { what: "the table is dropped, but $away, where its files are now, can't be removed" }
-        }
-        // Another DROP was faster.
-        if !(std.sys.Fs.exists(at) ?? true) { return }
+        check_childless(dir, tables_inside(dir, pool)?)?
+        let .Some((held, away, left)) = set_aside(o, dir, pool)? else { return false }
+        // The next DROP knows by this lock that the files are being removed, see [[finish_drop]]. It ends with the process.
+        defer objstore.let_place(move held)
+        if away.len() > 0 { remove_away(away, "table")?; return true }
+        pool.remove_all(left) catch { e => fail store_error(e) }
+        let _ = remove_empty(objstore.local_path(dir).clone())
+    } else {
+        let all: Vec<objstore.Found> = pool.list_tree(dir) catch { e => fail store_error(e) }
+        check_childless(dir, inside_among(dir, all))?
+        // Without its metadata it is no table any more, whatever happens to the rest.
+        for metadata in [true, false] { pool.remove_all([f.url.clone() for f in all if f.url.starts_with("$dir/metadata/") == metadata]) catch { e => fail store_error(e) } }
+        // This is what came meanwhile.
+        remove_under(dir, pool)?
     }
-    // Without its metadata it is no table any more, whatever happens to the rest.
-    remove_under("$dir/metadata", pool)?
-    remove_under(dir, pool)?
     loop {
         let late: Vec<str> = []
         for (_, url) in versions_in(dir, pool)? { if file_or_none(url, pool)? is .Some(b) && is_of(b, o.doc.text("table-uuid")) { late.push(url.clone()) } }
-        if late.len() == 0 { return }
+        if late.len() == 0 { return true }
         pool.remove_all(late) catch { e => fail store_error(e) }
+    }
+}
+
+/// Takes the table `o` out of its place `dir`, if it is still there. Returns its own lock with the directory where its files are now, or, if it can't be
+/// moved, with those of its files that are left.
+priv fn set_aside(o: Open, dir: str, pool: objstore.Pool) -> Option<(Option<std.os.Fd>, str, Vec<str>)> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let at: str = objstore.local_path(dir).clone()
+    let place: Option<std.os.Fd> = objstore.hold_place(dir, true)
+    defer objstore.let_place(move place)
+    if !has_table(o, dir, pool)? { return .None }
+    // It goes along when the directory moves.
+    let held: Option<std.os.Fd> = hold_dir(at, .Exclusive)
+    errdefer objstore.let_place(move held)
+    check_childless(dir, tables_inside(dir, pool, true)?)?
+    let away: str = away_from(at)?
+    // A link would move without what it leads to.
+    let linked: bool = (try std.sys.Fs.read_link(at)).is_ok()
+    if !linked && (try std.sys.Fs.rename(at, away)).is_ok() { return .Some((move held, move away, [])) }
+    // Files that are open keep a directory where it is on Windows. What comes here later isn't in this list, so it stays.
+    let all: Vec<objstore.Found> = if linked { [] } else { pool.list_tree(dir) catch { e => fail store_error(e) } }
+    remove_under("$dir/metadata", pool)?
+    if linked { std.sys.Fs.remove(at) catch { e => fail store_error(.Unwritten { path: at.clone(), kind: e.kind }) } }
+    .Some((move held, "", [f.url.clone() for f in all if !f.url.starts_with("$dir/metadata/")]))
+}
+
+/// Whether the newest version in `dir` is one of the table `o`.
+priv fn has_table(o: Open, dir: str, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let all: Vec<(u64, str)> = versions_in(dir, pool)?
+    if all.len() == 0 { return false }
+    file_or_none(all[all.len() - 1].1, pool)? is .Some(b) && is_of(b, o.doc.text("table-uuid"))
+}
+
+/// A new name beside `at` for what is removed from there. Listings leave out names with a dot.
+priv fn away_from(at: str) -> str needs { std.sys.Random } fails { LedgerError } {
+    let id: std.Uuid = std.Uuid.v4() catch { _ => fail .Unsupported { what: "dropping a table without random numbers" } }
+    if (try at.rfind("/")).ok() is .Some(cut) { "${at[0..cut]}/$DROPPED${id.text()}" } else { "$DROPPED${id.text()}" }
+}
+
+priv fn remove_away(away: str, kind: str) needs { std.sys.Fs } fails { LedgerError } {
+    // A writer that found its way into the directory before it moved can still make a file there.
+    for _ in 0..REMOVE_TRIES { if (try std.sys.Fs.remove_tree(away)).is_ok() { return } }
+    fail .Wrong { what: "the $kind is dropped, but $away, where its files are now, can't be removed" }
+}
+
+/// Removes the view `v` in the directory `dir`, and says whether it was still there: not if another client dropped or replaced it. Nothing else there
+/// goes, as tables may be in the schema of that name.
+pub fn drop_view_folder(v: View, dir: str, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let own: str = view_dir(dir)
+    if !objstore.is_local(dir) {
+        remove_under(own, pool)?
+        return true
+    }
+    let .Some((held, away)) = set_view_aside(v, dir, pool)? else { return false }
+    defer objstore.let_place(move held)
+    if away.len() > 0 { remove_away(away, "view")? }
+    true
+}
+
+/// As [[set_aside]] for the view `v`. Where it can't be moved it is gone afterwards.
+priv fn set_view_aside(v: View, dir: str, pool: objstore.Pool) -> Option<(Option<std.os.Fd>, str)> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let (at, own): (str, str) = (objstore.local_path(dir).clone(), objstore.local_path(view_dir(dir)).clone())
+    let place: Option<std.os.Fd> = objstore.hold_place(dir, true)
+    defer objstore.let_place(move place)
+    if !(view_folder(v.name, dir, pool)? is .Some(now) && now.uuid == v.uuid && now.storage_table == v.storage_table) { return .None }
+    // What a link leads to is somebody else's.
+    if (try std.sys.Fs.read_link(at)).is_ok() {
+        std.sys.Fs.remove(at) catch { e => fail store_error(.Unwritten { path: at.clone(), kind: e.kind }) }
+        return .Some((.None, ""))
+    }
+    let held: Option<std.os.Fd> = hold_dir(own, .Exclusive)
+    errdefer objstore.let_place(move held)
+    let away: str = away_from(at)?
+    if (try std.sys.Fs.rename(own, away)).is_err() {
+        remove_under(view_dir(dir), pool)?
+        away = ""
+    }
+    // The directory stays if there is more in it: it is a schema, too, then.
+    std.sys.Fs.remove(at) ?? ()
+    .Some((move held, move away))
+}
+
+/// Removes the directory `at` if there are only empty ones in it, from the inside out, and says whether it is gone. One that gets a file meanwhile stays.
+pub fn remove_empty(at: str) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(at) ?? return false {
+        if e.name == objstore.LOCK_FILE { std.sys.Fs.remove("$at/${e.name}") ?? return false; continue }
+        if !(e.kind is .Dir) || !remove_empty("$at/${e.name}") { return false }
+    }
+    (try std.sys.Fs.remove(at)).is_ok()
+}
+
+/// Locks the directory `at` itself. `.None` where that can't be done, as on Windows, which opens no directories, and on file systems without locks, or
+/// if another process has it and `how` doesn't wait.
+priv fn hold_dir(at: str, how: std.os.FlockMode) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(at, .Read) else { return .None }
+    if (try std.sys.Fs.lock(fd, how)) is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+/// Removes the directory `away`, which a DROP gave a name with [[DROPPED]], once that DROP has ended. Nobody misses it if it was removed without a lock:
+/// the DROP takes what is gone as done.
+pub fn finish_drop(away: str) needs { std.sys.Fs } fails { LedgerError } {
+    let held: Option<std.os.Fd> = hold_dir(away, .Exclusive)
+    defer objstore.let_place(move held)
+    std.sys.Fs.remove_tree(away) catch { e => fail store_error(.Unwritten { path: e.path.clone(), kind: e.kind }) }
+}
+
+/// Removes what DROPs that were stopped left beside the local table or view that was in `dir`. Any that goes on, or may, is left alone.
+pub fn finish_drops_beside(dir: str) needs { std.sys.Fs } {
+    if !objstore.is_local(dir) { return }
+    let at: str = objstore.local_path(dir).clone()
+    let cut: u64 = at.rfind("/") ?? return
+    let above: str = at[0..cut].clone()
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(above) ?? return
+    for e in entries {
+        if !(e.kind is .Dir) || !e.name.starts_with(DROPPED) { continue }
+        let held: Option<std.os.Fd> = hold_dir("$above/${e.name}", .ExclusiveNonBlocking)
+        // The next DROP tries again what can't be removed now.
+        if held is .Some(_) { std.sys.Fs.remove_tree("$above/${e.name}") ?? () }
+        objstore.let_place(move held)
     }
 }
 

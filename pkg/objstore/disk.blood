@@ -83,7 +83,7 @@ pub struct Disk {
     priv page_evicts: std.sync.Atomic<u64>,
     /// Monotonic ns when `count` was last polled during page reads.
     priv heard_at: std.sync.Atomic<u64>,
-    /// How many sweeps removed anything, as of the last look.
+    /// Twice the sweeps that removed anything, as of the last look.
     priv sweeps: std.sync.Atomic<u64>,
     /// Files of shared memory that this process has mapped (`kept_maps.blood`).
     priv maps: Shared<Mutex<Maps>>,
@@ -256,7 +256,10 @@ priv fn Disk.map_all(d: Disk, url: str, some: Vec<Stored>) -> Option<FromDisk> n
         if i > 0 && some[i - 1].off == s.off && some[i - 1].len == s.len { continue }
         let pin: Option<Pin> = match d.take_map(url, s) {
             .Some(p) => .Some(move p),
-            .None => match d.map(url, s) { .Some(m) => .Some(d.lend_map(url, s, move m)), .None => .None },
+            .None => {
+                let age: u64 = d.maps_age()
+                match d.map(url, s) { .Some(m) => .Some(d.lend_map(url, s, move m, age)), .None => .None }
+            }
         }
         let .Some(p) = move pin else {
             out.free()
@@ -299,10 +302,11 @@ pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std
                 out.bodies.push_linear(move p)
                 continue
             }
+            let age: u64 = d.maps_age()
             match d.map(url, s) {
                 .Some(m) => {
                     out.ranges.push(Range { off: s.off, len: s.len })
-                    out.bodies.push_linear(d.lend_map(url, s, move m))
+                    out.bodies.push_linear(d.lend_map(url, s, move m, age))
                 }
                 .None => {}
             }
@@ -486,21 +490,30 @@ priv fn sum_of(d: Disk, s: Stored, bytes: [u8]) -> Vec<u8> {
     sum
 }
 
+/// How often [[new_file]] makes a directory.
+priv const DIR_TRIES: u64 = 4
+
+/// Creates the file at `path` in `dir`, the directory of an object, which the first file of the object makes. A sweep removes a directory that it
+/// finds empty, which can be this one before the file is in it. With the file there it stays.
+priv fn new_file(d: Disk, dir: str, path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    for _ in 0..DIR_TRIES {
+        match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
+            .Ok(f) => return move f,
+            .Err(e) => if !(e.kind is .NotFound) { fail e.clone() },
+        }
+        // Shared memory that is gone went with its server, and must not come back.
+        if d.shared { let _ = std.sys.Fs.stat(d.dir)? }
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+}
+
 /// Writes the file `name` with `bytes` and then `end`, so that nobody ever sees a part of it.
 priv fn write_new(d: Disk, dir: str, name: str, bytes: [u8], end: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let (pid, nonce) = std.sys.Fs.temp_seed(dir)
     let part: str = "$dir/.$name.$pid.$nonce"
     let done: Result<(), std.sys.IoError> = try {
-        let f: std.os.Fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)) {
-            .Ok(f) => move f
-            // The first range of its object.
-            .Err(_) => {
-                // Shared memory that is gone went with its server, and must not come back.
-                if d.shared { let _ = std.sys.Fs.stat(d.dir)? }
-                std.sys.Fs.make_dir_all(dir)?
-                std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)?
-            }
-        }
+        let f: std.os.Fd = new_file(d, dir, part)?
         let wrote: Result<(), std.sys.IoError> = try {
             std.sys.Fs.write_all(f, bytes)?
             std.sys.Fs.write_all(f, end)?
@@ -517,8 +530,18 @@ priv fn write_new(d: Disk, dir: str, name: str, bytes: [u8], end: [u8]) needs { 
 
 priv fn push_u64(mut b: Vec<u8>, x: u64) { for k in 0..8 { b.push(((x >> (k * 8)) & 255).to_u8()) } }
 
-/// The file `count`: the bytes there, those written since all were counted, sweeps that removed pages, and sweeps that removed anything.
+/// The file `count`: the bytes there, those written since all were counted, sweeps that removed pages, and twice the sweeps that removed anything.
+/// The last is odd while a sweep runs. If its process is killed before it has said what it removed, the next one finds it odd and says so.
 priv const COUNT_BYTES: u64 = 32
+
+priv fn write_count(fd: std.os.Fd, held: u64, since: u64, evicts: u64, sweeps: u64) needs { std.sys.Fs } {
+    let now: Vec<u8> = []
+    push_u64(mut now, held)
+    push_u64(mut now, since)
+    push_u64(mut now, evicts)
+    push_u64(mut now, sweeps)
+    let _ = std.sys.Fs.write_at(fd, 0, now) ?? 0
+}
 
 /// Adds `n` to the count of bytes there, which all processes keep together, and makes room when that is due.
 /// The first that notices does it, and the others go on. With `tidy`, pages that nobody reads any more go too.
@@ -544,30 +567,32 @@ pub fn Disk.say(d: Disk, n: u64, tidy: bool = false) needs { std.sys.Fs } {
         evicts = std.bytes.load_u64_le(old, 16)
         sweeps = std.bytes.load_u64_le(old, 24)
     }
+    // Whoever made it odd held the lock, so it is dead. It may have removed anything.
+    if sweeps % 2 == 1 {
+        sweeps += 1
+        evicts += 1
+    }
     // A process that was killed didn't say what it wrote last, so now and then everything is counted.
     if held > d.most() - d.most() / 16 || since > d.limit / 2 || tidy {
         d.hear()
+        write_count(fd, held, since, evicts, sweeps + 1)
         let (left, dropped, dropped_pages) = sweep(d.dir, d.most(), d.shared)
         held = left
         if dropped_pages { evicts += 1 }
-        if dropped { sweeps += 1 }
+        if dropped { sweeps += 2 }
         since = 0
     }
-    let now: Vec<u8> = []
-    push_u64(mut now, held)
-    push_u64(mut now, since)
-    push_u64(mut now, evicts)
-    push_u64(mut now, sweeps)
-    let _ = std.sys.Fs.write_at(fd, 0, now) ?? 0
+    write_count(fd, held, since, evicts, sweeps)
     d.held.store(held, .Release)
     d.page_evicts.store(evicts, .Release)
     d.note_sweeps(sweeps)
 }
 
-/// Lets go of what is mapped if something was removed since the last look.
-fn Disk.note_sweeps(d: Disk, n: u64) { if d.shared && d.sweeps.swap(n, .AcqRel) != n { d.drop_maps() } }
+/// Lets go of what is mapped if something was removed since the last look. While a sweep runs, `n` is odd and says nothing yet: what is mapped now
+/// may be removed after that.
+fn Disk.note_sweeps(d: Disk, n: u64) { if d.shared && n % 2 == 0 && d.sweeps.swap(n, .AcqRel) != n { d.drop_maps() } }
 
-/// Count of sweeps that removed anything, as of the last look.
+/// Changes with each sweep that removed anything, as of the last look.
 pub fn Disk.sweeps_count(d: Disk) -> u64 { d.sweeps.load(.Acquire) }
 
 /// The ranges that overlap `wanted` and that other processes are fetching for the shared memory now.
@@ -609,11 +634,10 @@ pub fn Disk.renew_claims(d: Disk) needs { std.sys.Fs, std.sys.Clock } {
 pub fn Disk.claim(d: Disk, url: str, at: ReadPlan) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !d.shared { return true }
     let dir: str = d.place(url)
-    std.sys.Fs.make_dir_all(dir) ?? ()
     let mine: Vec<str> = []
     for i in 0..at.offs.len() {
         let path: str = "$dir/${at.offs[i]}-${at.lens[i]}-w"
-        match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
+        match (try new_file(d, dir, path)) {
             .Ok(fd) => {
                 std.sys.Fs.close_quiet(move fd)
                 d.shelf.with(|mut k: Known| { k.claims.insert(path.clone(), true) })
@@ -684,7 +708,8 @@ priv fn sweep(dir: str, limit: u64, shared: bool) -> (u64, bool, bool) needs { s
             if b.name.len() != 32 || !b.name.starts_with(a.name) { continue }
             let at: str = "$dir/${a.name}/${b.name}"
             let inside: Vec<std.sys.DirEntry> = listed(at)
-            if inside.len() == 0 { std.sys.Fs.remove_tree(at) ?? () }
+            // Another process may have put a file there since. Then this fails, as it should.
+            if inside.len() == 0 { std.sys.Fs.remove_os(std.path.OsPath.from_str(at)) ?? () }
             for f in inside {
                 let path: str = "$at/${f.name}"
                 let st: std.sys.Stat = std.sys.Fs.stat(path) catch { _ => continue }

@@ -19,6 +19,8 @@ pub struct NewColStat {
 
 /// Metadata for a newly written Parquet data file to register in `ducklake_data_file`.
 pub struct NewDataFile {
+    /// What a transaction calls the file until `COMMIT` gives it an id: a number below zero, or 0 outside of one.
+    pub own_id: i64 = 0,
     pub path: str,
     pub path_is_relative: bool = true,
     pub record_count: u64,
@@ -34,6 +36,7 @@ pub struct NewDataFile {
 
 /// Metadata for a newly written position-delete Parquet file to register in `ducklake_delete_file`.
 pub struct NewDeleteFile {
+    /// Below zero it is the [[NewDataFile.own_id]] of a file of the same commit.
     pub data_file_id: i64,
     /// Prior live delete file for `data_file_id` to expire in the same snapshot, if any.
     pub old_delete_file_id: Option<i64> = .None,
@@ -57,6 +60,10 @@ pub struct LiveDataFile {
     pub delete_url: Option<str>,
     pub delete_file_size: u64,
     pub delete_encryption_key: Vec<u8>,
+    /// Whether it has rows, and its delete file deletes, of snapshots after the one that was asked for. DuckDB makes one file of those
+    /// of several snapshots, and has it in all of them.
+    pub has_later_rows: bool = false,
+    pub has_later_deletes: bool = false,
 }
 
 /// Creation flags for `create_table` and `create_view`.
@@ -98,6 +105,8 @@ pub struct WriteTarget {
     pub part_keys: Vec<i64>,
     pub data_files: Vec<LiveDataFile>,
     pub inlined: Vec<LiveInlinedTable>,
+    /// The last snapshot that deleted rows of data files in the catalog itself, of the deletes that aren't flushed to files yet, or 0.
+    pub last_inlined_delete: i64 = 0,
 }
 
 /// Atomic DML commit payload applied in one DuckLake snapshot.
@@ -110,6 +119,9 @@ pub struct DmlCommit {
     pub expire_inlined: Vec<(str, Vec<i64>)> = [],
     /// When true, expires all live rows in every inlined table of `table_id`.
     pub expire_all_inlined: bool = false,
+    /// Whether the statement went by the rows that were there, so that it might have done something else had others changed them. That
+    /// can be so of a commit that only adds files, such as that of a MERGE which found no match.
+    pub judged: bool = false,
     /// `ducklake_snapshot_changes.changes_made` value (e.g. `inserted_into_table:1`).
     pub change_made: str,
 }
@@ -343,8 +355,10 @@ priv fn open_write_tx(at: scan.SourceCall, auto_init: bool, pool: objstore.Pool,
     let tx: WriteTx = match place.clone() {
         .Sqlite { path } => {
             if !objstore.is_local(path) { fail unsupported("writing to a DuckLake SQLite catalog on remote storage") }
-            let local: str = objstore.local_path(path).clone()
-            let exists: bool = std.sys.Fs.exists(local) ?? false
+            let local: str = catalog_file(objstore.local_path(path).clone())?
+            // A file without bytes is a new database to SQLite, and what a crash leaves of a catalog that was being made, see [[fill_empty]].
+            if auto_init && (has_journal(local) ?? false) && (std.sys.Fs.exists(local) ?? false) { undo_hot(local)? }
+            let exists: bool = (try std.sys.Fs.stat(local)) is .Ok(st) && (st.len > 0 || !(st.kind is .File))
             if !exists {
                 if !auto_init { fail corrupt("DuckLake SQLite catalog does not exist: $local") }
                 let dp: str = default_data_path(place, opt_data_path)
@@ -355,7 +369,7 @@ priv fn open_write_tx(at: scan.SourceCall, auto_init: bool, pool: objstore.Pool,
                 let lock: Option<Locked> = if reads { .None } else { .Some(lock_sqlite(local, pool)?) }
                 let t = WriteTx { place: move place, schema: move schema, sqlite_path: local.clone(), lock: move lock }
                 let read: Result<SqliteImage, Bad> = try {
-                    let Image { file, log, .. } = read_image(local)?
+                    let Image { file, log, .. } = read_image(local, !reads)?
                     load_sqlite_image(open_db(move file, move log)?)?
                 }
                 match move read {
@@ -369,11 +383,15 @@ priv fn open_write_tx(at: scan.SourceCall, auto_init: bool, pool: objstore.Pool,
             let conn: pgclient.Conn = pgclient.Conn.open(config, || pool.stopped()) catch { e => fail refused(e) }
             let t = WriteTx { place: move place, schema: move schema, pg: .Some(move conn) }
             let init_res: Result<(), Bad> = try {
-                let _ = tx_exec_pg(mut t, "BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL TimeZone = 'UTC'; SET LOCAL bytea_output = 'hex'; SET LOCAL DateStyle = 'ISO, YMD'", pool)?
+                let begin: str = "BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL TimeZone = 'UTC'; SET LOCAL bytea_output = 'hex'; SET LOCAL DateStyle = 'ISO, YMD'"
+                let _ = tx_exec_pg(mut t, begin, pool)?
                 if auto_init && !tx_table_exists(mut t, "ducklake_metadata", pool)? {
                     let dp: str = default_data_path(t.place, opt_data_path)
                     if dp.len() == 0 { fail unsupported("initializing a new PostgreSQL DuckLake catalog requires DATA_PATH") }
                     init_ducklake_postgres(mut t, dp, opt_enc ?? false, pool)?
+                } else if auto_init && tx_read_all(mut t, "ducklake_metadata", [], pool)?.rows.len() == 0 {
+                    // to_regclass doesn't keep to the transaction's snapshot: another session has made the catalog since that was taken.
+                    let _ = tx_exec_pg(mut t, "ROLLBACK; $begin", pool)?
                 }
             }
             if move init_res is .Err(e) { tx_rollback(move t); fail e }
@@ -460,7 +478,7 @@ priv fn tx_commit(move tx: WriteTx, pool: objstore.Pool) needs { std.sys.Fs, obj
     if move mysql is .Some(conn) {
         let res: Result<Vec<mysqlclient.Answer>, mysqlclient.Error> = try conn.query_until("COMMIT", || pool.stopped())
         conn.close()
-        if move res is .Err(e) && err is .None { err = .Some(if e is .Server { .. } { mysql_refused(e) } else { .Lost { what: e.message() } }) }
+        if move res is .Err(e) && err is .None { err = .Some(mysql_uncommitted(e)) }
     }
     if move err is .Some(e) { fail e }
 }
@@ -1049,12 +1067,12 @@ priv fn tx_table_write_config(mut tx: WriteTx, path: Vec<str>, pool: objstore.Po
     (move dir, tx.encrypted)
 }
 
-/// Loads the live metadata, files, delete files, and inlined rows of a table for DML.
-pub fn load_write_target(at: scan.SourceCall, path: Vec<str>, pool: objstore.Pool) -> WriteTarget needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+/// Loads the live metadata, files, delete files, and inlined rows of a table for DML, of `snapshot` or else of the newest one.
+pub fn load_write_target(at: scan.SourceCall, path: Vec<str>, pool: objstore.Pool, snapshot: Option<i64> = .None) -> WriteTarget needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let place: Place = place_of_url(at.url)?
     let shown: str = shown_place(place)
     let tx: WriteTx = open_write_tx(at, false, pool, true) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<WriteTarget, Bad> = try tx_load_write_target(mut tx, path, pool)
+    let res: Result<WriteTarget, Bad> = try tx_load_write_target(mut tx, path, snapshot, pool)
     tx_rollback(move tx)
     match move res {
         .Ok(t) => move t
@@ -1062,17 +1080,38 @@ pub fn load_write_target(at: scan.SourceCall, path: Vec<str>, pool: objstore.Poo
     }
 }
 
-priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Pool) -> WriteTarget needs { objstore.Host } fails { Bad } {
+/// The rows of `table` that hold in snapshot `at`, or else in the newest one, of those that have the number `only` in its column.
+priv fn tx_read_live(mut tx: WriteTx, table: str, only: Option<(str, i64)>, prefix: str, at: Option<i64>, pool: objstore.Pool) -> Rows needs { objstore.Host } fails { Bad } {
+    let conds: Vec<(str, SqlVal)> = if only is .Some((name, n)) { [(name.clone(), .Int(n))] } else { [] }
+    if at is .None {
+        conds.push(("${prefix}end_snapshot", .Null))
+        return tx_read_all(mut tx, table, conds, pool)?
+    }
+    let ask = Ask { table: table.clone(), only: only.clone(), live: at, prefix: prefix.clone() }
+    if tx.sqlite_img is .Some(_) {
+        let all: Rows = tx_read_all(mut tx, table, conds, pool)?
+        return filter_local_rows(mut all, ask)?
+    }
+    let got: Vec<Rows> = if tx.pg is .Some(_) { tx_exec_pg(mut tx, query_of(tx.schema, ask), pool)? } else { tx_exec_mysql(mut tx, mysql_query_of(tx.schema, ask), pool)? }
+    if got.len() == 0 { fail corrupt("the catalog returned no result for $table") }
+    let r: Rows = got[0].clone()
+    r.table = table.clone()
+    r
+}
+
+/// The table at `path` in snapshot `at`, or else in the newest one.
+priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, at: Option<i64>, pool: objstore.Pool) -> WriteTarget needs { objstore.Host } fails { Bad } {
     if path.len() < 2 { fail .NoTable }
-    let snap: SnapState = tx_current_snap(mut tx, pool)?
-    let schemas: Vec<Named> = tx_live_schemas(mut tx, pool)?
+    let snap_id: i64 = if at is .Some(n) { n } else { tx_current_snap(mut tx, pool)?.snap_id }
+    let schemas: Vec<Named> = named_in(tx_read_live(mut tx, "ducklake_schema", .None, "", at, pool)?, "schema")?
     let .Some(sc) = schema_at(schemas, path[0..path.len() - 1]) else { fail .NoTable }
     let tname: str = path[path.len() - 1].clone()
-    let .Some(tbl) = child_of(tx_live_tables(mut tx, sc.id, pool)?, .Some(sc.id), tname) else { fail .NoTable }
+    let tables: Vec<Named> = named_in(tx_read_live(mut tx, "ducklake_table", .Some(("schema_id", sc.id)), "", at, pool)?, "table")?
+    let .Some(tbl) = child_of(tables, .Some(sc.id), tname) else { fail .NoTable }
     let dir: str = joined(joined(tx.data_path, sc.path, sc.relative), tbl.path, tbl.relative)
     let norm_dir: str = if dir.len() > 0 && !dir.ends_with("/") { "$dir/" } else { dir }
     let all_cols: Vec<(Life, DlColumn)> = columns_in(tx_read_all(mut tx, "ducklake_column", [("table_id", .Int(tbl.id))], pool)?)?
-    let live_cols: Vec<DlColumn> = columns_at(all_cols, snap.snap_id)
+    let live_cols: Vec<DlColumn> = columns_at(all_cols, snap_id)
     let (plain, declared) = build_table_fields(live_cols)?
     let shaped: tabular.Table = scan.source_table(norm_dir, plain, [], [])
     shaped.declare(declared)
@@ -1080,7 +1119,8 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
     let defaults: Vec<(i32, NewDefault)> = []
     for c in live_cols { if c.default_value is .Some(d) { defaults.push((c.column_id, d.clone())) } }
     // Active partition spec, if any.
-    let pinfo: Rows = tx_read_all(mut tx, "ducklake_partition_info", [("table_id", .Int(tbl.id)), ("end_snapshot", .Null)], pool)?
+    let mine: Option<(str, i64)> = .Some(("table_id", tbl.id))
+    let pinfo: Rows = tx_read_live(mut tx, "ducklake_partition_info", mine, "", at, pool)?
     let active_pid: Option<i64> = if pinfo.rows.len() > 0 {
         .Some(number_of(pinfo, pinfo.rows[0], column(pinfo, "partition_id")?)?)
     } else { .None }
@@ -1095,9 +1135,9 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
         }
     }
     // Live data files & live delete files.
-    let df_rows: Rows = tx_read_all(mut tx, "ducklake_data_file", [("table_id", .Int(tbl.id)), ("end_snapshot", .Null)], pool)?
-    let del_rows: Rows = tx_read_all(mut tx, "ducklake_delete_file", [("table_id", .Int(tbl.id)), ("end_snapshot", .Null)], pool)?
-    let del_by_df: Map<i64, (i64, str, u64, Vec<u8>)> = Map.new()
+    let df_rows: Rows = tx_read_live(mut tx, "ducklake_data_file", mine, "", at, pool)?
+    let del_rows: Rows = tx_read_live(mut tx, "ducklake_delete_file", mine, "", at, pool)?
+    let del_by_df: Map<i64, (i64, str, u64, Vec<u8>, bool)> = Map.new()
     if del_rows.rows.len() > 0 {
         let (did_c, dfid_c, p_c, rel_c, sz_c, key_c): (Col, Col, Col, Col, Col, Col) = (
             column(del_rows, "delete_file_id")?, column(del_rows, "data_file_id")?,
@@ -1107,7 +1147,8 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
         for row in del_rows.rows {
             let url: str = joined(norm_dir, name_of(del_rows, row, p_c)?, flag_of(del_rows, row, rel_c)? ?? true)
             let ek: Vec<u8> = decode_encryption_key(text_of(del_rows, row, key_c)?, objstore.shown_url(url))?
-            del_by_df.insert(number_of(del_rows, row, dfid_c)?, (number_of(del_rows, row, did_c)?, move url, count_of(del_rows, row, sz_c)?, move ek))
+            let later: bool = (int_of(del_rows, row, maybe(del_rows, "partial_max"))? ?? 0) > snap_id
+            del_by_df.insert(number_of(del_rows, row, dfid_c)?, (number_of(del_rows, row, did_c)?, move url, count_of(del_rows, row, sz_c)?, move ek, later))
         }
     }
     let data_files: Vec<LiveDataFile> = []
@@ -1120,13 +1161,14 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
             let df_id: i64 = number_of(df_rows, row, id_c)?
             let url: str = joined(norm_dir, name_of(df_rows, row, p_c)?, flag_of(df_rows, row, rel_c)? ?? true)
             let ek: Vec<u8> = decode_encryption_key(text_of(df_rows, row, key_c)?, objstore.shown_url(url))?
-            let (del_id, del_url, del_sz, del_ek): (Option<i64>, Option<str>, u64, Vec<u8>) = if del_by_df.lookup(df_id) is .Some((d, u, sz, k)) {
-                (.Some(d), .Some(u), sz, k)
-            } else { (.None, .None, 0, []) }
+            let (del_id, del_url, del_sz, del_ek, later): (Option<i64>, Option<str>, u64, Vec<u8>, bool) = if del_by_df.lookup(df_id) is .Some((d, u, sz, k, x)) {
+                (.Some(d), .Some(u), sz, k, x)
+            } else { (.None, .None, 0, [], false) }
             data_files.push(LiveDataFile {
                 data_file_id: df_id, url: move url, record_count: count_of(df_rows, row, rc_c)?,
                 encryption_key: move ek, delete_file_id: del_id, delete_url: move del_url,
                 delete_file_size: del_sz, delete_encryption_key: move del_ek,
+                has_later_rows: (int_of(df_rows, row, maybe(df_rows, "partial_max"))? ?? 0) > snap_id, has_later_deletes: later,
             })
         }
     }
@@ -1139,8 +1181,9 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
         for row in inl_meta.rows {
             let it_name: str = name_of(inl_meta, row, tn_c)?
             if !tx_table_exists(mut tx, it_name, pool)? { continue }
-            let it_rows: Rows = tx_read_all(mut tx, it_name, [("${prefix}end_snapshot", .Null)], pool)?
+            let it_rows: Rows = tx_read_live(mut tx, it_name, .None, prefix, at, pool)?
             if it_rows.rows.len() == 0 { continue }
+            sort_inlined(mut it_rows, prefix)?
             let rid_c: Col = column(it_rows, "${prefix}row_id")?
             let rids: Vec<i64> = [number_of(it_rows, r, rid_c)? for r in it_rows.rows]
             inlined.push(LiveInlinedTable {
@@ -1151,12 +1194,23 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
             })
         }
     }
+    let last_delete: i64 = 0
+    for (_, begin) in tx_inlined_deletes(mut tx, tbl.id, pool)? { last_delete = std.num.max(last_delete, begin) }
     WriteTarget {
         table_id: tbl.id, table_uuid: tbl.uuid.clone(), schema_id: sc.id,
         dir: move norm_dir, encrypted: tx.encrypted, version: tx.version.clone(),
         fields: move fields, defaults: move defaults, part_id: active_pid, part_spec: move part_spec, part_keys: move part_keys,
-        data_files: move data_files, inlined: move inlined,
+        data_files: move data_files, inlined: move inlined, last_inlined_delete: last_delete,
     }
+}
+
+/// The deletes from data files that DuckDB keeps in the catalog until they are flushed: for each row its file and the snapshot that deleted it.
+priv fn tx_inlined_deletes(mut tx: WriteTx, table_id: i64, pool: objstore.Pool) -> Vec<(i64, i64)> needs { objstore.Host } fails { Bad } {
+    let name: str = "ducklake_inlined_delete_$table_id"
+    if !tx_table_exists(mut tx, name, pool)? { return [] }
+    let r: Rows = tx_read_all(mut tx, name, [], pool)?
+    let (file, begin): (Col, Col) = (column(r, "file_id")?, column(r, "begin_snapshot")?)
+    [(number_of(r, row, file)?, number_of(r, row, begin)?) for row in r.rows]
 }
 
 /// Creates a schema in the DuckLake catalog.
@@ -1623,7 +1677,7 @@ priv fn forget_files(e: Bad, written: Vec<str>, pool: objstore.Pool) needs { std
 
 /// Commits new data files, expired data files, position-delete files, and expired inlined rows in one atomic snapshot. If it can't,
 /// the files `written` for it are removed. The table at `path` was as `seen` when the statement began. False if its columns have
-/// changed since, or if the commit takes rows away, any of its files or rows: the statement has to run again.
+/// changed since, or if the statement [[DmlCommit.judged]], any of its files or rows: it has to run again.
 pub fn commit_dml(at: scan.SourceCall, path: Vec<str>, seen: WriteTarget, commit: DmlCommit, written: Vec<str>, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let shown: str = shown_place(place_of_url(at.url)?)
     let done: Result<bool, Bad> = try change(at, false, pool, |mut tx: WriteTx| -> Result<bool, Bad> {
@@ -1646,26 +1700,34 @@ pub fn commit_dml(at: scan.SourceCall, path: Vec<str>, seen: WriteTarget, commit
 }
 
 priv fn is_unchanged(mut tx: WriteTx, path: Vec<str>, seen: WriteTarget, c: DmlCommit, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
-    let now: Result<WriteTarget, Bad> = try tx_load_write_target(mut tx, path, pool)
+    let now: Result<WriteTarget, Bad> = try tx_load_write_target(mut tx, path, .None, pool)
     match now {
         .Ok(t) => {
-            let takes: bool = c.expire_data_files.len() > 0 || c.new_deletes.len() > 0 || c.expire_inlined.len() > 0 || c.expire_all_inlined
-            t.table_id == seen.table_id && t.dir == seen.dir && t.fields == seen.fields && t.part_id == seen.part_id && (!takes || rows_named(t) == rows_named(seen))
+            has_shape_of(t, seen) && (!c.judged || rows_named(t) == rows_named(seen))
         }
         .Err(e) => if e is .NoTable { false } else { fail e.clone() }
     }
 }
 
-/// The files of a table with those that delete from them, and the rows that are in the catalog.
-priv fn rows_named(t: WriteTarget) -> (Vec<(i64, Option<i64>)>, Vec<(str, Vec<i64>)>) {
+/// Whether `a` is the same table as `b`, with the same columns and partitioning.
+priv fn has_shape_of(a: WriteTarget, b: WriteTarget) -> bool { a.table_id == b.table_id && a.dir == b.dir && a.fields == b.fields && a.part_id == b.part_id }
+
+/// What says which rows a table has: its files with those that delete from them, the rows that are in the catalog, and the last delete there.
+priv fn rows_named(t: WriteTarget) -> (Vec<(i64, Option<i64>)>, Vec<(str, Vec<i64>)>, i64) {
     let files: Vec<(i64, Option<i64>)> = [(f.data_file_id, f.delete_file_id) for f in t.data_files]
     files.sort_by(|a: (i64, Option<i64>), b: (i64, Option<i64>)| -> std.Ordering { a.0.cmp(b.0) })
-    (files, [(i.table_name.clone(), i.row_ids.clone()) for i in t.inlined])
+    (files, [(i.table_name.clone(), i.row_ids.clone()) for i in t.inlined], t.last_inlined_delete)
 }
 
+priv fn file_count(c: DmlCommit) -> i64 { (c.new_files.len() + c.new_deletes.len()).to_i64() }
+
 priv fn tx_commit_dml(mut tx: WriteTx, c: DmlCommit, pool: objstore.Pool) needs { objstore.Host } fails { Bad } {
-    let n_files: i64 = (c.new_files.len() + c.new_deletes.len()).to_i64()
-    let (snap_id, _, _, first_fid) = tx_advance_snap(mut tx, false, 0, n_files, c.change_made, pool)?
+    let (snap_id, _, _, first_fid) = tx_advance_snap(mut tx, false, 0, file_count(c), c.change_made, pool)?
+    tx_change_rows(mut tx, c, snap_id, first_fid, pool)?
+}
+
+/// Writes what `c` does to its table, as part of snapshot `snap_id`. Its files get the ids from `first_fid` on.
+priv fn tx_change_rows(mut tx: WriteTx, c: DmlCommit, snap_id: i64, first_fid: i64, pool: objstore.Pool) needs { objstore.Host } fails { Bad } {
     // Read current next_row_id from ducklake_table_stats.
     let ts_rows: Rows = tx_read_all(mut tx, "ducklake_table_stats", [("table_id", .Int(c.table_id))], pool)?
     let next_row_id: i64 = if ts_rows.rows.len() > 0 {
@@ -1703,22 +1765,11 @@ priv fn tx_commit_dml(mut tx: WriteTx, c: DmlCommit, pool: objstore.Pool) needs 
         if d.old_delete_file_id is .Some(old_id) {
             tx_expire(mut tx, "ducklake_delete_file", "end_snapshot", snap_id, [("delete_file_id", .Int(old_id))], .None, pool)?
         }
-        let dcols: Vec<str> = [
-            "delete_file_id", "table_id", "begin_snapshot", "end_snapshot", "data_file_id",
-            "path", "path_is_relative", "format", "delete_count", "file_size_bytes",
-            "footer_size", "encryption_key", "partial_max",
-        ]
-        let dvals: Vec<SqlVal> = [
-            .Int(fid), .Int(c.table_id), .Int(snap_id), .Null, .Int(d.data_file_id),
-            .Text(d.path.clone()), .Bool(d.path_is_relative), .Text("parquet"), .Int(d.delete_count.to_i64()),
-            .Int(d.file_size_bytes.to_i64()), .Int(d.footer_size.to_i64()),
-            if d.encryption_key.len() > 0 { .Text(d.encryption_key.clone()) } else { .Null },
-            .Null,
-        ]
-        if tx.has_rg_count {
-            dcols.push("row_group_count")
-            dvals.push(.Int(d.row_group_count.to_i64()))
+        let of: i64 = if d.data_file_id >= 0 { d.data_file_id } else {
+            let .Some(i) = c.new_files.find_index(|f: NewDataFile| -> bool { f.own_id == d.data_file_id }) else { fail corrupt("a new delete file has no data file") }
+            first_fid + i.to_i64()
         }
+        let (dcols, dvals) = delete_file_row(d, fid, of, c.table_id, snap_id, tx.has_rg_count)
         tx_insert(mut tx, "ducklake_delete_file", dcols, dvals, pool)?
         fid += 1
     }
@@ -1738,43 +1789,10 @@ priv fn tx_register_new_files(
     let fid: i64 = first_fid
     let rid: i64 = first_row_id
     for f in files {
-        let cols: Vec<str> = [
-            "data_file_id", "table_id", "begin_snapshot", "end_snapshot", "file_order",
-            "path", "path_is_relative", "file_format", "record_count", "file_size_bytes",
-            "footer_size", "row_id_start", "partition_id", "encryption_key", "mapping_id", "partial_max",
-        ]
-        let vals: Vec<SqlVal> = [
-            .Int(fid), .Int(table_id), .Int(snap_id), .Null, .Null,
-            .Text(f.path.clone()), .Bool(f.path_is_relative), .Text("parquet"), .Int(f.record_count.to_i64()),
-            .Int(f.file_size_bytes.to_i64()), .Int(f.footer_size.to_i64()), .Int(rid),
-            if f.partition_id is .Some(pid) { .Int(pid) } else { .Null },
-            if f.encryption_key.len() > 0 { .Text(f.encryption_key.clone()) } else { .Null },
-            .Null, .Null,
-        ]
-        if tx.has_rg_count {
-            cols.push("row_group_count")
-            vals.push(.Int(f.row_group_count.to_i64()))
-        }
+        let (cols, vals) = data_file_row(f, fid, table_id, snap_id, rid, tx.has_rg_count)
         tx_insert(mut tx, "ducklake_data_file", cols, vals, pool)?
         for st in f.col_stats {
-            let scols: Vec<str> = [
-                "data_file_id", "table_id", "column_id", "column_size_bytes", "value_count",
-                "null_count", "min_value", "max_value", "contains_nan", "extra_stats",
-            ]
-            let svals: Vec<SqlVal> = [
-                .Int(fid), .Int(table_id), .Int(st.column_id.to_i64()), .Int(st.column_size_bytes.to_i64()),
-                .Int(st.value_count.to_i64()), .Int(st.null_count.to_i64()),
-                if st.min_value is .Some(m) { .Text(m.clone()) } else { .Null },
-                if st.max_value is .Some(m) { .Text(m.clone()) } else { .Null },
-                if st.contains_nan is .Some(n) { .Bool(n) } else { .Null },
-                if st.extra_stats is .Some(e) { .Text(e.clone()) } else { .Null },
-            ]
-            if tx.has_stats_exact {
-                scols.push("min_is_exact")
-                scols.push("max_is_exact")
-                svals.push(.Bool(st.min_is_exact))
-                svals.push(.Bool(st.max_is_exact))
-            }
+            let (scols, svals) = column_stats_row(st, fid, table_id, tx.has_stats_exact)
             tx_insert(mut tx, "ducklake_file_column_stats", scols, svals, pool)?
         }
         for (pk_idx, pv) in f.partition_values {
@@ -1787,6 +1805,71 @@ priv fn tx_register_new_files(
         fid += 1
     }
     fid
+}
+
+// ---- Rows of the catalog ----
+
+/// The columns and values of `f` in `ducklake_data_file`.
+priv fn data_file_row(f: NewDataFile, id: i64, table_id: i64, snap_id: i64, first_row: i64, has_rg_count: bool) -> (Vec<str>, Vec<SqlVal>) {
+    let cols: Vec<str> = [
+        "data_file_id", "table_id", "begin_snapshot", "end_snapshot", "file_order",
+        "path", "path_is_relative", "file_format", "record_count", "file_size_bytes",
+        "footer_size", "row_id_start", "partition_id", "encryption_key", "mapping_id", "partial_max",
+    ]
+    let vals: Vec<SqlVal> = [
+        .Int(id), .Int(table_id), .Int(snap_id), .Null, .Null,
+        .Text(f.path.clone()), .Bool(f.path_is_relative), .Text("parquet"), .Int(f.record_count.to_i64()),
+        .Int(f.file_size_bytes.to_i64()), .Int(f.footer_size.to_i64()), .Int(first_row),
+        if f.partition_id is .Some(pid) { .Int(pid) } else { .Null },
+        if f.encryption_key.len() > 0 { .Text(f.encryption_key.clone()) } else { .Null },
+        .Null, .Null,
+    ]
+    if has_rg_count {
+        cols.push("row_group_count")
+        vals.push(.Int(f.row_group_count.to_i64()))
+    }
+    (move cols, move vals)
+}
+
+/// Those of `st`, the statistics of a column of data file `file_id`, in `ducklake_file_column_stats`.
+priv fn column_stats_row(st: NewColStat, file_id: i64, table_id: i64, has_exact: bool) -> (Vec<str>, Vec<SqlVal>) {
+    let cols: Vec<str> = [
+        "data_file_id", "table_id", "column_id", "column_size_bytes", "value_count",
+        "null_count", "min_value", "max_value", "contains_nan", "extra_stats",
+    ]
+    let vals: Vec<SqlVal> = [
+        .Int(file_id), .Int(table_id), .Int(st.column_id.to_i64()), .Int(st.column_size_bytes.to_i64()),
+        .Int(st.value_count.to_i64()), .Int(st.null_count.to_i64()),
+        sql_text(st.min_value), sql_text(st.max_value), sql_flag(st.contains_nan), sql_text(st.extra_stats),
+    ]
+    if has_exact {
+        cols.push("min_is_exact")
+        cols.push("max_is_exact")
+        vals.push(.Bool(st.min_is_exact))
+        vals.push(.Bool(st.max_is_exact))
+    }
+    (move cols, move vals)
+}
+
+/// Those of `d`, which deletes from data file `of`, in `ducklake_delete_file`.
+priv fn delete_file_row(d: NewDeleteFile, id: i64, of: i64, table_id: i64, snap_id: i64, has_rg_count: bool) -> (Vec<str>, Vec<SqlVal>) {
+    let cols: Vec<str> = [
+        "delete_file_id", "table_id", "begin_snapshot", "end_snapshot", "data_file_id",
+        "path", "path_is_relative", "format", "delete_count", "file_size_bytes",
+        "footer_size", "encryption_key", "partial_max",
+    ]
+    let vals: Vec<SqlVal> = [
+        .Int(id), .Int(table_id), .Int(snap_id), .Null, .Int(of),
+        .Text(d.path.clone()), .Bool(d.path_is_relative), .Text("parquet"), .Int(d.delete_count.to_i64()),
+        .Int(d.file_size_bytes.to_i64()), .Int(d.footer_size.to_i64()),
+        if d.encryption_key.len() > 0 { .Text(d.encryption_key.clone()) } else { .Null },
+        .Null,
+    ]
+    if has_rg_count {
+        cols.push("row_group_count")
+        vals.push(.Int(d.row_group_count.to_i64()))
+    }
+    (move cols, move vals)
 }
 
 /// Recomputes `ducklake_table_stats` from live data files (preserving monotonic `next_row_id`).

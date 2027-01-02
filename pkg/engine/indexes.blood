@@ -58,55 +58,114 @@ priv fn create_index(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objsto
     for x in scan.text_indexes(o.table, pool) catch { e => fail scan_error(e) } {
         if x.field != f.id || x.by != by { continue }
         if make.absent { return }
-        fail said("column ${f.name} has a text index${if by is .Some(s) { " with the stemmer ${s.name()}" } else { "" }} already; REINDEX adds the data that it lacks")
+        fail has_text_index(f, by)
     }
     let files: Vec<tabular.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
     let name: str = if make.name.len() == 0 && by is .Some(s) { "${make.table[make.table.len() - 1]}_${f.name}_${s.name()}_idx" } else { index_name(make, f) }
-    let ps: Vec<ledger.Piece> = text_parts(j, o, f, name, TextMaking { places: places, by: by }, files, pool, [], o.table)?
-    let _ = ledger.attach(mut o, move ps, [def_prop(text_def(f.id, name, places, by))], mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    let s = Shelf {}
+    let done: Result<(), Error> = try {
+        let ps: Vec<ledger.Piece> = text_parts(j, o, f, name, TextMaking { places: places, by: by }, files, pool, [], o.table, mut s)?
+        let def: (str, str) = def_prop(text_def(f.id, name, places, by))
+        for p in mut ps { p.of = .Some(index_from(def)) }
+        let added: Option<str> = ledger.attach(mut o, move ps, [def], mut lake.rest, pool) catch { e => fail ledger_error(e) }
+        // Another session may have made one meanwhile.
+        if added is .None && !make.absent { fail has_text_index(f, by) }
+    }
+    s.clear()
+    done?
 }
+
+priv fn has_text_index(f: tabular.Field, by: Option<fts.Stemmer>) -> Error { said("column ${f.name} has a text index${if by is .Some(s) { " with the stemmer ${s.name()}" } else { "" }} already; REINDEX adds the data that it lacks") }
 
 priv fn index_name(make: sql.CreateIndex, f: tabular.Field) -> str { if make.name.len() > 0 { make.name.clone() } else { "${make.table[make.table.len() - 1]}_${f.name}_idx" } }
 
-/// Adds the data files that the table's indexes don't cover, joined with the parts that aren't much larger, rewrites parts in an older form, and makes those again that another engine dropped.
+/// Adds the data files that the table's indexes don't cover, joins parts of similar sizes, rewrites parts in an older form, and makes those again that another engine dropped.
+/// If there is nothing of this to do, the table stays as it is.
 priv fn reindex(j: Job, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let o: ledger.Open = open_target(name, mut lake, pool)?
     let files: Vec<tabular.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
     let texts: Vec<scan.TextIndex> = wanted_text(o, pool)?
     let vectors: Vec<scan.VectorIndex> = scan.vector_indexes(o.table, pool) catch { e => fail scan_error(e) }
     let lost: Vec<LostVectors> = lost_vectors(o, vectors)
+    note_gone(o, mut texts, mut vectors, mut lost, pool)?
     if texts.len() + vectors.len() + lost.len() == 0 { fail said("the table has no index; CREATE INDEX makes one") }
     // Those that were made before indexes were noted there are noted now.
     let notes: Vec<(str, str)> = []
     for x in texts { if index_def(o, text_kind(x.by), x.field) is .None { notes.push(def_prop(text_def(x.field, x.name, x.places, x.by))) } }
     for x in vectors { if index_def(o, "ivf.${x.model.metric.name()}", x.field) is .None { notes.push(def_prop(vector_def(x.field, x.name, x.model.metric, Making { whole: x.whole, lists: x.lists, replaces: [] }))) } }
-    if notes.len() > 0 { evolved(o, .SetProps { items: move notes }, false, mut lake, pool)? }
+    if notes.len() > 0 {
+        evolved(o, .SetProps { items: move notes }, false, mut lake, pool)?
+        return reindex(j, name, mut lake, pool)?
+    }
+    let defs: Vec<(str, str)> = o.props_under(INDEX_KEY)
     ledger.open_up(mut o, mut lake.rest, pool) catch { e => fail ledger_error(e) }
-    more_text(j, mut o, texts, files, .Asked, [], o.table.clone(), mut lake, pool)?
-    more_vectors(j, mut o, move vectors, files, .Asked, [], o.table.clone(), mut lake, pool)?
+    more_text(j, mut o, texts, defs, files, .Asked, [], o.table.clone(), mut lake, pool)?
+    more_vectors(j, mut o, move vectors, defs, files, .Asked, [], o.table.clone(), mut lake, pool)?
     for x in lost {
         // Without vectors there is still nothing to make it from.
         let .Some(m) = find_clusters(j, o, x.field, x.metric, x.how.lists ?? 0, files, pool)? else { continue }
-        attach_vectors(j, mut o, x.field, x.name, m, x.how, files, [], [], o.table.clone(), mut lake, pool)?
+        let _ = attach_vectors(j, mut o, x.field, x.name, index_of(defs, "ivf.${x.metric.name()}", x.field.id), m, x.how, files, [], [], o.table.clone(), mut lake, pool)?
     }
 }
 
-/// The same for text indexes `texts`, as far as `when` says. `moved` is what a compaction of the table `before` did.
-priv fn more_text(j: Job, mut o: ledger.Open, texts: Vec<scan.TextIndex>, files: Vec<tabular.Entry>, when: Following, moved: Vec<Rewrite>, before: tabular.Table, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+/// Has the next parts of each index replace those whose files are gone, so that nothing asks for these again.
+priv fn note_gone(o: ledger.Open, mut texts: Vec<scan.TextIndex>, mut vectors: Vec<scan.VectorIndex>, mut lost: Vec<LostVectors>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    for b in scan.gone_parts(o.table, fts.PART_TYPE, pool) catch { e => fail scan_error(e) } {
+        let .Some(id) = b.prop(puffin.ID) else { continue }
+        let stems: Option<str> = b.prop(fts.STEMMER)
+        for x in mut texts { if x.field == b.fields[0] && stems == (if x.by is .Some(s) { .Some(s.name()) } else { .None }) { x.gone.push(id.clone()) } }
+    }
+    for b in scan.gone_parts(o.table, vector.PART_TYPE, pool) catch { e => fail scan_error(e) } {
+        let .Some(id) = b.prop(puffin.ID) else { continue }
+        let metric: Option<str> = b.prop("metric")
+        for x in mut vectors { if x.field == b.fields[0] && metric == .Some(x.model.metric.name()) { x.gone.push(id.clone()) } }
+        for x in mut lost { if x.field.id == b.fields[0] && metric == .Some(x.metric.name()) { x.how.replaces.push(id.clone()) } }
+    }
+}
+
+/// The same for text indexes `texts`, as far as `when` says. `defs` are the table's properties about indexes from when these were listed. `moved` is what a compaction of the table `before` did.
+priv fn more_text(j: Job, mut o: ledger.Open, texts: Vec<scan.TextIndex>, defs: Vec<(str, str)>, files: Vec<tabular.Entry>, when: Following, moved: Vec<Rewrite>, before: tabular.Table, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let s = Shelf {}
+    let done: Result<(), Error> = try attach_more_text(j, mut o, texts, defs, files, when, moved, before, mut s, mut lake, pool)
+    s.clear()
+    done?
+}
+
+priv fn attach_more_text(j: Job, mut o: ledger.Open, texts: Vec<scan.TextIndex>, defs: Vec<(str, str)>, files: Vec<tabular.Entry>, when: Following, moved: Vec<Rewrite>, before: tabular.Table, mut s: Shelf, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let all: Vec<ledger.Piece> = []
     for x in texts {
         let .Some(f) = o.table.field_by_id(x.field) else { continue }
         let more: Vec<tabular.Entry> = [e.clone() for e in files if !x.covered.contains(e.url)]
-        if !is_due(when, more, f.id) && !x.parts.any(|p: scan.IndexPart| -> bool { is_outdated(when, p) }) { continue }
+        let due: bool = is_due(when, more, f.id) || x.parts.any(|p: scan.IndexPart| -> bool { is_outdated(when, p) })
+        if !due && when != .Asked { continue }
         // A part that is as large as they get stays as it is.
         let small: Vec<scan.IndexPart> = [p.clone() for p in x.parts if is_outdated(when, p) || text_bytes(p, files, f.id) < part_bytes(j) / 2]
         let (joined, old) = parts_to_join(small, files, more, when)
-        let made: Vec<ledger.Piece> = text_parts(j, o, f, x.name, TextMaking { places: x.places, by: x.by }, joined, pool, moved, before)?
+        // Without new files it is only worth it if fewer parts are left.
+        if !due && text_part_count(joined, f.id, part_bytes(j)) >= old.len() { continue }
+        old.append_cloned(x.gone)
+        let made: Vec<ledger.Piece> = text_parts(j, o, f, x.name, TextMaking { places: x.places, by: x.by }, joined, pool, moved, before, mut s)?
         // Once all are there, everything that the old ones cover is covered again.
-        if old.len() > 0 { made[made.len() - 1].blob.props.push((puffin.REPLACES, std.text.join(old, " "))) }
-        for p in move made { all.push(move p) }
+        if old.len() > 0 { made[made.len() - 1].blob.props.push((puffin.REPLACES, std.text.join(with_replaced(o.table, old), " "))) }
+        for p in move made { p.of = .Some(index_of(defs, text_kind(x.by), x.field)); all.push(move p) }
     }
     if all.len() > 0 { let _ = ledger.attach(mut o, move all, [], mut lake.rest, pool) catch { e => fail ledger_error(e) } }
+}
+
+/// The parts `old`, and those that they replaced and that the metadata still has for older snapshots. [[ledger.attach]] lets go of a part that is
+/// replaced and with it of what that says of others, which would be back.
+priv fn with_replaced(t: tabular.Table, old: Vec<str>) -> Vec<str> {
+    let (there, before): (Map<str, bool>, Vec<str>) = (Map.new(), [])
+    for f in t.statistics {
+        for b in f.blobs {
+            let .Some(id) = b.prop(puffin.ID) else { continue }
+            if old.contains(id) { before.append_cloned(b.replaces()) }
+            there.insert(id, true)
+        }
+    }
+    let out: Vec<str> = old.clone()
+    for id in before { if there.contains(id) && !out.contains(id) { out.push(id.clone()) } }
+    out
 }
 
 /// What other parts call the one with head `head` of an index of column `field`, made on snapshot `at`. A head ends
@@ -131,6 +190,26 @@ priv fn text_bytes(p: scan.IndexPart, files: Vec<tabular.Entry>, id: i32) -> u64
     n
 }
 
+/// Where the part ends that begins with file `from`, and how many bytes of column `id` it takes. It has one file at least.
+priv fn text_part_end(files: Vec<tabular.Entry>, from: u64, id: i32, most: u64) -> (u64, u64) {
+    let (end, bytes): (u64, u64) = (from, 0)
+    while end < files.len() && (end == from || bytes < most) {
+        bytes += column_bytes(files[end], id)
+        end += 1
+    }
+    (end, bytes)
+}
+
+/// How many parts [[text_parts]] makes of `files`.
+priv fn text_part_count(files: Vec<tabular.Entry>, id: i32, most: u64) -> u64 {
+    let (n, from): (u64, u64) = (0, 0)
+    while from < files.len() {
+        from = text_part_end(files, from, id, most).0
+        n += 1
+    }
+    std.num.max(n, 1)
+}
+
 /// How a text index is made: with positions, and of stems by a stemmer.
 @derive(Copy)
 priv struct TextMaking {
@@ -138,11 +217,48 @@ priv struct TextMaking {
     priv by: Option<fts.Stemmer>,
 }
 
-/// Makes index parts for column `f` of data files `files`. Without a file there is still one part, which
+/// Where the finished parts of text indexes wait until all are there, as the table gets them in one step. An index can be larger than the memory,
+/// so from some size on they wait in a temporary file, if there is a place for one.
+priv struct Shelf {
+    /// The directory of that file, once it is needed.
+    priv dir: str = "",
+    /// How many bytes wait in memory, and how many in the file.
+    priv held: u64 = 0,
+    priv stored: u64 = 0,
+}
+
+/// Takes the part `bytes`, and says where it is.
+priv fn Shelf.put(mut s: Shelf, j: Job, move bytes: Vec<Vec<u8>>, pool: objstore.Pool) -> Vec<puffin.Chunk> needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 0
+    for x in bytes { n += x.len() }
+    if j.limits.dir.len() == 0 || s.held + n <= j.limits.memory / 8 {
+        s.held += n
+        return chunks_of(move bytes)
+    }
+    if s.dir.len() == 0 {
+        let (pid, nonce) = std.sys.Fs.temp_seed(j.limits.dir)
+        let dir: str = "${j.limits.dir}/iceblood-$pid-$nonce"
+        new_scratch(j.limits.dir, dir)?
+        s.dir = move dir
+        pool.spills_to(s.dir)
+    }
+    let (path, from): (str, u64) = ("${s.dir}/parts", s.stored)
+    for x in move bytes {
+        if x.len() == 0 { continue }
+        puffin.append_chunk(path, s.stored, x) catch { e => fail .Disk { what: "$e" } }
+        s.stored += x.len()
+    }
+    [.Stored { path: move path, at: from, len: n }]
+}
+
+/// Removes the file. Nothing is lost if this fails, and there is nobody to tell.
+priv fn Shelf.clear(s: Shelf) needs { std.sys.Fs } { if s.dir.len() > 0 { std.sys.Fs.remove_tree(s.dir) ?? () } }
+
+/// Makes index parts for column `f` of data files `files`, which wait on `s`. Without a file there is still one part, which
 /// says that the column has an index. Files that a part covers already are taken from
 /// there, and those that a compaction made (`moved`, of the table `before`) from the parts that cover what they were made from, where
 /// these parts aren't much larger than the texts.
-priv fn text_parts(j: Job, o: ledger.Open, f: tabular.Field, name: str, how: TextMaking, files: Vec<tabular.Entry>, pool: objstore.Pool, moved: Vec<Rewrite>, before: tabular.Table) -> Vec<ledger.Piece>
+priv fn text_parts(j: Job, o: ledger.Open, f: tabular.Field, name: str, how: TextMaking, files: Vec<tabular.Entry>, pool: objstore.Pool, moved: Vec<Rewrite>, before: tabular.Table, mut s: Shelf) -> Vec<ledger.Piece>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let out: Vec<ledger.Piece> = []
@@ -150,22 +266,18 @@ priv fn text_parts(j: Job, o: ledger.Open, f: tabular.Field, name: str, how: Tex
     let blobs: Vec<scan.TextBlob> = scan.text_blobs(o.table, f.id, how.by, pool) catch { e => fail scan_error(e) }
     let from: u64 = 0
     loop {
-        let mine: Vec<tabular.Entry> = []
-        let bytes: u64 = 0
-        while from < files.len() && (mine.len() == 0 || bytes < most) {
-            bytes += column_bytes(files[from], f.id)
-            mine.push(files[from].clone())
-            from += 1
-        }
+        let (end, bytes) = text_part_end(files, from, f.id, most)
+        let mine: Vec<tabular.Entry> = [e.clone() for e in files[from..end]]
+        from = end
         let merged: Option<fts.Built> = if blobs.len() == 0 { .None } else { merged_text(j, o.table, f, how, mine, bytes, blobs, moved, before, pool) catch { Error.Scan { .. } | Error.Disk { .. } => .None, e => fail e } }
         let t: fts.Built = match move merged {
             .Some(x) => move x,
             .None => built_text(j, o.table, f, how, mine, pool)?,
         }
         let blob = puffin.Blob { typ: fts.PART_TYPE, fields: [f.id], props: [(fts.HEAD, "${t.head}"), ("name", name.clone())] }
-        if how.by is .Some(s) { blob.props.push((fts.STEMMER, s.name())) }
-        if o.table.snapshot is .Some(s) { blob.snapshot = s.id; blob.props.push((puffin.ID, part_name(s.id, f.id, t.bytes[t.bytes.len() - 1]))); blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0) }
-        out.push(ledger.Piece { blob: move blob, bytes: chunks_of(move t.bytes) })
+        if how.by is .Some(x) { blob.props.push((fts.STEMMER, x.name())) }
+        if o.table.snapshot is .Some(now) { blob.snapshot = now.id; blob.props.push((puffin.ID, part_name(now.id, f.id, t.bytes[t.bytes.len() - 1]))); blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0) }
+        out.push(ledger.Piece { blob: move blob, bytes: s.put(j, move t.bytes, pool)? })
         if from >= files.len() { return out }
     }
 }

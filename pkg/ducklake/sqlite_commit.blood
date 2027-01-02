@@ -3,7 +3,8 @@
 /// whoever opens it after a crash puts it back as it was.
 ///
 /// A writer holds the lock on `RESERVED_BYTE` from before it reads until it has committed. To write, it also takes those that
-/// readers need. Blood's range locks belong to the open file, so they also hold against other sessions of this process.
+/// readers need. Whoever undoes a journal takes only these.
+/// Blood's range locks belong to the open file, so they also hold against other sessions of this process.
 namespace ducklake
 
 priv const PENDING_BYTE: u64 = 0x4000_0000
@@ -18,6 +19,8 @@ priv const LEFT_TRIES: u64 = 10
 
 priv const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
 priv const SECTOR: u64 = 512
+/// Without these first bytes, its magic number and how many pages it has, a journal says nothing.
+priv const JOURNAL_START: u64 = 12
 
 /// An SQLite file that nobody else writes to until it is closed.
 priv struct Locked {
@@ -42,24 +45,78 @@ priv fn lock_range(fd: std.os.Fd, path: str, start: u64, len: u64, pool: objstor
     }
 }
 
+/// Takes a lock if nobody has one in its way.
+priv fn try_lock(fd: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { Bad } {
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, how)
+    let .Err(e) = got else { return true }
+    if !(e.kind is .WouldBlock | .Denied) { fail .Refused { what: "the file system can't lock this SQLite file, which writes need" } }
+    false
+}
+
+/// Whether nobody else has the lock on `RESERVED_BYTE`. Windows can't tell without taking a lock, so there this takes a shared one for a moment, as
+/// SQLite does. Whoever wants to write at that moment tries again.
+priv fn is_unreserved(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { Bad } {
+    let tested: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .RangeTestExclusive { start: RESERVED_BYTE, len: 1 })
+    let .Err(e) = tested else { return true }
+    if e.kind is .WouldBlock | .Denied { return false }
+    if !try_lock(fd, .RangeShared { start: RESERVED_BYTE, len: 1 })? { return false }
+    std.sys.Fs.lock(fd, .RangeUnlock { start: RESERVED_BYTE, len: 1 }) catch { _ => fail .Refused { what: "the file system can't unlock this SQLite file, which writes need" } }
+    true
+}
+
+/// Whether somebody has the lock on `PENDING_BYTE`, which a writer keeps from before its first change of the file until its last. Readers have it for a
+/// moment only. Where the system can't tell, nobody has it.
+priv fn is_being_written(path: str) -> bool needs { std.sys.Fs } {
+    let Ok(fd) = try std.sys.Fs.open(path, .Read) else { return false }
+    let tested: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .RangeTestExclusive { start: PENDING_BYTE, len: 1 })
+    std.sys.Fs.close_quiet(move fd)
+    tested is .Err(e) && e.kind is .WouldBlock | .Denied
+}
+
+/// Takes the lock on `RESERVED_BYTE`, unless somebody else has it or a journal is there. Whoever finds both takes the journal for that of a
+/// writer that lives, and reads the file as it is. So as in SQLite, this first locks the file as a reader: nobody can begin to change it
+/// then, and without a journal it is whole.
+priv fn reserve(l: Locked) -> bool needs { std.sys.Fs } fails { Bad } {
+    // The reader's lock would be in the way of a writer that is about to commit, so this doesn't take it for nothing.
+    if !is_unreserved(l.fd)? { return false }
+    if !try_lock(l.fd, .RangeShared { start: PENDING_BYTE, len: 1 })? { return false }
+    let is_reader: bool = try_lock(l.fd, .RangeShared { start: SHARED_FIRST, len: SHARED_SIZE })?
+    std.sys.Fs.lock(l.fd, .RangeUnlock { start: PENDING_BYTE, len: 1 }) catch { _ => fail local_error(l.path) }
+    // As in SQLite, a journal that can't be opened is one. [[undo_hot]] says what is wrong with it.
+    if !is_reader || (has_journal(l.path) ?? true) || !try_lock(l.fd, .RangeExclusive { start: RESERVED_BYTE, len: 1 })? { return false }
+    std.sys.Fs.lock(l.fd, .RangeUnlock { start: SHARED_FIRST, len: SHARED_SIZE }) catch { _ => fail local_error(l.path) }
+    true
+}
+
 /// Opens the SQLite file at `path` to change it. If a writer crashed, this undoes what it had written.
 priv fn lock_sqlite(path: str, pool: objstore.Pool) -> Locked needs { std.sys.Fs, objstore.Host } fails { Bad } {
-    let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone() }
-    let done: Result<(), Bad> = try {
-        lock_range(l.fd, path, RESERVED_BYTE, 1, pool)?
-        // The writers of a write-ahead log don't take that lock, but have the file locked as readers for as long as they are connected.
-        let head: Vec<u8> = piece(path, 0, HEAD_BYTES) catch { _ => fail local_error(path) }
-        if has_journal(path) || head.len() > 18 && head[18] == 2 {
-            be_alone(l, pool)?
-            l.alone = true
+    let until: u64 = std.sys.Clock.now() + LOCK_NS
+    loop {
+        let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone() }
+        let is_mine: bool = false
+        let done: Result<(), Bad> = try {
+            if reserve(l)? {
+                // The writers of a write-ahead log don't take that lock, but have the file locked as readers for as long as they are connected.
+                let head: Vec<u8> = piece(path, 0, HEAD_BYTES) catch { _ => fail local_error(path) }
+                if head.len() > 18 && head[18] == 2 {
+                    be_alone(l, pool)?
+                    l.alone = true
+                }
+                is_mine = true
+            }
         }
-        if has_journal(path) { undo(l)? }
-    }
-    if move done is .Err(e) {
+        if move done is .Err(e) {
+            unlock(move l)
+            fail e
+        }
+        if is_mine { return l }
+        // A journal is undone with no lock left from above.
         unlock(move l)
-        fail e
+        if has_journal(path) ?? true { undo_hot(path)? }
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        if std.sys.Clock.now() >= until { fail .Refused { what: "another connection keeps this SQLite file locked" } }
+        std.sys.Clock.sleep(std.time.millis(LOCK_AGAIN_MS))
     }
-    l
 }
 
 /// Gives up the locks.
@@ -75,19 +132,18 @@ priv fn be_alone(l: Locked, pool: objstore.Pool) needs { std.sys.Fs, objstore.Ho
     lock_range(l.fd, l.path, SHARED_FIRST, SHARED_SIZE, pool)?
 }
 
-/// Undoes what a writer that crashed had written to the file at `path`, unless somebody else has it open or may not write to it.
-priv fn undo_left(path: str) needs { std.sys.Fs } {
-    let Ok(fd) = try std.sys.Fs.open(path, .ReadWrite) else { return }
-    let l = Locked { fd: move fd, path: path.clone() }
+/// Undoes what a writer that crashed had written to the file at `path`, unless somebody else has it open. This never takes the lock on
+/// `RESERVED_BYTE`, by which others tell the journal of a writer that lives.
+priv fn undo_hot(path: str) needs { std.sys.Fs } fails { Bad } {
+    let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone() }
     let done: Result<(), Bad> = try {
-        for (start, len) in [(RESERVED_BYTE, 1u64), (PENDING_BYTE, 1u64), (SHARED_FIRST, SHARED_SIZE)] {
-            std.sys.Fs.lock(l.fd, .RangeExclusive { start: start, len: len }) catch { _ => fail local_error(path) }
-        }
-        if has_journal(path) { undo(l)? }
+        if is_unreserved(l.fd)?
+            && try_lock(l.fd, .RangeExclusive { start: PENDING_BYTE, len: 1 })?
+            && try_lock(l.fd, .RangeExclusive { start: SHARED_FIRST, len: SHARED_SIZE })?
+            && has_journal(path)? { undo(l)? }
     }
-    // The caller finds the journal again if this failed.
-    let _ = done is .Ok(_)
     unlock(move l)
+    if move done is .Err(e) { fail e }
 }
 
 // ---- The journal ----
@@ -203,15 +259,28 @@ priv fn drop_journal(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     sync_beside(path)
 }
 
-/// Writes a file that is on the disk when this returns.
-priv fn write_durable(path: str, bytes: [u8], how: std.sys.OpenHow) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, how)?
+/// Writes a file that is on the disk when this returns. `mode` has its permissions, or `.None` for the usual ones. After a failure
+/// it is gone, unless it couldn't be opened: then whatever is there is somebody else's.
+/// The first `last` bytes are zero until the others are on the disk.
+priv fn write_durable(path: str, bytes: [u8], how: std.sys.OpenHow, mode: Option<u32> = .None, last: u64 = 0) needs { std.sys.Fs, objstore.Host } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, mode ?? 0o644)?
+    if mode is .Some(m) { objstore.Files.set_mode(fd, m) }
     let done: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, bytes)?
+        if last > 0 {
+            std.sys.Fs.write_all(fd, Vec.filled<u8>(last, 0))?
+            std.sys.Fs.write_all(fd, bytes[last..])?
+            std.sys.Fs.sync(fd, .Stable)?
+            write_whole(fd, 0, bytes[0..last])?
+        } else {
+            std.sys.Fs.write_all(fd, bytes)?
+        }
         std.sys.Fs.sync(fd, .Stable)?
     }
     std.sys.Fs.close_quiet(move fd)
-    if move done is .Err(e) { fail e }
+    if move done is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail e
+    }
 }
 
 // ---- Commits ----
@@ -219,7 +288,7 @@ priv fn write_durable(path: str, bytes: [u8], how: std.sys.OpenHow) needs { std.
 /// Copies the pages that are committed in the write-ahead log to the file, and removes the log. Until it is gone, reading it again gives the same.
 priv fn absorb_log(l: Locked) needs { std.sys.Fs } fails { Bad } {
     let name: str = "${l.path}-wal"
-    if !(std.sys.Fs.exists(name) ?? false) { return }
+    if !(std.sys.Fs.exists(name) catch { _ => fail local_error(name) }) { return }
     let done: Result<(), std.sys.IoError> = try {
         let head: Vec<u8> = piece(l.path, 0, HEAD_BYTES)?
         let log: Vec<u8> = std.sys.Fs.read(name)?
@@ -243,20 +312,23 @@ priv fn replace(l: Locked, move bytes: Vec<u8>, pool: objstore.Pool) needs { std
     // SQLite keeps nothing in the page that has the locks.
     if bytes.len() > PENDING_BYTE { fail unsupported("an SQLite catalog of more than 1 GB") }
     if !l.alone { be_alone(l, pool)? }
+    rewrite(l, move bytes)?
+}
+
+/// As [[replace]], for a file that nobody else reads or writes until `l` is closed.
+priv fn rewrite(l: Locked, move bytes: Vec<u8>) needs { std.sys.Fs, objstore.Host } fails { Bad } {
     absorb_log(l)?
     let old: Vec<u8> = std.sys.Fs.read(l.path) catch { _ => fail local_error(l.path) }
     // Whether it has a write-ahead log stays as it was.
-    for i in 18..20u64 { bytes[i] = old[i] }
+    if old.len() >= HEAD_BYTES { for i in 18..20u64 { bytes[i] = old[i] } }
     let random: Vec<u8> = std.sys.Random.bytes(4) catch { _ => fail unsupported("random number generator unavailable") }
     let journal: str = "${l.path}-journal"
-    let noted: Result<(), std.sys.IoError> = try {
-        write_durable(journal, journal_of(old, page_size_of(old), be_u32(random, 0)), .Truncate)?
-        sync_beside(l.path)
-    }
-    if noted is .Err(_) {
-        std.sys.Fs.remove(journal) ?? ()
-        fail local_error(journal)
-    }
+    // As in SQLite, whoever can open the file can undo what was written to it. A system without permissions says 0.
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(l.fd) catch { _ => fail local_error(l.path) }
+    let mode: Option<u32> = if st.mode == 0 { .None } else { .Some(st.mode.to_u32() & 0o777) }
+    // The sums in a journal don't find every page that a loss of power kept from the disk, so as in SQLite it counts only once all are there.
+    write_durable(journal, journal_of(old, page_size_of(bytes), be_u32(random, 0)), .Truncate, mode, JOURNAL_START) catch { _ => fail local_error(journal) }
+    sync_beside(l.path)
     let done: Result<(), std.sys.IoError> = try {
         overwrite(l.fd, bytes)?
         drop_journal(l.path)?
@@ -268,23 +340,76 @@ priv fn replace(l: Locked, move bytes: Vec<u8>, pool: objstore.Pool) needs { std
     }
 }
 
+/// Empties the journal and the log that an older file at `path` left behind, and returns whether there were any. Otherwise they would be
+/// taken for those of the new file, and put the old one's pages into it.
+priv fn empty_left(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let was_left: bool = false
+    for name in ["$path-journal", "$path-wal"] {
+        let fd: std.os.Fd = std.sys.Fs.open(name, .ReadWriteNoFollow) catch { e => if e.kind is .NotFound { continue } else { fail e } }
+        let done: Result<(), std.sys.IoError> = try {
+            // If another session has made the catalog by now, the name may be that of its own journal. The file that is open here isn't.
+            if (try std.sys.Fs.stat(path)) is .Ok(st) && st.len > 0 { fail std.sys.io(.Exists, path) }
+            std.sys.Fs.truncate(fd, 0)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if move done is .Err(e) { fail e }
+        was_left = true
+    }
+    was_left
+}
+
+/// Removes an empty journal and log beside a new file, unless somebody uses it already. They do no harm, but SQLite takes a file with a
+/// log for one in WAL mode.
+priv fn drop_empty(path: str) needs { std.sys.Fs } {
+    let Ok(fd) = try std.sys.Fs.open(path, .ReadWrite) else { return }
+    let done: Result<(), std.sys.IoError> = try {
+        // Whoever has a journal open has the file locked as a reader too.
+        for (start, len) in [(PENDING_BYTE, 1u64), (SHARED_FIRST, SHARED_SIZE)] {
+            std.sys.Fs.lock(fd, .RangeExclusive { start: start, len: len })?
+        }
+        for name in ["$path-journal", "$path-wal"] {
+            if (try std.sys.Fs.stat(name)) is .Ok(st) && st.len == 0 { std.sys.Fs.remove(name)? }
+        }
+    }
+    let _ = done is .Ok(_)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Makes the empty file at `path` one of `bytes`, and makes it first if it isn't there. This is a transaction as SQLite has them, so a crash leaves an empty
+/// file, or one with a journal that empties it, and nobody reads it half written.
+priv fn fill_empty(path: str, bytes: [u8]) needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    if (try write_durable(path, [], .CreateNew)) is .Err(e) && !(e.kind is .Exists) { fail local_error(path) }
+    let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone(), alone: true }
+    let done: Result<(), Bad> = try {
+        for (start, len) in [(RESERVED_BYTE, 1u64), (PENDING_BYTE, 1), (SHARED_FIRST, SHARED_SIZE)] {
+            if !try_lock(l.fd, .RangeExclusive { start: start, len: len })? { fail made_meanwhile() }
+        }
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(l.fd) catch { _ => fail local_error(path) }
+        // With a journal it is another session's that has crashed since.
+        if st.len > 0 || has_journal(path)? { fail made_meanwhile() }
+        rewrite(l, bytes.to_vec())?
+    }
+    unlock(move l)
+    if move done is .Err(e) { fail e }
+}
+
 /// Makes a new file of `bytes` at `path`, where nobody else may have made one meanwhile.
 priv fn create_sqlite(path: str, bytes: [u8]) needs { std.sys.Fs, objstore.Host } fails { Bad } {
     std.sys.Fs.make_dir_all(folder_of(path)) catch { _ => fail local_error(path) }
+    let was_left: bool = empty_left(path) catch { e => if e.kind is .Exists { fail made_meanwhile() } else { fail local_error(e.path) } }
     let temporary: str = "$path.iceblood-tmp-${new_uuid_bad()?}"
+    let is_linked: bool = false
     let done: Result<(), std.sys.IoError> = try {
         write_durable(temporary, bytes, .Truncate)?
-        let linked: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))
-        if linked is .Err(e) {
-            if e.kind is .Exists { fail e.clone() }
-            // The file system may have no links.
-            write_durable(path, bytes, .CreateNew)?
-        }
-        sync_beside(path)
+        is_linked = (try std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))).is_ok()
+        if is_linked { sync_beside(path) }
     }
     std.sys.Fs.remove(temporary) ?? ()
-    if done is .Err(e) {
-        if e.kind is .Exists { fail .Raced { what: "another session has just created this catalog" } }
-        fail local_error(path)
-    }
+    if done is .Err(_) { fail local_error(path) }
+    // There is a file already, or the file system has no links.
+    if !is_linked { fill_empty(path, bytes)? }
+    if was_left { drop_empty(path) }
 }
+
+priv fn made_meanwhile() -> Bad { .Raced { what: "another session has just created this catalog" } }

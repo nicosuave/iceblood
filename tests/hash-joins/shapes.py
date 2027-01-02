@@ -49,6 +49,7 @@ SHAPES = [
     ('40 million pairs, summed', 'SELECT sum(a.v * b.h) FROM sales a JOIN sales b ON a.o = b.o'),
     ('payload of 1 column', 'SELECT count(*), sum(p0) FROM sales s JOIN wide d ON s.o = d.o'),
     ('payload of 8 columns', 'SELECT count(*), ' + ', '.join(f'sum(p{i})' for i in range(8)) + ' FROM sales s JOIN wide d ON s.o = d.o'),
+    ('sum over five tables', 'WITH t AS (SELECT i, i*i*i*i*i AS i5 FROM (SELECT generate_series i FROM generate_series(1,150))), t3 AS (SELECT a.i ai, b.i bi, c.i ci, a.i5 + b.i5 + c.i5 i5 FROM t a, t b, t c WHERE a.i < b.i AND b.i < c.i) SELECT ai, bi, ci, d.i, e.i FROM t3, t d, t e WHERE d.i < e.i AND e.i5 = t3.i5 + d.i5 AND t3.ci < d.i'),
 ]
 
 
@@ -68,7 +69,7 @@ print(f'{"ms":36}{"iceblood":>10}{"DuckDB":>10}')
 for name, sql in SHAPES:
     if ONLY not in name:
         continue
-    named = re.sub(rf'(FROM|JOIN|,) ({"|".join(tables)})\b(?=( \w+)? ?)', lambda m: f"{m[1]} '{DIR}/{m[2]}.parquet'" + ('' if re.match(r' (?!ON|WHERE|JOIN)\w+', sql[m.end():]) else f' {m[2]}'), sql)
+    named = sql if sql.startswith('WITH ') else re.sub(rf'(FROM|JOIN|,) ({"|".join(tables)})\b(?=( \w+)? ?)', lambda m: f"{m[1]} '{DIR}/{m[2]}.parquet'" + ('' if re.match(r' (?!ON|WHERE|JOIN)\w+', sql[m.end():]) else f' {m[2]}'), sql)
     try:
         r = subprocess.run([BIN, '--no-init', '--repeat', '3', named], capture_output=True, text=True, timeout=60)
         if r.returncode:

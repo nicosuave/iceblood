@@ -9,6 +9,8 @@ const editor = document.querySelector('#editor')
 const access = document.querySelector('#access')
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
+// Inside a post: the results alone, and the page around the frame keeps the keyboard and what the notebook doesn't scroll.
+const player = new URLSearchParams(location.search).has('player')
 const mac = /Mac|iPhone|iPad/.test(navigator.platform)
 let api = null
 let page = 0n
@@ -31,25 +33,32 @@ function lend(bytes, body) {
   return r
 }
 
-// The engine. One that is to stop, or that stopped by itself, is replaced by a new one, as a query can't be interrupted.
+// How long a query that is to stop may take for it, in ms. The engine hears of it only when it waits for the network.
+const PATIENCE = 500
+
+// The engine. One that doesn't stop a query soon, or that stopped by itself, is replaced by a new one.
 const engine = {
   setup: [],
   files: [],
   worker: null,
+  module: undefined,
   waiting: [],
   ready: false,
   tried: 0,
-  since: 0,
+  since: new Map(), // by the number of a run, when it began
+  stopping: new Map(), // and who ends the engine if it doesn't stop
 
   start() {
     this.ready = false
     const w = (this.worker = new Worker(new URL('./engine.js', import.meta.url), { type: 'module' }))
     w.onmessage = ({ data }) => {
       if (w !== this.worker) return
-      if (data.said) {
+      if (data.module) this.module = data.module
+      else if (data.over) this.over(data.over)
+      else if (data.said) {
         if (!this.ready) for (const file of this.files.slice(this.sent)) w.postMessage({ op: 'add', file })
         this.ready = true
-        for (const json of this.waiting.splice(0)) w.postMessage({ op: 'ask', json })
+        for (const ask of this.waiting.splice(0)) w.postMessage({ op: 'ask', ...ask })
         lend(data.said, (at, n) => api.notebook_hear(page, at, n, now()))
         if (!data.said.length) return
         this.tried = 0
@@ -59,21 +68,37 @@ const engine = {
     }
     w.onerror = (e) => this.wrong(e.message ?? 'the worker could not start')
     this.sent = this.files.length
-    w.postMessage({ op: 'open', setup: this.setup, files: this.files })
+    w.postMessage({ op: 'open', module: this.module, setup: this.setup, files: this.files })
   },
 
-  // Answers for the engine, as one that is stopped can't.
   stop(id) {
-    const said = encoder.encode(JSON.stringify({ Failed: { id, line: 0, column: 0, what: 'interrupted', us: Math.round((performance.now() - this.since) * 1000) } }))
-    const message = new Uint8Array([...encoder.encode(`${said.length} 0\n`), ...said])
-    lend(message, (at, n) => api.notebook_hear(page, at, n, now()))
-    this.replace()
+    if (!this.since.has(id) || this.stopping.has(id)) return
+    this.stopping.set(id, setTimeout(() => this.end(), PATIENCE))
+    if (!this.ready) return this.end()
+    this.worker.postMessage({ op: 'ask', json: JSON.stringify({ Stop: { id } }) })
   },
 
-  replace() {
+  over(id) {
+    clearTimeout(this.stopping.get(id))
+    this.stopping.delete(id)
+    this.since.delete(id)
+  },
+
+  // Answers for the engine, which computes and hears nothing. What else it ran starts again with the next one.
+  end() {
+    for (const id of this.stopping.keys()) {
+      const said = encoder.encode(JSON.stringify({ Failed: { id, line: 0, column: 0, what: 'interrupted', us: Math.round((performance.now() - this.since.get(id)) * 1000) } }))
+      const message = new Uint8Array([...encoder.encode(`${said.length} 0\n`), ...said])
+      lend(message, (at, n) => api.notebook_hear(page, at, n, now()))
+    }
+    this.replace(true)
+  },
+
+  replace(again = false) {
     this.worker.terminate()
     this.waiting = []
-    api.notebook_died(page)
+    for (const id of [...this.since.keys()]) this.over(id)
+    api.notebook_died(page, again)
     if (++this.tried > 3) return this.wrong('it stops again and again')
     this.start()
     draw.soon()
@@ -96,10 +121,11 @@ const engine = {
 
   ask(json) {
     // The window may ask in the middle of a call into it, which has to be over before it hears more.
-    if (json.startsWith('{"Run"')) this.since = performance.now()
+    const run = json.startsWith('{"Run"') ? JSON.parse(json).Run.id : 0
+    if (run) this.since.set(run, performance.now())
     if (json.startsWith('{"Stop"')) queueMicrotask(() => this.stop(JSON.parse(json).Stop.id))
-    else if (this.ready) this.worker.postMessage({ op: 'ask', json })
-    else this.waiting.push(json)
+    else if (this.ready) this.worker.postMessage({ op: 'ask', json, run })
+    else this.waiting.push({ json, run })
   },
 }
 
@@ -209,6 +235,7 @@ function listen() {
   canvas.addEventListener(
     'wheel',
     (e) => {
+      if (player && Math.abs(e.deltaY) >= Math.abs(e.deltaX) && api.notebook_at_end(page, e.deltaY > 0)) return
       e.preventDefault()
       const each = (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1) * (16 / zoom)
       send(6, mods(e) | (1 << 22), -e.deltaX * each, -e.deltaY * each)
@@ -242,8 +269,8 @@ function listen() {
     e.preventDefault()
     show(e.dataTransfer.files)
   })
-  // Another link in the same tab.
-  addEventListener('hashchange', () => linked() !== null && location.reload())
+  // Back, forward, and another link in the same tab.
+  addEventListener('popstate', () => turn())
 }
 
 function show(files) {
@@ -260,14 +287,70 @@ chooser.onchange = () => {
 // The notebook in the page's address: `#sql=`, which servers don't see, or `?sql=`.
 const linked = () => new URLSearchParams(location.hash.slice(1)).get('sql') ?? new URLSearchParams(location.search).get('sql')
 const linkTo = (text) => `${location.origin}${location.pathname}#sql=${encodeURIComponent(text)}`
-const copy = (text) => navigator.clipboard?.writeText(text).catch(console.error)
+
+// What sample.json and notebooks.json say. The first notebook is at the address of the demo itself, each other one at its own below that.
+let sample = {}
+let notebooks = []
+const base = new URL('./', import.meta.url)
+const texts = new Map()
+const textOf = (path) => {
+  if (!texts.has(path)) texts.set(path, load(path, 'text').catch((e) => (texts.delete(path), Promise.reject(e))))
+  return texts.get(path)
+}
+
+// The notebook that the address asks for: what notebooks.json says of its page, its name, its text, and whether its cells wait until they are told to run.
+async function asked() {
+  const slug = location.pathname.slice(base.pathname.length).split('/')[0]
+  const own = notebooks.find((n) => n.slug && n.slug === slug)
+  const about = own ?? notebooks.find((n) => !n.slug)
+  const given = linked()
+  if (given !== null) return { about, name: 'query.sql', text: given, wait: false }
+  const name = own?.file ?? sample.notebook
+  // What reads hundreds of MB isn't downloaded unasked. `?run` asks.
+  const wait = (sample.waits ?? []).includes(name) && !new URLSearchParams(location.search).has('run')
+  return { about, name, text: await textOf(own ? `./${slug}/notebook.sql` : name), wait }
+}
+
+// Shows the notebook of the address in the window that is open. The last one asked for wins.
+let turns = 0
+async function turn() {
+  const mine = ++turns
+  const { about, name, text, wait } = await asked()
+  if (mine !== turns) return
+  lend(encoder.encode(name), (a, n) => lend(encoder.encode(text), (b, m) => api.notebook_show(page, a, n, b, m)))
+  if (wait) api.notebook_wait(page)
+  if (about) {
+    document.title = about.page
+    document.querySelector('meta[name=description]')?.setAttribute('content', about.description)
+    document.querySelector('link[rel=canonical]')?.setAttribute('href', new URL(about.slug ? `./${about.slug}/` : './', base))
+  }
+  draw.soon()
+}
+
+function visit({ slug }) {
+  history.pushState(null, '', new URL(slug ? `./${slug}/` : './', base))
+  turn().catch(() => location.reload())
+}
+
+// A frame of another site may not use the clipboard by itself, but may copy a selection.
+function copySelected(text) {
+  const from = document.activeElement
+  const field = Object.assign(document.createElement('textarea'), { value: text, style: 'position: fixed; opacity: 0' })
+  document.body.append(field)
+  field.select()
+  document.execCommand('copy')
+  field.remove()
+  from?.focus()
+}
+const copy = (text) => (navigator.clipboard?.writeText(text) ?? Promise.reject()).catch(() => copySelected(text))
 
 async function open() {
   // The text has to be measured with the fonts that it is drawn in.
   await document.fonts.ready
-  const [{ notebook, setup }, module] = await Promise.all([load('./sample.json', 'json'), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
-  const given = linked()
-  const text = given ?? load(notebook, 'text')
+  const [told, list, module] = await Promise.all([load('./sample.json', 'json'), load('./notebooks.json', 'json').catch(() => []), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
+  sample = told
+  notebooks = list
+  const first = asked()
   const env = {
     ...surface.imports(controls(access, () => api.memory.buffer, send)),
     notebook_editor: editing(canvas, editor, bytesAt, insert, send),
@@ -276,23 +359,30 @@ async function open() {
     notebook_link: (p, n) => copy(linkTo(decoder.decode(bytesAt(p, n)))),
     notebook_keep: (p, n) => engine.setup.push(decoder.decode(bytesAt(p, n))),
     notebook_pick: () => chooser.click(),
+    notebook_visit: (p, n) => visit(notebooks.find((x) => x.file === decoder.decode(bytesAt(p, n)))),
   }
   api = (await WebAssembly.instantiate(module, { env })).exports
   api.__wasm_call_ctors?.()
   checkLayout(api)
   surface.fit(1)
-  const dark = matchMedia('(prefers-color-scheme: dark)').matches
-  const [name, body] = [encoder.encode(given === null ? notebook : 'query.sql'), encoder.encode(await text)]
-  page = lend(name, (a, n) => lend(body, (b, m) => api.notebook_open(surface.width, surface.height, dark, a, n, b, m)))
+  const notebook = await first
+  const dark = matchMedia('(prefers-color-scheme: dark)')
+  const [name, body] = [encoder.encode(notebook.name), encoder.encode(notebook.text)]
+  const names = encoder.encode(notebooks.map((n) => n.file).join('\n'))
+  page = lend(name, (a, n) => lend(body, (b, m) => lend(names, (c, l) => api.notebook_open(surface.width, surface.height, dark.matches, a, n, b, m, c, l))))
+  if (notebook.wait) api.notebook_wait(page)
+  if (player) api.notebook_player(page)
+  dark.addEventListener('change', () => { api.notebook_scheme(page, dark.matches); draw.soon() })
   listen()
   send(13, 0, 0, 0)
   draw.now()
   document.body.classList.add('open')
-  canvas.focus()
-  engine.setup = setup
+  if (!player) canvas.focus()
+  engine.setup = sample.setup
   engine.start()
 }
 
+document.documentElement.classList.toggle('player', player)
 open().catch((e) => {
   console.error(e)
   document.querySelector('#loading').textContent = `The notebook can't open here: ${e.message}`

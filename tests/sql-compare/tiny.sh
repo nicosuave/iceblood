@@ -50,9 +50,10 @@ sed -i 's/^\(priv const SPREAD_CHECK: u64 = \).*/\1128/' pkg/exec/unnest.blood
 sed -i 's/^\(priv const APART_ROWS: f64 = \).*/\10.0/' pkg/engine/sets_apart.blood
 sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
 sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
-sed -i 's/^\(priv const UNITE_ALONE: u64 = \).*/\12/; s/^\(priv const SHARE: u64 = \).*/\18/; s/^\(priv const LINED_BYTES: u64 = \).*/\164/; s/^\(priv const LINED_ENDS: u64 = \).*/\116/; s/^\(priv const STRETCH_OF_NEW: u64 = \).*/\15/; s/^\(priv const BY_SHARE: u64 = \).*/\1100/' pkg/parquet/unite.blood
+sed -i 's/^\(priv const UNITE_ALONE: u64 = \).*/\12/; s/^\(priv const SHARE: u64 = \).*/\18/; s/^\(priv const LINED_BYTES: u64 = \).*/\164/; s/^\(priv const LINED_ENDS: u64 = \).*/\116/; s/^\(priv const SETTLED_ENDS: u64 = \).*/\18/; s/^\(priv const STRETCH_OF_NEW: u64 = \).*/\15/; s/^\(priv const BY_SHARE: u64 = \).*/\1100/' pkg/parquet/unite.blood
 sed -i 's/^\(priv const SURE: u64 = \).*/\14/; s/^\(priv const KNOWN_PART: u64 = \).*/\12/; s/^\(priv const RECENT_TEXTS: u64 = \).*/\116/; s/^\(priv const STRETCHED_FROM: u64 = \).*/\164/' pkg/parquet/strings.blood
 sed -i 's/^\(priv const LONG_DICT: u64 = \).*/\12/' pkg/parquet/cursor.blood
+sed -i 's/^\(priv const HASHED_TEXTS: u64 = \).*/\164/' pkg/exec/sieve.blood
 sed -i 's/^\(priv const MAX_LISTED: u64 = \).*/\116/; s/^\(priv const LOOKED: u64 = \).*/\1512/' pkg/exec/table.blood
 sed -i 's/^\(priv const SPARSE_WORDS: u64 = \).*/\164/' pkg/engine/region.blood
 sed -i 's/^\(priv const BIG_SCAN: f64 = \).*/\11000.0/; s/^\(priv const MOST_TEXTS: u64 = \).*/\150/' pkg/engine/region.blood
@@ -74,6 +75,8 @@ sed -i 's/^\(priv const TRIED_ROWS: u64 = \).*/\1256/' pkg/exec/bars.blood
 sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/; s/^\(priv const PART_BITS: u64 = \).*/\12/' pkg/exec/leading.blood
 sed -i 's/^\(priv const PIECE_ROWS: u64 = \).*/\18/; s/^\(priv const COUNTED_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_COUNTED: u64 = \).*/\12/' pkg/exec/leading_groups.blood
 sed -i 's/^\(priv const MIN_ROWS: u64 = \).*/\164/; s/^\(priv const PREFIX: u64 = \).*/\14/' pkg/engine/window_limit.blood
+sed -i 's/^\(priv const MIN_WANTED_ROWS: f64 = \).*/\164.0/; s/^\(priv const MAX_EST_PART_SHARE: f64 = \).*/\10.85/; s/^\(priv const MAX_REAL_PART_SHARE: f64 = \).*/\10.75/; s/^\(priv const MAX_SEMI_PART_SHARE: f64 = \).*/\10.75/; s/^\(priv const MIN_SAMPLE_ROWS: f64 = \).*/\164.0/; s/^\(priv const SEMI_OVERSHOOT: f64 = \).*/\11.5/' pkg/engine/wanted_partitions.blood
+sed -i 's/^\(priv const TOTALS_KEYED_MIN: f64 = \).*/\164.0/' pkg/engine/joined_totals.blood
 sed -i 's/^\(priv const FEW: u64 = \).*/\11/; s/^\(priv const SHORT: u64 = \).*/\14/' pkg/exec/witness.blood
 sed -i 's/^\(priv const MANY_WANTED: u64 = \).*/\12/; s/^\(priv const CUTOFF_BLOCK: u64 = \).*/\13/; s/^\(priv const CUTOFF_BUCKET: u64 = \).*/\11/' pkg/exec/cutoff.blood
 sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/; s/^\(priv const COUNTED_KEYS: u64 = \).*/\18/; s/^\(priv const LOW_BITS: u64 = \).*/\12/; s/^\(priv const KEYS_A_ROW: u64 = \).*/\1512/; s/^\(priv const RADIX_LEAST: u64 = \).*/\14/' pkg/exec/counted.blood

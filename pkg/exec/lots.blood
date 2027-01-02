@@ -9,7 +9,8 @@ namespace exec
 /// A worker's gathered rows, sorted by partition with runs kept in place.
 pub struct PartLot {
     priv cols: Vec<Col>,
-    /// Where each column's strings live: Own(k) indexes `words`, Shared(d) indexes `cx.dicts`, None for non-strings.
+    /// Where each column's strings live: Own(k) indexes `words`, None for non-strings. Never Shared: a lot is read after the statement
+    /// has run, and by then the context has freed or renumbered the dictionaries that only its rows name.
     priv names: Vec<Names>,
     priv words: Vec<parquet.StrTable>,
     priv n: u64,
@@ -55,6 +56,9 @@ priv const MIN_LONG_RUN: u64 = 64
 
 /// Partition count in one lot at or below which piles are cheap and avoid mixing representations.
 priv const FEW_PARTS: u64 = 32
+
+/// How many times more strings than rows of a lot a shared table has before the lot's are looked up one by one.
+priv const SPARSE_LOT: u64 = 8
 
 /// Max distinct strings in a lot's table for the per-lot stack remapping cache.
 priv const SMALL_DICT_CACHE: u64 = 256
@@ -129,14 +133,15 @@ priv fn pile_up_lots(
         }
         for c in 0..types.len() { lot_cols.push(r.cols[o.lead + c].take_rows(short_idx)) }
     }
-    let (lot_names, lot_words) = take_lot_words(mut lot_cols, types, names, o.lead, mut own, kept, n, short_n)
+    let (lot_names, lot_words) = take_lot_words(mut lot_cols, types, names, o.lead, mut own, kept, shared, n, short_n)
     let lot = PartLot { cols: move lot_cols, names: move lot_names, words: move lot_words, n: short_n, bytes: 0, homes: [], ends: move short_ends }
     lot.bytes = lot.size() + short_parts.len() * 24
     let evicted: Evicted = insert_lot_and_evict(o, move lot, move short_parts, types, room, cx.disk.made)
     flush_evicted(o, cx, move evicted, shared, mut outbox)
 }
 
-/// Builds `lot_names` and `lot_words` for `lot_cols`, moving worker-owned tables without copying when safe.
+/// Builds `lot_names` and `lot_words` for `lot_cols`, moving worker-owned tables without copying when safe. Strings of `shared` tables are
+/// copied, as far as the lot has them.
 priv fn take_lot_words(
     mut cols: Vec<Col>,
     types: Vec<Type>,
@@ -144,16 +149,24 @@ priv fn take_lot_words(
     lead: u64,
     mut own: Vec<parquet.StrTable>,
     kept: Vec<bool>,
+    shared: Vec<parquet.StrTable>,
     orig_n: u64,
     short_n: u64,
 ) -> (Vec<Names>, Vec<parquet.StrTable>) {
     let lot_names: Vec<Names> = [.None for _ in 0..types.len()]
     let lot_words: Vec<parquet.StrTable> = []
     let compact_cols: Vec<Vec<u64>> = [[] for _ in 0..own.len()]
+    let shared_cols: Vec<(u64, Vec<u64>)> = []
     for c in 0..types.len() {
         match names[lead + c] {
             .Own(d) if d < own.len() => compact_cols[d].push(c),
-            .Shared(d) => { lot_names[c] = .Shared(d) }
+            .Shared(d) => {
+                let at: u64 = for i in 0..shared_cols.len() { if shared_cols[i].0 == d { break i } } else {
+                    shared_cols.push((d, []))
+                    shared_cols.len() - 1
+                }
+                shared_cols[at].1.push(c)
+            }
             _ => {}
         }
     }
@@ -171,6 +184,10 @@ priv fn take_lot_words(
             lot_words.push(move fresh)
         }
         for c in compact_cols[d] { lot_names[c] = .Own(idx) }
+    }
+    for (d, at) in shared_cols {
+        for c in at { lot_names[c] = .Own(lot_words.len()) }
+        lot_words.push(if shared[d].len() / SPARSE_LOT > short_n { pick_shared_for_cols(shared[d], mut cols, at) } else { compact_own_for_cols(shared[d], mut cols, at) })
     }
     (move lot_names, move lot_words)
 }
@@ -191,6 +208,19 @@ priv fn compact_own_for_cols(src: parquet.StrTable, mut cols: Vec<Col>, col_ids:
                 cols[c].vals[i] = remap[id]
             }
         }
+    }
+    dst
+}
+
+/// [[compact_own_for_cols]] for a table with far more strings than the lot has rows: looks each one up instead of keeping a number for all.
+priv fn pick_shared_for_cols(src: parquet.StrTable, mut cols: Vec<Col>, col_ids: Vec<u64>) -> parquet.StrTable {
+    let dst: parquet.StrTable = parquet.StrTable.new()
+    for c in col_ids {
+        let rows: Vec<u64> = [i for i in 0..cols[c].vals.len() if cols[c].has(i)]
+        let ids: Vec<u64> = [cols[c].vals[i].to_u64() for i in rows]
+        let became: Vec<i64> = Vec.with_capacity<i64>(ids.len())
+        dst.intern_from(src, ids, mut became)
+        for i in 0..rows.len() { cols[c].vals[rows[i]] = became[i] }
     }
     dst
 }
@@ -383,6 +413,8 @@ pub struct Draining {
 pub fn Outlet.take_piles(o: Outlet, cx: Context) -> Draining needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if o.in_order { o.send_waiting(cx.workers) }
     let left: Piles = o.piles.with(|mut s: Piles| -> Piles { std.mem.replace<Piles>(mut s, Piles {}) })
+    // Counted when they were made, by workers that had no turn left to look.
+    if left.late.len() > 0 && cx.disk.over() is .Some(e) { fail e }
     for w in left.late { scan.write_file(w.path, w.bytes) catch { e => fail .Disk { what: "$e" } } }
     left.late.clear()
     let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()

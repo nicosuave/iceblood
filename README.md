@@ -57,7 +57,7 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 - **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and 573 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
 - **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
 - **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, REST catalogs with vended credentials or remote signing, and [SQL catalogs in PostgreSQL](docs/storage.md#iceberg-sql-catalogs-postgresql) shared with PyIceberg and Spark.
-- **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, PostgreSQL, AWS Glue, and S3 Tables. `ATTACH 'https://host' AS srv (TYPE iceblood)` adds a [running `iceblood serve`](docs/storage.md#attached-iceblood-servers): it executes the statements over its tables, and its part of those that join them with others.
+- **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, PostgreSQL, AWS Glue, and S3 Tables. `ATTACH 'https://host' AS srv (TYPE iceblood)` adds a [running `iceblood serve`](docs/storage.md#attached-iceblood-servers): it executes the statements over its tables, and its part of those that join them with others. `TYPE adbc` adds [PostgreSQL, SQLite, DuckDB and other databases](docs/adbc.md) as read-only catalogs through their ADBC drivers.
 - **Full DML and DDL**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` (with `RETURNING`), [transactions](docs/tables.md#transactions), tables, views, schemas, and `ALTER TABLE`.
 - **[Table maintenance](#table-maintenance)**: Compaction (`binpack`, sort, Hilbert, Z-order), delete file rewrites, snapshot expiration, orphan file cleanup, rollback, and a report of what each table needs, with the procedures of Iceberg's Spark extension.
 - **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet, CSV, and JSON.
@@ -332,6 +332,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [SQL reference](docs/sql.md) & [Differences from DuckDB](docs/functions.md) — syntax, types, `VARIANT`, geometry, and functions that behave differently
 - [Function index](docs/functions-list.md) — signatures, `NULL` and error behavior, and tested examples of every function
 - [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, an example for each catalog, connection checks, S3/GCS/Azure auth
+- [Attached databases](docs/adbc.md) — `ATTACH ... (TYPE adbc)`: PostgreSQL, SQLite, DuckDB and others, read-only
 - [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`
 - [Tables](docs/tables.md) — DDL, loading, DML, transactions, views, time travel, changelogs, and metadata tables
 - [Table maintenance](docs/maintenance.md) — compaction, snapshot expiration, orphan files, and rollback
@@ -352,17 +353,19 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 
 ### Build from source
 
-Install [Blood](https://blood-lang.org) 0.0.24 (Linux requires Clang 16+), then build:
+Install [Blood](https://blood-lang.org) 0.0.30 (Linux requires Clang 16+), then build:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-sh install.sh --version 0.0.24
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh
+sh install.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood pkg fetch
 pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
 ```
+
+`blood pkg fetch` downloads the packages in `package.lock`, which neither a clone nor a release's source archive contains. It needs the network once per Blood version; later builds work offline. When a new Blood version comes with the same packages, `blood pkg fetch --offline` accepts the cached ones without network or git.
 
 ### Tests
 

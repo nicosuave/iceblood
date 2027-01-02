@@ -1,0 +1,115 @@
+/// Tests for settling invariant shared queries, keeping pre-turn join indexes, and Left/Semi/Anti joins in Rerun.
+namespace engine
+
+test "settled shared queries run once when safe and stay lazy when unread, risky, random, or large" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        // Shared CTE read by both base and step (already materialized before turn 0).
+        assert told_in(d, "with recursive grid as (select i::bigint x, (i + 1)::bigint nxt, case when i % 3 = 0 then 'hit' else null end tag from range(200) t(i)), r(step, x, tag) as (select 0, x, tag from grid where x = 0 union all select r.step + 1, g.nxt, g.tag from r left join grid g on g.x = r.x where r.step < 10) select count(*), max(x), count(tag) from r")? == ["11|10|5"]
+        // Pure step-only shared CTE within KEEP is settled before turn 0.
+        assert told_in(d, "with recursive lut as (select i::bigint k, (i * 2)::bigint v from range(50) t(i)), r(n, v) as (select 1::bigint, 0::bigint union all select r.n + 1, coalesce(l.v, -1) from r left join lut l on l.k = r.n where r.n < 10) select count(*), sum(v) from r")? == ["10|90"]
+        // Risky shared CTE (bad cast / division by zero) must NOT fail when never read (empty base or LIMIT 0).
+        assert told_in(d, "with recursive bad as (select cast('nope' as int) as x), r(n) as (select 1 where false union all select r.n + 1 from r join bad on bad.x = r.n) select count(*) from r")? == ["0"]
+        assert told_in(d, "with recursive bad as (select cast('nope' as int) as x), r(n) as (select 1 where false union all select r.n + 1 from r left join bad on bad.x = r.n) select count(*) from r")? == ["0"]
+        assert told_in(d, "with recursive bad as (select 10 // x as x from (values (0)) t(x)), r(n) as (select 1::bigint union all select r.n + 1 from r join bad on bad.x = r.n) select n from r limit 1")? == ["1"]
+        // Risky shared CTE read on a live turn still fails.
+        let must_fail: Option<Vec<str>> = try told_in(d, "with recursive bad as (select cast('nope' as int) as x), r(n) as (select 1::bigint union all select r.n + 1 from r join bad on bad.x = r.n where r.n < 3) select count(*) from r")
+        assert must_fail is .None
+        // Large shared CTE (> KEEP) must not materialize eagerly when base is empty.
+        assert told_in(d, "with recursive big as (select i::bigint k from range(5000000) t(i)), r(n) as (select 1::bigint where false union all select r.n + 1 from r join big on big.k = r.n) select count(*) from r")? == ["0"]
+        // Volatile shared CTE (nextval) must not run eagerly when unread, and inline random() must not be settled across turns.
+        let _ = told_in(d, "create sequence settle_seq start 1")?
+        assert told_in(d, "with recursive tick as (select nextval('settle_seq') v), r(i) as (select 1 where false union all select r.i + 1 from r join tick on tick.v = r.i) select count(*) from r")? == ["0"]
+        assert told_in(d, "select nextval('settle_seq')")? == ["1"]
+        assert told_in(d, "with recursive r(i, v) as (select 0, 0.0::double union all select r.i + 1, random() from r where r.i < 6) select count(distinct v) > 1 from r where i > 0")? == ["true"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "recursive left joins keep pre-turn build tables instead of turning them" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let _ = told_in(d, "create table g as select (i % 50)::bigint k, i::bigint v, 't' || (i % 7) s from range(20000) t(i)")?
+        let _ = told_in(d, "create table l as select i::bigint k from range(4) t(i)")?
+        let off: u64 = scan.shortcut_bit("turned") ?? 0
+        // Non-recursive left join with tiny left and 20000-row right still turns.
+        let plain: str = "select count(*), sum(g.v) from l left join g on g.k = l.k"
+        assert told_in(d, "explain analyze $plain")?.any(|x: str| -> bool { x.contains("the build side's rows without a match") })
+        // Recursive left join on the general path (GROUP BY bypasses Rerun) against pre-turn CTE does NOT turn.
+        let rec: str = "with recursive grid as (select i::bigint k, (i % 50)::bigint v, 't' || (i % 7) s from range(6000) t(i)), r(step, k, acc) as (select 0::bigint, k, 0::bigint from grid where k < 3 union all select r.step + 1, (r.k + 1) % 6000, sum(coalesce(gr.v, 0))::bigint from r left join grid gr on gr.k = r.k where r.step < 15 group by r.step, r.k) select count(*), sum(acc) from r"
+        let got: Vec<str> = told_in(d, rec)?
+        assert got == told_in(d, rec, off)?
+        assert !told_in(d, "explain analyze $rec")?.any(|x: str| -> bool { x.contains("the build side's rows without a match") })
+        // Computed build key (not directly indexable on pre-turn table) still produces exact results.
+        let comp: str = "with recursive grid as (select i::bigint k, (i % 50)::bigint v from range(6000) t(i)), r(step, k, acc) as (select 0::bigint, 1::bigint, 0::bigint union all select r.step + 1, r.k + 1, max(coalesce(gr.v, -1))::bigint from r left join grid gr on gr.k + 1 = r.k where r.step < 6 group by r.step, r.k) select count(*), sum(acc) from r"
+        assert told_in(d, comp)? == told_in(d, comp, off)?
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "repeated recursive step handles Left, Anti, and direct Semi joins across UNION ALL, UNION, nulls, duplicates, and spills" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let _ = told_in(d, "create table map_u (k bigint, nxt bigint, label varchar)")?
+        let _ = told_in(d, "insert into map_u values (0, 1, 'a'), (1, 2, 'b'), (2, 4, null), (4, 5, 'e')")?
+        let _ = told_in(d, "create table map_dup (k bigint, v bigint)")?
+        let _ = told_in(d, "insert into map_dup values (1, 10), (1, 20), (2, 30), (2, 40), (5, 50)")?
+        let _ = told_in(d, "create table blocked (k bigint, tag varchar)")?
+        let _ = told_in(d, "insert into blocked values (2, 'x'), (4, 'y')")?
+        let _ = told_in(d, "create table empty_t (k bigint, v bigint)")?
+
+        // LEFT JOIN introducing NULL ints and NULL texts on later turns (UNION ALL).
+        let q_left: str = "with recursive r(step, k, lbl) as (select 0::bigint, 0::bigint, 'init'::varchar union all select r.step + 1, coalesce(m.nxt, r.k + 1), m.label from r left join map_u m on m.k = r.k where r.step < 6) select step, k, coalesce(lbl, 'N') from r order by step"
+        let q_left_gen: str = "with recursive r(step, k, lbl) as (select 0::bigint, 0::bigint, 'init'::varchar union all select r.step + 1, coalesce(m.nxt, r.k + 1), m.label from r left join map_u m on m.k = r.k where r.step < 6 and random() >= 0.0) select step, k, coalesce(lbl, 'N') from r order by step"
+        assert told_in(d, q_left)? == told_in(d, q_left_gen)?
+
+        // LEFT JOIN with non-unique build keys and residual ON predicate (UNION ALL and UNION).
+        let q_dup_all: str = "with recursive r(step, k, v) as (select 0::bigint, 1::bigint, 0::bigint union all select r.step + 1, r.k + 1, coalesce(d.v, -1) from r left join map_dup d on d.k = r.k and d.v > r.v where r.step < 3) select step, k, v from r order by step, k, v"
+        let q_dup_all_gen: str = "with recursive r(step, k, v) as (select 0::bigint, 1::bigint, 0::bigint union all select r.step + 1, r.k + 1, coalesce(d.v, -1) from r left join map_dup d on d.k = r.k and d.v > r.v where r.step < 3 and random() >= 0.0) select step, k, v from r order by step, k, v"
+        assert told_in(d, q_dup_all)? == told_in(d, q_dup_all_gen)?
+
+        let q_dup_u: str = "with recursive r(k, v) as (select 1::bigint, 0::bigint union select (r.k + 1) % 6, coalesce(d.v, -1) from r left join map_dup d on d.k = r.k) select count(*), sum(k), sum(v) from r"
+        let q_dup_u_gen: str = "with recursive r(k, v) as (select 1::bigint, 0::bigint union select (r.k + 1) % 6, coalesce(d.v, -1) from r left join map_dup d on d.k = r.k where random() >= 0.0) select count(*), sum(k), sum(v) from r"
+        assert told_in(d, q_dup_u)? == told_in(d, q_dup_u_gen)?
+
+        // Direct SEMI JOIN under UNION ALL must NOT multiply rows when build side has duplicate keys.
+        let q_semi: str = "with recursive r(step, k) as (select 0::bigint, 1::bigint union all select r.step + 1, r.k + 1 from r where r.step < 4 and exists (select 1 from map_dup d where d.k = r.k)) select step, k from r order by step, k"
+        assert told_in(d, q_semi)? == ["0|1", "1|2", "2|3"]
+
+        // ANTI JOIN (NOT EXISTS) under UNION ALL and UNION, plus inequality residual (KeyValues path) and empty build table.
+        let q_anti: str = "with recursive r(step, k) as (select 0::bigint, 0::bigint union all select r.step + 1, r.k + 1 from r where r.step < 6 and not exists (select 1 from blocked b where b.k = r.k)) select step, k from r order by step"
+        assert told_in(d, q_anti)? == ["0|0", "1|1", "2|2"]
+
+        let q_anti_ineq: str = "with recursive r(step, k, v) as (select 0::bigint, 1::bigint, 5::bigint union all select r.step + 1, r.k + 1, r.v + 10 from r left join map_dup d on d.k = r.k and d.v > r.v where r.step < 4 and d.k is null) select step, k, v from r order by step"
+        let q_anti_ineq_gen: str = "with recursive r(step, k, v) as (select 0::bigint, 1::bigint, 5::bigint union all select r.step + 1, r.k + 1, r.v + 10 from r left join map_dup d on d.k = r.k and d.v > r.v where r.step < 4 and d.k is null and random() >= 0.0) select step, k, v from r order by step"
+        assert told_in(d, q_anti_ineq)? == told_in(d, q_anti_ineq_gen)?
+
+        let q_anti_empty: str = "with recursive r(step, k) as (select 0::bigint, 0::bigint union all select r.step + 1, r.k + 1 from r where r.step < 3 and not exists (select 1 from empty_t e where e.k = r.k)) select step, k from r order by step"
+        assert told_in(d, q_anti_empty)? == ["0|0", "1|1", "2|2", "3|3"]
+
+        // LEFT JOIN against empty build table emits NULLs each turn.
+        let q_left_empty: str = "with recursive r(step, v) as (select 0::bigint, 10::bigint union all select r.step + 1, e.v from r left join empty_t e on e.k = r.step where r.step < 2) select step, coalesce(v, -1) from r order by step"
+        assert told_in(d, q_left_empty)? == ["0|10", "1|-1", "2|-1"]
+
+        // Chained LEFT JOIN + ANTI JOIN + post-join NULL filter in one Region.
+        let q_chain: str = "with recursive r(step, k, lbl) as (select 0::bigint, 0::bigint, 's'::varchar union all select r.step + 1, coalesce(m.nxt, r.k + 1), coalesce(m.label, 'miss') from r left join map_u m on m.k = r.k where r.step < 5 and not exists (select 1 from blocked b where b.k = r.k and b.tag = 'y')) select step, k, lbl from r order by step"
+        let q_chain_gen: str = "with recursive r(step, k, lbl) as (select 0::bigint, 0::bigint, 's'::varchar union all select r.step + 1, coalesce(m.nxt, r.k + 1), coalesce(m.label, 'miss') from r left join map_u m on m.k = r.k where r.step < 5 and not exists (select 1 from blocked b where b.k = r.k and b.tag = 'y') and random() >= 0.0) select step, k, lbl from r order by step"
+        assert told_in(d, q_chain)? == told_in(d, q_chain_gen)?
+
+        // Post-join CASE over LEFT JOIN output must not evaluate risky branch on matched rows.
+        assert told_in(d, "with recursive bad_keys as (select 0::bigint k), r(step, k) as (select 0::bigint, 0::bigint union all select r.step + 1, case when b.k is null then 10 // r.k else r.k + 1 end from r left join bad_keys b on b.k = r.k where r.step < 2) select step, k from r order by step")? == ["0|0", "1|1", "2|10"]
+
+        // Tight memory limit spill/fallback on LEFT + ANTI Rerun.
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, memory: 262_144, dir: "$d/temp" }
+        let spill_q: str = "with recursive lut as (select i::bigint k, 'v' || i s from range(200) t(i)), skip as (select (i * 17)::bigint k from range(20) t(i)), r(i, k, s) as (select 0::bigint, i::bigint, 'base'::varchar from range(150) t(i) union select r.i + 1, (r.k + 1) % 200, coalesce(l.s, 'none') from r left join lut l on l.k = r.k where r.i < 40 and not exists (select 1 from skip sk where sk.k = r.k and r.i > 5)) select count(*), sum(k), count(s) from r"
+        let a_lim: Answer = execute(spill_q, [], mut lake, pool, lim)?
+        let a_unlim: Answer = execute(spill_q, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 }, dir: "$d/temp" })?
+        assert a_lim.spilled() > 0
+        assert "${a_lim.show(0, 0)}|${a_lim.show(0, 1)}|${a_lim.show(0, 2)}" == "${a_unlim.show(0, 0)}|${a_unlim.show(0, 1)}|${a_unlim.show(0, 2)}"
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}

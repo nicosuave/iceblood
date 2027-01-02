@@ -42,6 +42,8 @@ def run(binary: str):
             assert overall == 0 and col_fmts == [0, 0, 0]
             text_out = b"".join(b for t, b in msgs if t == b"d").decode("utf-8")
             assert any(t == b"c" for t, _ in msgs), "missing CopyDone ('c')"
+            # As in PostgreSQL, which psycopg's Copy.rows() relies on
+            assert sum(t == b"d" for t, _ in msgs) == 3, "a CopyData message for each row"
             assert any(t == b"C" and parse_command_tag(b) == "COPY 3" for t, b in msgs)
             assert text_out == "1\talpha\tplain\n2\tbeta,comma\thas \"quote\"\n3\tgamma\t\\N\n", f"unexpected text COPY OUT: {text_out!r}"
             print("[OK] COPY TO STDOUT default TEXT format (tabs + \\N NULL)")
@@ -49,6 +51,7 @@ def run(binary: str):
             # 2. COPY TO STDOUT FORMAT CSV with HEADER, custom NULL, and quoting
             msgs = c.query("COPY (SELECT id, label, note FROM t_copy ORDER BY id) TO STDOUT (FORMAT CSV, HEADER, NULL '<NULL>')")
             csv_out = b"".join(b for t, b in msgs if t == b"d").decode("utf-8")
+            assert sum(t == b"d" for t, _ in msgs) == 4, "a CopyData message for the header and each row"
             expected_csv = (
                 "id,label,note\n"
                 "1,alpha,plain\n"
@@ -62,6 +65,7 @@ def run(binary: str):
             msgs = c.query("COPY (SELECT id, label, note FROM t_copy ORDER BY id) TO STDOUT (FORMAT BINARY)")
             overall, col_fmts = parse_copy_response(msgs[0][1])
             assert overall == 1 and col_fmts == [1, 1, 1], f"binary CopyOutResponse: {overall} {col_fmts}"
+            assert sum(t == b"d" for t, _ in msgs) == 4, "the header with the first row, and the trailer alone"
             raw_bin = b"".join(b for t, b in msgs if t == b"d")
             assert raw_bin[:11] == PGCOPY_SIG, f"bad PGCOPY signature: {raw_bin[:11]!r}"
             flags, ext_len = struct.unpack("!ii", raw_bin[11:19])
@@ -257,6 +261,30 @@ def run(binary: str):
             cnt_tr = [parse_data_row(b) for t, b in c.query("SELECT COUNT(*) FROM t_bin_trunc") if t == b"D"]
             assert cnt_tr == [[b"0"]], f"truncated binary COPY leaked rows: {cnt_tr}"
             print("[OK] COPY FROM STDIN (FORMAT BINARY) 13-type round-trip + mid-tuple 22P04 rollback")
+
+            # 11. What follows a COPY in its simple query, or in its pipeline, runs
+            c.query("CREATE OR REPLACE TABLE t_after (i INT)")
+            c.sendall(make_query("COPY t_after FROM STDIN; INSERT INTO t_after VALUES (2); COPY t_after FROM STDIN; SELECT COUNT(*) FROM t_after"))
+            assert c.read_msg()[0] == b"G"
+            c.sendall(make_copy_data(b"1\n") + make_copy_done() + make_copy_data(b"3\n") + make_copy_done())
+            msgs = c.read_until_rfq()
+            tags = [parse_command_tag(b) for t, b in msgs if t == b"C"]
+            assert tags == ["COPY 1", "INSERT 0 1", "COPY 1", "SELECT 1"], f"statements after a COPY: {msgs}"
+            assert [parse_data_row(b) for t, b in msgs if t == b"D"] == [[b"3"]], f"rows after a COPY: {msgs}"
+            c.sendall(
+                make_parse("", "COPY t_after FROM STDIN") + make_bind("", "") + make_execute("", 0) + make_copy_data(b"4\n") + make_copy_done()
+                + make_parse("", "INSERT INTO t_after VALUES (5)") + make_bind("", "") + make_execute("", 0) + make_sync()
+            )
+            msgs = c.read_until_rfq()
+            assert [parse_command_tag(b) for t, b in msgs if t == b"C"] == ["COPY 1", "INSERT 0 1"], f"pipeline after a COPY: {msgs}"
+            c.sendall(make_query("COPY t_after FROM STDIN; INSERT INTO t_after VALUES (100)"))
+            assert c.read_msg()[0] == b"G"
+            c.sendall(make_copy_fail("no"))
+            msgs = c.read_until_rfq()
+            assert [t for t, _ in msgs] == [b"E", b"Z"], f"a COPY that failed ends its query: {msgs}"
+            total = [parse_data_row(b) for t, b in c.query("SELECT SUM(i) FROM t_after") if t == b"D"]
+            assert total == [[b"15"]], f"rows after COPYs: {total}"
+            print("[OK] Statements after a COPY in one simple query or pipeline run")
 
     print("copy.py: ALL PASSED")
 

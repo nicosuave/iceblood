@@ -154,6 +154,32 @@ priv fn pg_cstr(b: [u8]) -> str {
     std.text.from_utf8_lossy(b[0..end])
 }
 
+/// What a server says to `asks` after the startup.
+priv fn pg_answers(s: Site, asks: [Vec<u8>]) -> Vec<PgBackendMsg>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { std.sys.IoError }
+{
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    req.push_bytes(pg_build_startup(3, 0, [("user", "alice")]))
+    for a in asks { req.push_bytes(a) }
+    req.push_bytes(pg_build_terminate())
+    pg_parse_backend_stream(pg_talk(s, req.view_of())?)
+}
+
+/// The rows of one text column, and how each Execute or statement ended: `s` for a suspended portal, a tag, or an SQLSTATE.
+priv fn pg_story(msgs: [PgBackendMsg]) -> str {
+    let out: Vec<str> = []
+    for m in msgs {
+        match m.tag {
+            'D' => out.push(std.text.from_utf8_lossy(m.body[6..m.body.len()])),
+            's' => out.push("s"),
+            'C' => out.push(pg_cstr(m.body)),
+            'E' => { for part in std.text.from_utf8_lossy(m.body).split("\0") { if part.starts_with("C") { out.push(part[1..part.len()].clone()) } } }
+            _ => {}
+        }
+    }
+    std.text.join(out, " ")
+}
+
 test "pg wire: simple query, driver probes, GUCs, and empty query" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
         let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-simple"
@@ -383,4 +409,172 @@ test "pg wire: a cancel between two messages of a statement holds until the serv
     reg.clear_active_query(cid)
     reg.note_ready(cid)
     assert reg.set_active_query(cid, "next", .None)
+}
+
+test "pg wire: a session that is ready has nothing to cancel, though its last statement waited for a turn and didn't use it" {
+    let reg: PgCancels = PgCancels.new(2)
+    let secret: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let (pid, cid) = reg.register(secret)
+    assert reg.set_active_query(cid, "waits", .None)
+    reg.note_busy(cid)
+    reg.note_ready(cid)
+    assert reg.request_cancel(42, pid, secret, 1_000) is .None
+    assert reg.set_active_query(cid, "next", .None)
+}
+
+test "pg wire: LocalRows honors negotiated binary format_code == 1" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-local-bin"
+        let s: Site = pg_test_site(dir, "")?
+        defer shut(move s)
+
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        req.push_bytes(pg_build_startup(3, 0, [("user", "alice"), ("database", "iceblood")]))
+        // 1. OID_INT4: pg_backend_pid()
+        req.push_bytes(pg_build_parse("s_pid", "SELECT pg_backend_pid()", []))
+        req.push_bytes(pg_build_bind("p_pid", "s_pid", [], [], [1i16]))
+        req.push_bytes(pg_build_describe('P', "p_pid"))
+        req.push_bytes(pg_build_execute("p_pid", 0i32))
+        // 2. OID_NAME_ARRAY: current_schemas(true)
+        req.push_bytes(pg_build_parse("s_sch", "SELECT current_schemas(true)", []))
+        req.push_bytes(pg_build_bind("p_sch", "s_sch", [], [], [1i16]))
+        req.push_bytes(pg_build_describe('P', "p_sch"))
+        req.push_bytes(pg_build_execute("p_sch", 0i32))
+        // 3. OID_OID + OID_NAME: pg_catalog.pg_type
+        req.push_bytes(pg_build_parse("s_typ", "SELECT oid, typname FROM pg_catalog.pg_type", []))
+        req.push_bytes(pg_build_bind("p_typ", "s_typ", [], [], [1i16]))
+        req.push_bytes(pg_build_describe('P', "p_typ"))
+        req.push_bytes(pg_build_execute("p_typ", 1i32))
+        // 4. OID_TEXT: SHOW TimeZone
+        req.push_bytes(pg_build_parse("s_tz", "SHOW TimeZone", []))
+        req.push_bytes(pg_build_bind("p_tz", "s_tz", [], [], [1i16]))
+        req.push_bytes(pg_build_describe('P', "p_tz"))
+        req.push_bytes(pg_build_execute("p_tz", 0i32))
+        req.push_bytes(pg_build_sync())
+        req.push_bytes(pg_build_terminate())
+
+        let resp: Vec<u8> = pg_talk(s, req.view_of())?
+        let msgs: Vec<PgBackendMsg> = pg_parse_backend_stream(resp)
+        assert !pg_has_tag(msgs, 'E')
+
+        // Extract BackendKeyData pid (first 4 bytes of 'K' message).
+        let backend_pid: i32 = 0
+        let rows: Vec<Vec<u8>> = []
+        for m in msgs {
+            if m.tag == 'K' && m.body.len() >= 4 {
+                backend_pid = pgwire.decode_i32_bin(m.body[0..4])?
+            }
+            if m.tag == 'D' { rows.push(m.body.clone()) }
+        }
+        assert backend_pid > 0 && rows.len() == 4
+
+        // Row 0: pg_backend_pid() -> 1 col, 4-byte binary i32 matching BackendKeyData pid
+        let r0: [u8] = rows[0]
+        assert pgwire.decode_i16_bin(r0[0..2])? == 1i16
+        assert pgwire.decode_u32_bin(r0[2..6])? == 4u32
+        assert pgwire.decode_i32_bin(r0[6..10])? == backend_pid
+
+        // Row 1: current_schemas(true) -> 1 col, binary NAME[] = {"pg_catalog", "main"}
+        let r1: [u8] = rows[1]
+        assert pgwire.decode_i16_bin(r1[0..2])? == 1i16
+        let r1_len: u64 = pgwire.decode_u32_bin(r1[2..6])?.to_u64()
+        let arr: pgwire.BinaryArray1D = pgwire.decode_array_bin_1d(r1[6..6 + r1_len])?
+        assert arr.elem_oid == pgwire.OID_NAME && arr.elems.len() == 2
+        assert arr.elems[0] == .Some(std.bytes.of_str("pg_catalog"))
+        assert arr.elems[1] == .Some(std.bytes.of_str("main"))
+
+        // Row 2: pg_type first row -> (OID_BOOL as 4-byte BE u32, "bool")
+        let r2: [u8] = rows[2]
+        assert pgwire.decode_i16_bin(r2[0..2])? == 2i16
+        assert pgwire.decode_u32_bin(r2[2..6])? == 4u32
+        assert pgwire.decode_u32_bin(r2[6..10])? == pgwire.OID_BOOL
+        let r2_name_len: u64 = pgwire.decode_u32_bin(r2[10..14])?.to_u64()
+        assert std.text.from_utf8_lossy(r2[14..14 + r2_name_len]) == "bool"
+
+        // Row 3: SHOW TimeZone -> 1 col, UTF-8 "UTC"
+        let r3: [u8] = rows[3]
+        assert pgwire.decode_i16_bin(r3[0..2])? == 1i16
+        let r3_len: u64 = pgwire.decode_u32_bin(r3[2..6])?.to_u64()
+        assert std.text.from_utf8_lossy(r3[6..6 + r3_len]) == "UTC"
+    }
+}
+
+test "pg_encode_local_cell encodes INT4, OID, NAME_ARRAY, TEXT, NAME, and VOID in binary and text" {
+    // 1. OID_INT4 binary vs text
+    let b_int = std.bytes.Bytes.new()
+    pg_encode_local_cell("4242", pgwire.FieldDesc { format_code: pgwire.FORMAT_BINARY, ..pgwire.FieldDesc.simple("pid", pgwire.OID_INT4) }, mut b_int)?
+    assert pgwire.decode_u32_bin(b_int.view_of()[0..4])? == 4u32
+    assert pgwire.decode_i32_bin(b_int.view_of()[4..8])? == 4242i32
+    let t_int = std.bytes.Bytes.new()
+    pg_encode_local_cell("4242", pgwire.FieldDesc.simple("pid", pgwire.OID_INT4), mut t_int)?
+    assert pgwire.decode_u32_bin(t_int.view_of()[0..4])? == 4u32
+    assert std.text.from_utf8_lossy(t_int.view_of()[4..8]) == "4242"
+
+    // 2. OID_OID binary
+    let b_oid = std.bytes.Bytes.new()
+    pg_encode_local_cell("1003", pgwire.FieldDesc { format_code: pgwire.FORMAT_BINARY, ..pgwire.FieldDesc.simple("oid", pgwire.OID_OID) }, mut b_oid)?
+    assert pgwire.decode_u32_bin(b_oid.view_of()[0..4])? == 4u32
+    assert pgwire.decode_u32_bin(b_oid.view_of()[4..8])? == 1003u32
+
+    // 3. OID_NAME_ARRAY binary
+    let b_arr = std.bytes.Bytes.new()
+    pg_encode_local_cell("{pg_catalog,main}", pgwire.FieldDesc { format_code: pgwire.FORMAT_BINARY, ..pgwire.FieldDesc.simple("current_schemas", pgwire.OID_NAME_ARRAY) }, mut b_arr)?
+    let arr_len: u64 = pgwire.decode_u32_bin(b_arr.view_of()[0..4])?.to_u64()
+    let arr: pgwire.BinaryArray1D = pgwire.decode_array_bin_1d(b_arr.view_of()[4..4 + arr_len])?
+    assert arr.elem_oid == pgwire.OID_NAME && arr.lower_bound == 1i32 && arr.elems.len() == 2
+    assert arr.elems[0] == .Some(std.bytes.of_str("pg_catalog"))
+    assert arr.elems[1] == .Some(std.bytes.of_str("main"))
+
+    // 4. OID_TEXT, OID_NAME, OID_VOID binary
+    let b_txt = std.bytes.Bytes.new()
+    pg_encode_local_cell("UTC", pgwire.FieldDesc { format_code: pgwire.FORMAT_BINARY, ..pgwire.FieldDesc.simple("TimeZone", pgwire.OID_TEXT) }, mut b_txt)?
+    assert pgwire.decode_u32_bin(b_txt.view_of()[0..4])? == 3u32
+    assert std.text.from_utf8_lossy(b_txt.view_of()[4..7]) == "UTC"
+
+    let b_void = std.bytes.Bytes.new()
+    pg_encode_local_cell("", pgwire.FieldDesc { format_code: pgwire.FORMAT_BINARY, ..pgwire.FieldDesc.simple("pg_advisory_unlock_all", pgwire.OID_VOID) }, mut b_void)?
+    assert pgwire.decode_u32_bin(b_void.view_of()[0..4])? == 0u32
+    assert b_void.len() == 4
+}
+
+test "pg wire: a connection that got its challenge before others failed waits like them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let s: Site = pg_test_site("${std.sys.temp_dir()}/iceblood-pg-test-throttle", "top-secret-token")?
+        defer shut(move s)
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let d: Desk = open_desk(std.sys.Poll.open()?)
+        defer close_desk(move d)
+        let c: Conn = Conn.new(.Plain(std.sys.Net.accept_nonblocking(l)?))
+        c.pg = .Some(PgConn.new(false))
+
+        let first: std.bytes.Bytes = std.bytes.Bytes.new()
+        first.push_str("SCRAM-SHA-256\0")
+        let hello: str = "n,,n=alice,r=clientnonce1234"
+        pg_put_be32(mut first, hello.len().to_u32())
+        first.push_str(hello)
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        req.push_bytes(pg_build_startup(3, 0, [("user", "alice")]))
+        req.push_bytes(pg_build_msg('p', first.view_of()))
+        assert (try std.sys.Net.send(client, req.view_of())).is_ok()
+        let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+        while !(c.pg is .Some(p) && p.phase == .SaslFinal) {
+            assert attend_pg(mut c, mut d, s)
+            if c.pg is .Some(p) && p.phase == .SaslFinal { break }
+            c.wait(mut d.poller, until) catch { Lost {} => { assert false } }
+        }
+
+        let now: i64 = (wall_ms() / 1000).to_i64()
+        s.auth_state.limiter.with(|mut limiter: auth.LoginLimiter| { for _ in 0..12 { limiter.record_failure("alice", peer_text(c.client.address), now) } })
+        assert (try std.sys.Net.send(client, pg_build_msg('p', std.bytes.of_str("c=biws,r=wrongnonce,p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")))).is_ok()
+        assert (try std.sys.Net.shutdown_write(client)).is_ok()
+        while attend_pg(mut c, mut d, s) { c.wait(mut d.poller, until) catch { Lost {} => break } }
+        pg_disconnect(s, mut c)
+        c.close()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while std.sys.Net.recv(client, mut out)? > 0 {}
+        assert pg_story(pg_parse_backend_stream(out.view_of())) == "53300"
+    }
 }

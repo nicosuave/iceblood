@@ -1,0 +1,1315 @@
+/// Windows over partitions that a later filter or join actually keeps.
+///
+/// A partition with no row satisfying the non-window predicates above the window (or runtime join keys
+/// dropped by [[window_keys_over]]) produces no output row, regardless of window function, frame, or order.
+/// Pass 1 scans only the partition and filter columns to collect the distinct wanted partition keys `P`.
+/// When few partitions survive relative to the table's partitions, Pass 2 runs today's path with `P`'s keys
+/// pushed into the scan, plus a null-safe semi join on all of `P` when per-column keys alone leave too many
+/// rows or when `P` contains NULLs, doubles, computed keys, or a stored input.
+namespace engine
+
+/// Minimum estimated input rows before a two-pass partition lookup is considered.
+priv const MIN_WANTED_ROWS: f64 = 100_000.0
+/// Maximum estimated partition share (`1 - (1 - s)^rpp`) allowed to run Pass 1. Not above [[MAX_REAL_PART_SHARE]], past which its scan is wasted.
+priv const MAX_EST_PART_SHARE: f64 = 0.35
+/// How many rows Pass 1 may read for each row that the window gets today. Sorting and windowing a row costs about as much as reading 10 to 20,
+/// so once join keys leave few rows of a large table, another scan of it costs more than the partitions it saves.
+priv const MAX_READ_PER_ROW: f64 = 8.0
+/// Maximum actual partition share (`distinct_P / total_parts`) allowed to keep Pass 2 with scan keys.
+priv const MAX_REAL_PART_SHARE: f64 = 0.35
+/// Maximum actual partition share when Pass 2 cannot filter the scan directly and relies on a semi join.
+priv const MAX_SEMI_PART_SHARE: f64 = 0.25
+/// Minimum rows before local cardinality sampling runs when partition statistics are assumed.
+priv const MIN_SAMPLE_ROWS: f64 = 500_000.0
+/// Factor by which per-column scan keys may exceed the wanted row count before adding a full semi join on `P`.
+priv const SEMI_OVERSHOOT: f64 = 2.0
+/// Minimum ratio of saved windowed rows to effective held rows (`rows + bytes / 64`) for a 2-pass non-partition join.
+/// Calibrated on SF10 `orders` x `lineitem`: windowing costs ~23 ns/row while holding costs ~2-4 ns/row narrow and ~10 ns/row wide;
+/// an 8x margin covers key extraction, Pass 1 abort risk when `rpp` is assumed, and estimate error.
+priv const HOLD_ROW_RATIO: f64 = 8.0
+/// Minimum ratio for a direct 1-pass partition-key join, which drops rows during the scan with no Pass 1 abort risk.
+priv const HOLD_PART_RATIO: f64 = 4.0
+/// Maximum share of `--memory` that an input held early for a window may occupy.
+priv const MAX_HOLD_MEM_SHARE: f64 = 0.25
+/// Windowed-row equivalent cost of adding a Pass 1 scan when the window had no selective filter of its own.
+priv const PASS1_ROW_WEIGHT: f64 = 0.1
+/// Selectivity below which a window's own filter is trusted to already shrink partitions even when `rpp` is assumed.
+priv const PROVEN_TINY_FILTER: f64 = 0.005
+/// Minimum estimated ratio of wanted-partition rows to stored wanted rows before Pass 1 stores wanted rows.
+priv const MIN_PART_PER_WANTED_EST: f64 = 3.0
+/// Minimum real ratio of wanted-partition rows to stored wanted rows to keep the already-stored wanted rows for totals-joined.
+priv const MIN_PART_PER_WANTED_REAL: f64 = 1.25
+/// Row selectivity below which unknown-cardinality multi-column keys still try totals-joined (too few rows to collide).
+priv const TINY_WANTED_SHARE: f64 = 0.01
+
+/// Summary of a hung window input computed once in [[start_region]] so [[left_first]] can weigh holding the left side
+/// against the windowed rows its keys save.
+@derive(Copy)
+priv struct WindowHint {
+    priv base_rows: f64,
+    priv reads: f64,
+    priv s_filter: f64,
+    priv has_filter: bool,
+    priv rpp: f64,
+    priv certain: bool,
+    priv part_key: bool,
+    priv key_dom: f64,
+    priv key_assumed: bool,
+    priv max_hold_bytes: f64,
+}
+
+/// A chain of optional projections, one or more windows with overlapping `PARTITION BY`, and an eligible base.
+priv struct WantedChain {
+    priv top_projs: Vec<Plan>,
+    priv win_levels: Vec<Plan>,
+    priv base: Plan,
+    priv win_ids: Vec<u64>,
+    priv part_cols: Vec<u64>,
+    priv top_part_cols: Vec<u64>,
+    priv w_filters: Vec<exec.Ex>,
+    priv base_ks: Vec<Keys>,
+    priv kept_ks: Vec<Keys>,
+    priv w_keys: Vec<Keys>,
+    priv top_ks: Vec<Keys>,
+}
+
+/// Outcome of reducing a window chain's base to its wanted partitions.
+priv enum WantedResult {
+    /// Pass 1 proved no row satisfies `W`, so the window produces zero rows.
+    Empty
+    /// Scan keys on `P` suffice without a semi join; carry them down into today's path.
+    /// `keep_t` holds Pass 1's table when a byte/text `Keys.from` references it until Pass 2 finishes.
+    ByKeys { p_keys: Vec<Keys>, key_bytes: u64, keep_t: Option<u64> }
+    /// Base was filtered through a null-safe semi join on all of `P` into a stored table.
+    Reduced { table: u64 }
+    /// Pass 1 stored the wanted rows; Pass 2 grouped the wanted partitions' totals and joined them back.
+    TotalsJoined { plan: Plan }
+}
+
+/// Hook for [[lower_filter]]: reduces a window (possibly behind projections) using `all` and `ks`.
+@inline(never)
+priv fn wanted_filter(mut r: Runner, input: Plan, all: Vec<exec.Ex>, ks: Vec<Keys>, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.WantedPartitions) { return .None }
+    let .Some(chain) = find_wanted_chain(r, input, all, ks) else { return .None }
+    let mark_tried: u64 = mark_windows_tried(mut r, chain.win_ids)
+    let result: Result<Option<Pipe>, exec.Error> = try {
+        let .Some(res) = reduce_wanted(mut r, chain, pool)? else { return .None }
+        match move res {
+            .Empty => .Some(table_pipe(empty_table(mut r, input.outputs()))),
+            .Reduced { table } => {
+                let leaf: Plan = .Stored { table: table, ids: chain.base.outputs() }
+                let rebuilt: Plan = wrap_chain(chain.top_projs, wrap_chain(chain.win_levels, move leaf))
+                .Some(lower_filter(mut r, .Filter { input: move rebuilt, all: all.clone() }, ks, pool)?)
+            }
+            .TotalsJoined { plan } => {
+                let rebuilt: Plan = wrap_chain(chain.top_projs, move plan)
+                let p: Pipe = lower(mut r, rebuilt, [], pool)?
+                if !is_empty_pipe(r, p) { with_filter(mut p, all) }
+                .Some(move p)
+            }
+            .ByKeys { p_keys, key_bytes, keep_t } => {
+                let set_mark: u64 = r.sets.len()
+                r.ctx.key_bytes += key_bytes
+                let out: Result<Pipe, exec.Error> = try {
+                    let top_p_keys: Vec<Keys> = remap_keys_up(p_keys, chain.part_cols, chain.top_part_cols)
+                    if chain.top_projs.len() == 0 {
+                        let both: Vec<Keys> = ks.clone()
+                        both.append_move(move top_p_keys)
+                        lower_filter(mut r, .Filter { input: input.clone(), all: all.clone() }, both, pool)?
+                    } else {
+                        let both: Vec<Keys> = chain.top_ks.clone()
+                        both.append_move(move top_p_keys)
+                        let p: Pipe = lower(mut r, chain.win_levels[0], both, pool)?
+                        apply_top_projs(mut r, mut p, chain.top_projs)
+                        if !is_empty_pipe(r, p) { with_filter(mut p, all) }
+                        p
+                    }
+                }
+                r.ctx.key_bytes = std.u64.saturating_sub(r.ctx.key_bytes, key_bytes)
+                if keep_t is .Some(kt) { r.ctx.forget(kt) }
+                if r.started.len() == 0 { r.sets.truncate(std.num.max(set_mark, r.lasting)) }
+                .Some(out?)
+            }
+        }
+    }
+    r.tried_wanted.truncate(mark_tried)
+    result?
+}
+
+/// Hook for [[lower_rarer]]'s `.Window`: reduces a window when incoming join keys `ks` include non-partition keys.
+@inline(never)
+priv fn wanted_window(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.WantedPartitions) || ks.len() == 0 { return .None }
+    let .Some(chain) = find_wanted_chain(r, p, [], ks) else { return .None }
+    let mark_tried: u64 = mark_windows_tried(mut r, chain.win_ids)
+    let result: Result<Option<Pipe>, exec.Error> = try {
+        let .Some(res) = reduce_wanted(mut r, chain, pool)? else { return .None }
+        match move res {
+            .Empty => .Some(table_pipe(empty_table(mut r, p.outputs()))),
+            .Reduced { table } => {
+                let leaf: Plan = .Stored { table: table, ids: chain.base.outputs() }
+                let rebuilt: Plan = wrap_chain(chain.win_levels, move leaf)
+                .Some(lower(mut r, rebuilt, ks, pool)?)
+            }
+            .TotalsJoined { plan } => .Some(lower(mut r, plan, [], pool)?),
+            .ByKeys { p_keys, key_bytes, keep_t } => {
+                let set_mark: u64 = r.sets.len()
+                r.ctx.key_bytes += key_bytes
+                let out: Result<Pipe, exec.Error> = try {
+                    let both: Vec<Keys> = ks.clone()
+                    both.append_move(remap_keys_up(p_keys, chain.part_cols, chain.top_part_cols))
+                    lower(mut r, p, both, pool)?
+                }
+                r.ctx.key_bytes = std.u64.saturating_sub(r.ctx.key_bytes, key_bytes)
+                if keep_t is .Some(kt) { r.ctx.forget(kt) }
+                if r.started.len() == 0 { r.sets.truncate(std.num.max(set_mark, r.lasting)) }
+                .Some(out?)
+            }
+        }
+    }
+    r.tried_wanted.truncate(mark_tried)
+    result?
+}
+
+/// Hook for [[windowed]]: handles direct callers of [[windowed]] (such as [[last_step]]) when `ks` has non-partition keys.
+@inline(never)
+priv fn wanted_windowed(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.WindowCall>, most: Option<u64>, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.WantedPartitions) || ks.len() == 0 || calls.len() == 0 { return .None }
+    let w: Plan = .Window { input: input.clone(), calls: calls.clone() }
+    let .Some(chain) = find_wanted_chain(r, w, [], ks) else { return .None }
+    let mark_tried: u64 = mark_windows_tried(mut r, chain.win_ids)
+    let result: Result<Option<Pipe>, exec.Error> = try {
+        let .Some(res) = reduce_wanted(mut r, chain, pool)? else { return .None }
+        match move res {
+            .Empty => .Some(table_pipe(empty_table(mut r, w.outputs()))),
+            .Reduced { table } => {
+                let leaf: Plan = .Stored { table: table, ids: chain.base.outputs() }
+                let below: Plan = if chain.win_levels.len() > 1 { wrap_chain(chain.win_levels[1..].to_vec(), move leaf) } else { move leaf }
+                .Some(windowed(mut r, below, ks, calls, most, pool)?)
+            }
+            .TotalsJoined { plan } => .Some(lower(mut r, plan, [], pool)?),
+            .ByKeys { p_keys, key_bytes, keep_t } => {
+                let set_mark: u64 = r.sets.len()
+                r.ctx.key_bytes += key_bytes
+                let out: Result<Pipe, exec.Error> = try {
+                    let both: Vec<Keys> = ks.clone()
+                    both.append_move(remap_keys_up(p_keys, chain.part_cols, chain.top_part_cols))
+                    windowed(mut r, input, both, calls, most, pool)?
+                }
+                r.ctx.key_bytes = std.u64.saturating_sub(r.ctx.key_bytes, key_bytes)
+                if keep_t is .Some(kt) { r.ctx.forget(kt) }
+                if r.started.len() == 0 { r.sets.truncate(std.num.max(set_mark, r.lasting)) }
+                .Some(out?)
+            }
+        }
+    }
+    r.tried_wanted.truncate(mark_tried)
+    result?
+}
+
+/// Runs a scan `k` before a blocking window input `i` in a region when holding `k`'s rows costs less than
+/// the window work its join keys save. Only inner parts and semi-joined scans may thin an outer window;
+/// never anti, left, or mark inputs.
+@inline(never)
+priv fn before_window(mut r: Runner, w: Work, i: u64) -> Option<u64> {
+    if !r.opt.takes(.Keys) || !r.opt.takes(.WantedPartitions) || w.inputs[i].join is .Some(_) { return .None }
+    let plan: Plan = w.inputs[i].plan.clone()
+    let .Some(info) = analyze_window_input(mut r, plan, w.keys) else { return .None }
+    let max_hold: f64 = if r.ctx.memory() == std.u64.MAX { 0.0 } else { r.ctx.memory().to_f64() * MAX_HOLD_MEM_SHARE }
+    let pick: Option<u64> = .None
+    let best_hold: f64 = std.f64.INFINITY
+    for k in 0..w.inputs.len() {
+        let x: view Input = w.inputs[k]
+        if k == i || x.gone || x.table is .Some(_) || !scans(x.plan) || blocks(r, x.plan) || waits(r, x.plan) { continue }
+        let is_semi: bool = match x.join {
+            .None => false,
+            .Some(j) => if j.kind == .Semi && !j.null_aware { true } else { continue },
+        }
+        let hold_bytes: f64 = scan_hold_bytes(r, x)
+        let hold_units: f64 = x.rows + hold_bytes / 64.0
+        if hold_units >= best_hold { continue }
+        let matched: bool = for (top_id, base_id, dom, assumed) in info.col_stats {
+            let same: Vec<u64> = if !is_semi {
+                if class_of(w, top_id) is .Some(c) { w.classes[c].clone() } else { [] }
+            } else if x.join is .Some(j) {
+                tied(j.on, top_id)
+            } else { [] }
+            if !x.ids.any(|y: u64| -> bool { same.contains(y) }) { continue }
+            let part_key: bool = info.shared_p.contains(base_id)
+            if window_worth_keys(info.eff_rows, info.reads, info.s_filter, info.has_filter, info.rpp, info.certain, part_key, dom, assumed, x.rows, x.raw, hold_bytes, max_hold) {
+                break true
+            }
+        } else { false }
+        if matched {
+            best_hold = hold_units
+            pick = .Some(k)
+        }
+    }
+    pick
+}
+
+/// Computes a [[WindowHint]] for a hung window input so [[left_first]] can run the outer/left side before it
+/// on semi, anti, left, and mark joins (never when `null_aware` or right-preserving).
+priv fn hung_window_hint(mut r: Runner, plan: Plan, j: JoinInfo, mine: Vec<u64>, ks: Vec<Keys>) -> Option<WindowHint> {
+    if j.null_aware || j.keeps_right() || !(j.kind is .Semi | .Anti | .Left | .Mark) { return .None }
+    let .Some(info) = analyze_window_input(mut r, plan, ks) else { return .None }
+    let best_part: Option<(f64, bool)> = .None
+    let best_other: Option<(f64, bool)> = .None
+    for e in j.on {
+        let .Some((a, z)) = column_pair(e) else { continue }
+        if mine.contains(a) == mine.contains(z) { continue }
+        let top_id: u64 = if mine.contains(a) { a } else { z }
+        for (tid, base_id, dom, assumed) in info.col_stats {
+            if tid != top_id { continue }
+            if info.shared_p.contains(base_id) {
+                if best_part is .None || dom > (best_part ?? (0.0, false)).0 { best_part = .Some((dom, assumed)) }
+            } else {
+                if best_other is .None || dom > (best_other ?? (0.0, false)).0 { best_other = .Some((dom, assumed)) }
+            }
+        }
+    }
+    let (part_key, key_dom, key_assumed): (bool, f64, bool) = match best_part {
+        .Some((d, a)) => (true, d, a),
+        .None => match best_other {
+            .Some((d, a)) => (false, d, a),
+            .None => return .None,
+        },
+    }
+    let max_hold: f64 = if r.ctx.memory() == std.u64.MAX { 0.0 } else { r.ctx.memory().to_f64() * MAX_HOLD_MEM_SHARE }
+    .Some(WindowHint {
+        base_rows: info.eff_rows,
+        reads: info.reads,
+        s_filter: info.s_filter,
+        has_filter: info.has_filter,
+        rpp: info.rpp,
+        certain: info.certain,
+        part_key: part_key,
+        key_dom: key_dom,
+        key_assumed: key_assumed,
+        max_hold_bytes: max_hold,
+    })
+}
+
+/// Whether the left side `ls` (estimated `most` rows) should materialize before hung window `i` so its keys thin the window.
+priv fn window_wants_left(w: Work, i: u64, j: JoinInfo, ls: u64, most: f64) -> bool {
+    let .Some(h) = w.inputs[i].window_hint else { return false }
+    if j.null_aware || j.keeps_right() || !(j.kind is .Semi | .Anti | .Left | .Mark) { return false }
+    let hold_raw: f64 = 1.0
+    let meta_bytes: f64 = 0.0
+    for k in 0..w.inputs.len() {
+        if (ls >> k) & 1 == 0 { continue }
+        let x: view Input = w.inputs[k]
+        if x.join is .None { hold_raw = std.num.max(hold_raw, x.raw) }
+        if x.table is .None && x.raw_bytes > 0.0 {
+            meta_bytes += x.raw_bytes * std.num.min(most / std.num.max(x.raw, 1.0), 1.0)
+        }
+    }
+    let hold_bytes: f64 = std.num.max(most * left_width(w, ls).to_f64() * 8.0, meta_bytes)
+    window_worth_keys(h.base_rows, h.reads, h.s_filter, h.has_filter, h.rpp, h.certain, h.part_key, h.key_dom, h.key_assumed, most, hold_raw, hold_bytes, h.max_hold_bytes)
+}
+
+/// Whether semi-joined hung window `i` should skip `next_early` so the outer side builds first and feeds it keys.
+priv fn window_waits_left(w: Work, i: u64) -> bool {
+    if w.inputs[i].window_hint is .None { return false }
+    let .Some(j) = w.inputs[i].join else { return false }
+    if j.kind != .Semi || j.null_aware { return false }
+    let parts: u64 = 0
+    for k in 0..w.inputs.len() {
+        if w.inputs[k].join is .None && !w.inputs[k].gone { parts = parts | (1u64 << k) }
+    }
+    parts != 0 && left_first(w, i, j, parts)
+}
+
+/// Compares the cost of holding `hold_rows` / `hold_bytes` against the windowed rows saved by the resulting keys.
+priv fn window_worth_keys(
+    eff_rows: f64,
+    reads: f64,
+    s_filter: f64,
+    has_filter: bool,
+    rpp: f64,
+    certain: bool,
+    part_key: bool,
+    key_dom: f64,
+    key_assumed: bool,
+    hold_rows: f64,
+    hold_raw: f64,
+    hold_bytes: f64,
+    max_hold_bytes: f64,
+) -> bool {
+    if max_hold_bytes > 0.0 && hold_bytes > max_hold_bytes { return false }
+    let dom: f64 = if key_assumed && hold_raw * MOST_REFERENCES >= eff_rows { std.num.min(key_dom, hold_raw) } else { key_dom }
+    let k_share: f64 = std.num.clamp(hold_rows / std.num.max(dom, 1.0), 0.0, 1.0)
+    if k_share >= 1.0 { return false }
+    let hold_units: f64 = hold_rows + hold_bytes / 64.0
+    if part_key {
+        let saved: f64 = eff_rows * (1.0 - k_share)
+        return saved > hold_units * HOLD_PART_RATIO
+    }
+    if eff_rows < MIN_WANTED_ROWS || eff_rows * MAX_READ_PER_ROW < reads || k_share > MAX_EST_PART_SHARE { return false }
+    let s_with: f64 = std.num.clamp(s_filter * k_share, 0.0, 1.0)
+    if s_with >= MAX_EST_PART_SHARE { return false }
+    let part_with: f64 = 1.0 - std.f64.pow(1.0 - s_with, rpp)
+    if part_with > MAX_EST_PART_SHARE { return false }
+    let trust_without: bool = has_filter && (certain || s_filter < PROVEN_TINY_FILTER) && s_filter < MAX_EST_PART_SHARE
+    let part_without: f64 = if trust_without {
+        let p0: f64 = 1.0 - std.f64.pow(1.0 - s_filter, rpp)
+        if p0 <= MAX_EST_PART_SHARE { p0 } else { 1.0 }
+    } else { 1.0 }
+    let pass1_cost: f64 = if part_without < 1.0 { 0.0 } else { reads * PASS1_ROW_WEIGHT }
+    let saved: f64 = eff_rows * (part_without - part_with) - pass1_cost
+    saved > hold_units * HOLD_ROW_RATIO
+}
+
+/// Unpacked byte size of the columns read by `p` before filtering, from file metadata only (0 if unknown).
+priv fn raw_unpacked_bytes(r: Runner, p: Plan) -> f64 {
+    match p {
+        .Scan { table, fields, extra, .. } => {
+            let wanted: Vec<i32> = [r.tables[table].table.fields[f].id for f in fields if f != PLACE]
+            for (_, f) in extra { if f != PLACE { wanted.push(r.tables[table].table.fields[f].id) } }
+            let sum: f64 = 0.0
+            for f in r.stats[table].files { for (id, n) in f.sizes { if wanted.contains(id) { sum += n.to_f64() } } }
+            sum * UNPACKED
+        }
+        .Filter { input, .. } | .Project { input, .. } => raw_unpacked_bytes(r, input),
+        _ => 0.0,
+    }
+}
+
+/// Estimated unpacked bytes of holding scan input `x`'s surviving rows in memory.
+priv fn scan_hold_bytes(r: Runner, x: Input) -> f64 {
+    let rb: f64 = if x.raw_bytes > 0.0 { x.raw_bytes } else { raw_unpacked_bytes(r, x.plan) }
+    let meta: f64 = if rb > 0.0 { rb * std.num.min(x.rows / std.num.max(x.raw, 1.0), 1.0) } else { 0.0 }
+    std.num.max(x.rows * x.ids.len().to_f64() * 8.0, meta)
+}
+
+/// Metadata-only summary of a blocking window input for region ordering (no sampling I/O, restores `r.known`).
+priv struct WindowInputInfo {
+    priv eff_rows: f64,
+    priv reads: f64,
+    priv s_filter: f64,
+    priv has_filter: bool,
+    priv rpp: f64,
+    priv certain: bool,
+    priv shared_p: Vec<u64>,
+    /// `(top_id, base_id, distinct, assumed)` for each output column that maps directly to `base`.
+    priv col_stats: Vec<(u64, u64, f64, bool)>,
+}
+
+/// Extracts metadata-only window structure and column statistics for `plan`, accounting for already-known keys `existing_ks`.
+priv fn analyze_window_input(mut r: Runner, plan: Plan, existing_ks: Vec<Keys>) -> Option<WindowInputInfo> {
+    let cur: Plan = plan.clone()
+    let cur_all: Vec<exec.Ex> = []
+    let cur_ks: Vec<Keys> = existing_ks.clone()
+    // Maps each surviving top output column id to its current column id as we descend.
+    let top_map: Vec<(u64, u64)> = [(id, id) for id in plan.outputs()]
+    while true {
+        match cur {
+            .Filter { input, all } => {
+                for e in all { e.conjuncts(mut cur_all) }
+                cur = input.clone()
+            }
+            .Project { input, items } => {
+                let pids: Vec<u64> = [id for (id, _) in items]
+                let pex: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+                cur_all = push_exprs_through(cur_all, pids, pex)
+                cur_ks = keys_through(r, cur_ks, pids, pex)
+                let next_map: Vec<(u64, u64)> = []
+                for (top_id, cid) in top_map {
+                    let .Some(idx) = place_in(pids, cid) else { continue }
+                    if pex[idx].op == .Col { next_map.push((top_id, pex[idx].v.to_u64())) }
+                }
+                top_map = move next_map
+                cur = input.clone()
+            }
+            .Window { .. } => { break }
+            _ => { return .None }
+        }
+    }
+    cur_all = [e.clone() for e in cur_all if !can_fail(e) && !e.draws() && !e.counts()]
+    let (levels, base) = window_chain(cur)
+    if levels.len() == 0 || !is_near_scan(base) || is_upload_base(r, base) || draws_in(base) || base_can_fail(base) { return .None }
+    let part_cols: Vec<u64> = dedup_ids(common_keys(levels))
+    if part_cols.len() == 0 { return .None }
+    let base_outs: Vec<u64> = base.outputs()
+    for p in part_cols { if !base_outs.contains(p) || !part_type_ok(r.columns[p].typ) { return .None } }
+
+    for lv in levels {
+        match lv {
+            .Window { calls, .. } => {
+                let call_ids: Vec<u64> = [c.id for c in calls]
+                cur_all = [e.clone() for e in cur_all if !e.touches(call_ids)]
+                top_map = [(tid, cid) for (tid, cid) in top_map if !call_ids.contains(cid)]
+            }
+            .Project { items, .. } => {
+                let pids: Vec<u64> = [id for (id, _) in items]
+                let pex: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+                cur_all = push_exprs_through(cur_all, pids, pex)
+                cur_ks = keys_through(r, cur_ks, pids, pex)
+                let next_map: Vec<(u64, u64)> = []
+                for (top_id, cid) in top_map {
+                    let .Some(idx) = place_in(pids, cid) else { continue }
+                    if pex[idx].op == .Col { next_map.push((top_id, pex[idx].v.to_u64())) }
+                }
+                top_map = move next_map
+            }
+            _ => {}
+        }
+    }
+
+    let shared_p: Vec<u64> = equal_below(base, part_cols)
+    let w_filters: Vec<exec.Ex> = [e.clone() for e in cur_all if e.column_list().len() > 0 && e.within(base_outs) && !e.within(shared_p)]
+    let kept_ks: Vec<Keys> = [k.clone() for k in cur_ks if shared_p.contains(k.id)]
+    let prev_w_keys: Vec<Keys> = [k.clone() for k in cur_ks if !shared_p.contains(k.id) && base_outs.contains(k.id)]
+
+    let saved_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (base_rows, _) = estimate(mut r, base)
+    let base_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let eff_rows: f64 = base_rows
+    for k in kept_ks { eff_rows = eff_rows * std.num.clamp(k.share, 0.0, 1.0) }
+    let reads: f64 = quiet_reading(mut r, base)
+
+    let s_filter: f64 = if w_filters.len() > 0 {
+        let filtered: Plan = push_into_near(base, w_filters)
+        let (n, _) = estimate(mut r, filtered)
+        r.known = base_known.clone()
+        std.num.clamp(n / std.num.max(base_rows, 1.0), 0.0, 1.0)
+    } else { 1.0 }
+    for k in prev_w_keys { s_filter = s_filter * std.num.clamp(k.share, 0.0, 1.0) }
+    let has_filter: bool = w_filters.len() > 0 || prev_w_keys.len() > 0
+
+    let (parts, certain) = estimate_parts_meta(r, base, part_cols, base_rows, eff_rows, kept_ks)
+    let rpp: f64 = std.num.max(eff_rows / std.num.max(parts, 1.0), 1.0)
+
+    let col_stats: Vec<(u64, u64, f64, bool)> = []
+    for (top_id, base_id) in top_map {
+        if !base_outs.contains(base_id) { continue }
+        if base_known.lookup(base_id) is .Some(cs) {
+            col_stats.push((top_id, base_id, std.num.max(cs.distinct, 1.0), cs.assumed))
+        }
+    }
+    r.known = move saved_known
+    .Some(WindowInputInfo {
+        eff_rows: eff_rows,
+        reads: reads,
+        s_filter: s_filter,
+        has_filter: has_filter,
+        rpp: rpp,
+        certain: certain,
+        shared_p: move shared_p,
+        col_stats: move col_stats,
+    })
+}
+
+/// Metadata-only partition count estimate (no sampling I/O), used during region ordering.
+priv fn estimate_parts_meta(r: Runner, base: Plan, part_cols: Vec<u64>, base_rows: f64, eff_rows: f64, kept_ks: Vec<Keys>) -> (f64, bool) {
+    let stat_parts: f64 = 1.0
+    let assumed: bool = false
+    for id in part_cols {
+        if r.known.lookup(id) is .Some(c) {
+            stat_parts = stat_parts * std.num.max(c.distinct, 1.0)
+            if c.assumed { assumed = true }
+        } else if r.columns[id].typ == .Bool {
+            stat_parts = stat_parts * 3.0
+        } else {
+            stat_parts = stat_parts * base_rows
+            assumed = true
+        }
+    }
+    if part_cols.len() > 1 && stat_parts > base_rows {
+        let keys: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for id in part_cols]
+        let comb: f64 = combinations(r, base, keys)
+        stat_parts = std.num.min(stat_parts, std.num.max(comb, 1.0))
+        assumed = true
+    }
+    stat_parts = std.num.min(std.num.max(stat_parts, 1.0), base_rows)
+    let certain: bool = !assumed && stat_parts < base_rows * 0.8
+    let scaled: f64 = stat_parts
+    for k in kept_ks { scaled = scaled * std.num.clamp(k.share, 0.0, 1.0) }
+    (std.num.min(std.num.max(scaled, 1.0), eff_rows), certain)
+}
+
+/// Whether `p` is a window (possibly under filters and projections) over a near-scan base with common partition keys.
+priv fn has_wanted_window(r: Runner, p: Plan) -> bool {
+    let at: Plan = p.clone()
+    while true {
+        match at {
+            .Filter { input, .. } | .Project { input, .. } => { at = input.clone() }
+            .Window { .. } => { break }
+            _ => { return false }
+        }
+    }
+    let (levels, base) = window_chain(at)
+    levels.len() > 0 && is_near_scan(base) && !is_upload_base(r, base) && common_keys(levels).len() > 0
+}
+
+// ---- Chain discovery ----
+
+priv fn mark_windows_tried(mut r: Runner, win_ids: Vec<u64>) -> u64 {
+    let mark: u64 = r.tried_wanted.len()
+    for id in win_ids { r.tried_wanted.push(id) }
+    mark
+}
+
+/// Finds a window chain below `top`, mapping `all` and `ks` down to the chain's base.
+priv fn find_wanted_chain(r: Runner, top: Plan, all: Vec<exec.Ex>, ks: Vec<Keys>) -> Option<WantedChain> {
+    let top_projs: Vec<Plan> = []
+    let cur: Plan = top.clone()
+    let cur_all: Vec<exec.Ex> = []
+    for e in all { e.conjuncts(mut cur_all) }
+    cur_all = [e.clone() for e in cur_all if !can_fail(e) && !e.draws() && !e.counts()]
+    let cur_ks: Vec<Keys> = ks.clone()
+
+    while cur is .Project { input, items } {
+        top_projs.push(cur.clone())
+        let pids: Vec<u64> = [id for (id, _) in items]
+        let pex: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+        cur_all = push_exprs_through(cur_all, pids, pex)
+        cur_ks = keys_through(r, cur_ks, pids, pex)
+        cur = input.clone()
+    }
+    let .Window { .. } = cur else { return .None }
+    let top_ks: Vec<Keys> = cur_ks.clone()
+
+    let win_levels: Vec<Plan> = []
+    let win_ids: Vec<u64> = []
+    let cur_p: Option<Vec<u64>> = .None
+    // Parallel map from current column id back to topmost window column id.
+    let top_map: Vec<(u64, u64)> = []
+
+    while true {
+        match cur {
+            .Window { input, calls } => {
+                if calls.len() == 0 || r.tried_wanted.contains(calls[0].id) { return .None }
+                let here_p: Vec<u64> = dedup_ids(partitioned_by(calls))
+                if here_p.len() == 0 { return .None }
+                let call_ids: Vec<u64> = [c.id for c in calls]
+                cur_all = [e.clone() for e in cur_all if !e.touches(call_ids)]
+                if cur_p is .None {
+                    cur_p = .Some(here_p.clone())
+                    top_map = [(x, x) for x in here_p]
+                } else {
+                    let prev: Vec<u64> = cur_p ?? []
+                    let both: Vec<u64> = [x for x in prev if here_p.contains(x)]
+                    if both.len() == 0 { break }
+                    cur_p = .Some(move both)
+                }
+                win_ids.push(calls[0].id)
+                win_levels.push(cur.clone())
+                cur = input.clone()
+            }
+            .Project { input, items } if over_window(input) => {
+                let pids: Vec<u64> = [id for (id, _) in items]
+                let pex: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+                let prev: Vec<u64> = cur_p ?? []
+                let next_p: Vec<u64> = []
+                let next_map: Vec<(u64, u64)> = []
+                for x in prev {
+                    let .Some(idx) = place_in(pids, x) else { continue }
+                    if pex[idx].op != .Col { continue }
+                    let below_id: u64 = pex[idx].v.to_u64()
+                    if next_p.contains(below_id) { continue }
+                    next_p.push(below_id)
+                    if lookup_pair(top_map, x) is .Some(t_id) { next_map.push((below_id, t_id)) }
+                }
+                if next_p.len() == 0 { break }
+                cur_all = push_exprs_through(cur_all, pids, pex)
+                cur_ks = keys_through(r, cur_ks, pids, pex)
+                cur_p = .Some(move next_p)
+                top_map = move next_map
+                win_levels.push(cur.clone())
+                cur = input.clone()
+            }
+            _ => { break }
+        }
+    }
+
+    let base: Plan = move cur
+    if win_levels.len() == 0 { return .None }
+    if !(is_near_scan(base) || base is .Stored { .. }) || draws_in(base) || is_upload_base(r, base) || base_can_fail(base) { return .None }
+
+    let part_cols: Vec<u64> = dedup_ids(cur_p ?? [])
+    if part_cols.len() == 0 { return .None }
+    let base_outs: Vec<u64> = base.outputs()
+    for p in part_cols {
+        if !base_outs.contains(p) || !part_type_ok(r.columns[p].typ) { return .None }
+    }
+    let top_part_cols: Vec<u64> = []
+    for p in part_cols {
+        let .Some(t_id) = lookup_pair(top_map, p) else { return .None }
+        top_part_cols.push(t_id)
+    }
+
+    let shared_p: Vec<u64> = equal_below(base, part_cols)
+    let w_filters: Vec<exec.Ex> = [e.clone() for e in cur_all if e.column_list().len() > 0 && e.within(base_outs) && !e.within(shared_p)]
+    let kept_ks: Vec<Keys> = [k.clone() for k in cur_ks if shared_p.contains(k.id)]
+    let w_keys: Vec<Keys> = [k.clone() for k in cur_ks if !shared_p.contains(k.id) && base_outs.contains(k.id)]
+    if w_filters.len() == 0 && w_keys.len() == 0 { return .None }
+
+    .Some(WantedChain {
+        top_projs: move top_projs,
+        win_levels: move win_levels,
+        base: move base,
+        win_ids: move win_ids,
+        part_cols: move part_cols,
+        top_part_cols: move top_part_cols,
+        w_filters: move w_filters,
+        base_ks: move cur_ks,
+        kept_ks: move kept_ks,
+        w_keys: move w_keys,
+        top_ks: move top_ks,
+    })
+}
+
+priv fn push_exprs_through(exprs: Vec<exec.Ex>, pids: Vec<u64>, pex: Vec<exec.Ex>) -> Vec<exec.Ex> {
+    let out: Vec<exec.Ex> = []
+    for e in exprs {
+        if !e.within(pids) { continue }
+        let sub: exec.Ex = e.replace(pids, pex)
+        if !can_fail(sub) && !sub.draws() && !sub.counts() { out.push(move sub) }
+    }
+    out
+}
+
+priv fn dedup_ids(ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids { if !out.contains(id) { out.push(id) } }
+    out
+}
+
+priv fn lookup_pair(pairs: Vec<(u64, u64)>, key: u64) -> Option<u64> {
+    for (a, b) in pairs { if a == key { return .Some(b) } }
+    .None
+}
+
+priv fn part_type_ok(t: exec.Type) -> bool { !(t is .Collated(_) | .Null | .Nested(_)) }
+
+priv fn is_upload_base(r: Runner, p: Plan) -> bool {
+    match p {
+        .Scan { table, .. } => r.tables[table].upload is .Some(_),
+        .Filter { input, .. } | .Project { input, .. } => is_upload_base(r, input),
+        _ => false,
+    }
+}
+
+priv fn base_can_fail(p: Plan) -> bool {
+    match p {
+        .Scan { filter, .. } => filter.any(|e: exec.Ex| -> bool { can_fail(e) }),
+        .Filter { input, all } => all.any(|e: exec.Ex| -> bool { can_fail(e) }) || base_can_fail(input),
+        .Project { input, items } => items.any(|x: (u64, exec.Ex)| -> bool { can_fail(x.1) }) || base_can_fail(input),
+        _ => false,
+    }
+}
+
+// ---- Pass 1 & decision ----
+
+/// Estimates partition selectivity, runs Pass 1 to collect distinct `P`, checks the real partition count,
+/// and returns keys or a semi-joined reduced base if Pass 2 will win.
+priv fn reduce_wanted(mut r: Runner, chain: WantedChain, pool: objstore.Pool) -> Option<WantedResult>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let saved_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (base_rows, _) = estimate(mut r, chain.base)
+    let base_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let eff_rows: f64 = base_rows
+    for k in chain.kept_ks { eff_rows = eff_rows * std.num.clamp(k.share, 0.0, 1.0) }
+    let second_scan: bool = !(chain.base is .Stored { .. })
+    if eff_rows < MIN_WANTED_ROWS || second_scan && eff_rows * MAX_READ_PER_ROW < quiet_reading(mut r, chain.base) {
+        r.known = move saved_known
+        return .None
+    }
+
+    let w_est: f64 = if chain.w_filters.len() > 0 {
+        let filtered: Plan = push_into_near(chain.base, chain.w_filters)
+        let (n, _) = estimate(mut r, filtered)
+        r.known = move base_known
+        n
+    } else { base_rows }
+    for k in chain.kept_ks { w_est = w_est * std.num.clamp(k.share, 0.0, 1.0) }
+    for k in chain.w_keys { w_est = w_est * std.num.clamp(k.share, 0.0, 1.0) }
+    let s_est: f64 = std.num.clamp(w_est / std.num.max(eff_rows, 1.0), 0.0, 1.0)
+    if s_est >= MAX_EST_PART_SHARE {
+        r.known = move saved_known
+        return .None
+    }
+
+    let (parts, certain) = estimate_total_parts(mut r, chain.base, chain.part_cols, base_rows, eff_rows, chain.kept_ks, pool)?
+    let rpp: f64 = std.num.max(eff_rows / std.num.max(parts, 1.0), 1.0)
+    let est_part_share: f64 = 1.0 - std.f64.pow(1.0 - s_est, rpp)
+    if est_part_share > MAX_EST_PART_SHARE {
+        r.known = move saved_known
+        return .None
+    }
+
+    // Decide whether the single window level is eligible for joining totals directly to the wanted rows.
+    // Both `real_share <= MAX_REAL_PART_SHARE` and `real_share / s >= MIN_PART_PER_WANTED_EST` require `s <= MAX_EST_PART_SHARE / MIN_PART_PER_WANTED_EST`.
+    let totals_cand: Option<(Vec<exec.WindowCall>, bool)> = wanted_total_calls(r, chain)
+    let try_totals: bool = if totals_cand is .Some(_) {
+        if certain { est_part_share >= s_est * MIN_PART_PER_WANTED_EST } else { s_est * MIN_PART_PER_WANTED_EST <= MAX_EST_PART_SHARE }
+    } else { false }
+
+    // Pass 1: either store the wanted rows (and derive distinct P from them) or collect distinct P alone.
+    let (w_opt, w_ids, t, p_out, w_rows_real): (Option<u64>, Vec<u64>, u64, Vec<u64>, f64) = if try_totals {
+        let w_cols: Vec<u64> = needed_base_cols(chain)
+        let (wt, pt, po, wr) = collect_wanted_rows(mut r, chain, w_cols, pool)?
+        (wt, move w_cols, pt, move po, wr)
+    } else {
+        let (pt, po, wr) = collect_wanted_parts(mut r, chain, pool)?
+        (.None, [], pt, move po, wr)
+    }
+    let p_wanted: u64 = r.ctx.rows(t)
+    if p_wanted == 0 {
+        if w_opt is .Some(wt) { r.ctx.forget(wt) }
+        r.ctx.forget(t)
+        r.known = move saved_known
+        r.trace.push("wanted partitions: 0 of ${parts.to_u64()} partitions")
+        if r.ctx.measure { r.notes.push("wanted partitions: 0 of ${parts.to_u64()} partitions") }
+        return .Some(.Empty)
+    }
+
+    let (p_keys, need_semi, scan_sel) = build_part_keys(mut r, t, p_out, chain.base, chain.part_cols, p_wanted, eff_rows, parts, pool)?
+    let real_share: f64 = compute_real_share(r, t, p_out, chain.part_cols, p_wanted, w_rows_real, eff_rows, parts, certain, if chain.kept_ks.len() == 0 { scan_sel } else { 1.0 })
+    let max_share: f64 = if p_keys.len() == 0 { MAX_SEMI_PART_SHARE } else { MAX_REAL_PART_SHARE }
+
+    // Abort to today's path if too many partitions survive or if semi-join build exceeds memory budget.
+    let too_big: bool = real_share > max_share
+    let dropped_semi: bool = false
+    let mem: u64 = r.ctx.memory()
+    if !too_big && need_semi && mem != std.u64.MAX && (r.ctx.on_disk(t) || r.ctx.size(t) > mem / 4) {
+        if p_keys.len() == 0 { too_big = true } else {
+            need_semi = false
+            dropped_semi = true
+        }
+    }
+    if too_big {
+        if w_opt is .Some(wt) { r.ctx.forget(wt) }
+        r.ctx.forget(t)
+        r.known = move saved_known
+        return .None
+    }
+
+    r.known = move saved_known
+
+    // Join grouped totals of wanted partitions back to the stored wanted rows when stored rows are far fewer than partition rows.
+    if w_opt is .Some(wt) && totals_cand is .Some((calls, is_distinct)) {
+        let est_part_rows: f64 = eff_rows * real_share
+        let few_wanted: bool = est_part_rows >= w_rows_real * MIN_PART_PER_WANTED_REAL || (!certain && w_rows_real / std.num.max(eff_rows, 1.0) < TINY_WANTED_SHARE)
+        let semi_ok: bool = !dropped_semi || scan_sel <= MAX_REAL_PART_SHARE
+        if few_wanted && semi_ok {
+            if finish_wanted_totals(mut r, chain, wt, w_ids, t, p_out, p_keys, need_semi, calls, is_distinct, p_wanted, parts, pool)? is .Some(plan) {
+                return .Some(.TotalsJoined { plan: move plan })
+            }
+        }
+        r.ctx.forget(wt)
+    }
+
+    let kind_tag: str = if need_semi { " (semi join)" } else { "" }
+    let label: str = "wanted partitions: $p_wanted of ${parts.to_u64()} partitions$kind_tag"
+    r.trace.push(label.clone())
+    if r.ctx.measure { r.notes.push(move label) }
+
+    if !need_semi {
+        let kb: u64 = keys_byte_size(r, p_keys)
+        let uses_t: bool = p_keys.any(|k: Keys| -> bool { k.from is .Some(_) })
+        if !uses_t { r.ctx.forget(t) }
+        return .Some(.ByKeys { p_keys: move p_keys, key_bytes: kb, keep_t: if uses_t { .Some(t) } else { .None } })
+    }
+
+    // Run Pass 2 scan with per-column keys + streaming null-safe semi join on all of P.
+    let probe_p: Vec<exec.Ex> = [exec.Ex.col(id, r.columns[id].typ) for id in chain.part_cols]
+    let .Some(semi) = exec.set_join(r.ctx, .Intersect, probe_p, t, p_out)? else {
+        r.ctx.forget(t)
+        return .None
+    }
+    let kb: u64 = keys_byte_size(r, p_keys)
+    r.ctx.key_bytes += kb
+    let pass2_ks: Vec<Keys> = chain.kept_ks.clone()
+    pass2_ks.append_move(move p_keys)
+    let made: Result<u64, exec.Error> = try {
+        let pipe2: Pipe = lower(mut r, chain.base, pass2_ks, pool)?
+        pipe2.steps.push(.Join { join: move semi })
+        store_split(mut r, mut pipe2, chain.base.outputs(), chain.part_cols, pool)?
+    }
+    r.ctx.key_bytes = std.u64.saturating_sub(r.ctx.key_bytes, kb)
+    r.ctx.forget(t)
+    let reduced_t: u64 = made?
+    .Some(.Reduced { table: reduced_t })
+}
+
+/// If `chain` has a single logical window level whose calls are all whole-partition totals, returns `(calls, is_distinct_ranks)`.
+priv fn wanted_total_calls(r: Runner, chain: WantedChain) -> Option<(Vec<exec.WindowCall>, bool)> {
+    let (calls, is_distinct): (Vec<exec.WindowCall>, bool) = if chain.win_levels.len() == 1 {
+        let .Window { calls, .. } = chain.win_levels[0] else { return .None }
+        (calls.clone(), false)
+    } else if chain.win_levels.len() == 2 {
+        let .Some((_, calls)) = without_ranks(chain.win_levels[0]) else { return .None }
+        (move calls, true)
+    } else {
+        return .None
+    }
+    if !are_totals(r, chain.top_ks, calls) { return .None }
+    if !chain.part_cols.all(|id: u64| -> bool { splits_same(r.columns[id].typ) }) { return .None }
+    .Some((move calls, is_distinct))
+}
+
+/// Columns of `chain.base` needed above the window (plus `part_cols` to extract `P` and join totals back).
+priv fn needed_base_cols(chain: WantedChain) -> Vec<u64> {
+    let base_outs: Vec<u64> = chain.base.outputs()
+    if chain.top_projs.len() == 0 { return base_outs }
+    let need: Vec<u64> = chain.part_cols.clone()
+    let .Project { items, .. } = chain.top_projs[chain.top_projs.len() - 1] else { return base_outs }
+    let read: Vec<u64> = []
+    for (_, e) in items { e.columns(mut read) }
+    for id in read { if base_outs.contains(id) && !need.contains(id) { need.push(id) } }
+    need
+}
+
+/// Pass 1 for totals-joined: stores the rows matching `W` (with `w_cols`) and derives distinct wanted keys `P` from them.
+@inline(never)
+priv fn collect_wanted_rows(mut r: Runner, chain: WantedChain, w_cols: Vec<u64>, pool: objstore.Pool) -> (Option<u64>, u64, Vec<u64>, f64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let from: Plan = if chain.base is .Stored { .. } { chain.base.clone() } else { copied(chain.base, mut r.columns, mut old, mut new) }
+    let p_in: Vec<u64> = [map_col(id, old, new) for id in chain.part_cols]
+    let w_in: Vec<u64> = [map_col(id, old, new) for id in w_cols]
+    let w_f: Vec<exec.Ex> = [e.replace(old, new) for e in chain.w_filters]
+    let pass1_ks: Vec<Keys> = remap_keys_copy(chain.base_ks, old, new)
+
+    let filtered: Plan = if chain.base is .Stored { .. } {
+        if w_f.len() > 0 { .Filter { input: move from, all: move w_f } } else { move from }
+    } else {
+        push_into_near(from, w_f)
+    }
+
+    let need_in: Vec<u64> = w_in.clone()
+    for k in pass1_ks { if !need_in.contains(k.id) { need_in.push(k.id) } }
+
+    let raw_w: u64 = if chain.base is .Stored { .. } {
+        let p: Pipe = lower(mut r, filtered, [], pool)?
+        attach_stored_keys(r, mut p, pass1_ks)?
+        finish_own(mut r, mut p, build_end(r, w_in, p_in, .Some(p_in[0])), pool)?
+    } else {
+        let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+        let pruned_in: Plan = prune(filtered, need_in, mut read)
+        let p: Pipe = lower(mut r, pruned_in, pass1_ks, pool)?
+        finish_own(mut r, mut p, build_end(r, w_in, p_in, .Some(p_in[0])), pool)?
+    }
+    r.ctx.write_nests(raw_w)?
+    let w_t: u64 = if w_in == w_cols { raw_w } else {
+        let a: u64 = r.ctx.alias(raw_w, w_in, w_cols)
+        r.ctx.forget(raw_w)
+        a
+    }
+
+    let w_rows: f64 = r.ctx.rows(w_t).to_f64()
+    let p_out: Vec<u64> = [new_id(mut r, r.columns[id].typ) for id in chain.part_cols]
+    if r.ctx.rows(w_t) == 0 {
+        r.ctx.forget(w_t)
+        return (.None, empty_table(mut r, p_out), move p_out, 0.0)
+    }
+
+    let raw_p: u64 = finish(mut r, table_pipe(w_t), .Aggregate { keys: chain.part_cols.clone(), aggs: [], sets: [], grouping: [] }, pool)?
+    let p_t: u64 = r.ctx.alias(raw_p, chain.part_cols, p_out)
+    if p_t != raw_p { r.ctx.forget(raw_p) }
+    (.Some(w_t), p_t, move p_out, w_rows)
+}
+
+/// Runs Pass 2 via [[totals_joined_from]] (grouping `chain.base` on `P` with scan keys and optional semi join) and joins back onto `w_t`.
+@inline(never)
+priv fn finish_wanted_totals(
+    mut r: Runner,
+    chain: WantedChain,
+    w_t: u64,
+    w_ids: Vec<u64>,
+    p_t: u64,
+    p_out: Vec<u64>,
+    p_keys: Vec<Keys>,
+    need_semi: bool,
+    calls: Vec<exec.WindowCall>,
+    is_distinct: bool,
+    p_wanted: u64,
+    parts: f64,
+    pool: objstore.Pool,
+) -> Option<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let set_mark: u64 = r.sets.len()
+    let kb: u64 = keys_byte_size(r, p_keys)
+    r.ctx.key_bytes += kb
+    let pass2_ks: Vec<Keys> = chain.kept_ks.clone()
+    pass2_ks.append_cloned(p_keys)
+    let semi: Option<(u64, Vec<u64>)> = if need_semi { .Some((p_t, p_out.clone())) } else { .None }
+    let rows_plan: Plan = .Stored { table: w_t, ids: w_ids.clone() }
+    let built: Result<Option<Plan>, exec.Error> = try totals_joined_from(mut r, rows_plan, chain.base, calls, pool, pass2_ks, semi, .None)
+    r.ctx.key_bytes = std.u64.saturating_sub(r.ctx.key_bytes, kb)
+    if r.started.len() == 0 { r.sets.truncate(std.num.max(set_mark, r.lasting)) }
+    let .Some(plan) = built? else { return .None }
+    r.ctx.forget(p_t)
+    let semi_tag: str = if need_semi { " (semi join)" } else { "" }
+    let label: str = "wanted partitions: $p_wanted of ${parts.to_u64()} partitions (totals joined)$semi_tag"
+    r.trace.push(label.clone())
+    if r.ctx.measure { r.notes.push(move label) }
+    if is_distinct && chain.top_projs.len() == 0 {
+        plan = with_outputs(r, plan, chain.win_levels[0].outputs())
+    }
+    .Some(move plan)
+}
+
+/// Estimates the total distinct partitions of `part_cols` in `base`, and whether that estimate is backed by bounds/sampling.
+priv fn estimate_total_parts(mut r: Runner, base: Plan, part_cols: Vec<u64>, base_rows: f64, eff_rows: f64, kept_ks: Vec<Keys>, pool: objstore.Pool) -> (f64, bool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let stat_parts: f64 = 1.0
+    let assumed: bool = false
+    for id in part_cols {
+        if r.known.lookup(id) is .Some(c) {
+            stat_parts = stat_parts * std.num.max(c.distinct, 1.0)
+            if c.assumed { assumed = true }
+        } else if r.columns[id].typ == .Bool {
+            stat_parts = stat_parts * 3.0
+        } else {
+            stat_parts = stat_parts * base_rows
+            assumed = true
+        }
+    }
+    if part_cols.len() > 1 && stat_parts > base_rows {
+        let keys: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for id in part_cols]
+        let comb: f64 = combinations(r, base, keys)
+        stat_parts = std.num.min(stat_parts, std.num.max(comb, 1.0))
+        assumed = true
+    }
+    stat_parts = std.num.min(std.num.max(stat_parts, 1.0), base_rows)
+    let certain: bool = !assumed && stat_parts < base_rows * 0.8
+
+    if !certain && base_rows >= MIN_SAMPLE_ROWS && is_near_scan(base) && reads_local(r, base) {
+        if sample_part_count(mut r, base, part_cols, base_rows, pool)? is .Some((sampled, sure)) {
+            stat_parts = std.num.min(stat_parts, sampled)
+            if sure { certain = true }
+        }
+    }
+
+    let scaled: f64 = stat_parts
+    for k in kept_ks { scaled = scaled * std.num.clamp(k.share, 0.0, 1.0) }
+    (std.num.min(std.num.max(scaled, 1.0), eff_rows), certain)
+}
+
+/// Samples one slice of a local Parquet scan to detect clustered or low-cardinality partition keys (e.g., `l_orderkey` with gaps).
+priv fn sample_part_count(mut r: Runner, base: Plan, part_cols: Vec<u64>, base_rows: f64, pool: objstore.Pool) -> Option<(f64, bool)>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let thin: Plan = prune(base, part_cols, mut read)
+    let .Some(p) = sample_of(mut r, thin, 0.5, pool)? else { return .None }
+    let cnt: u64 = new_id(mut r, .Int)
+    let t: u64 = finish(mut r, p, .Aggregate { keys: part_cols.clone(), aggs: [exec.Agg { id: cnt, kind: .Count, arg: [] }], sets: [], grouping: [] }, pool)?
+    r.ctx.load(t)?
+    let d: u64 = r.ctx.rows(t)
+    let m: i64 = 0
+    for i in 0..d { m += r.ctx.value(t, i, cnt) ?? 0 }
+    if m <= 0 || d == 0 {
+        r.ctx.forget(t)
+        return .None
+    }
+    let mf: f64 = m.to_f64()
+    let df: f64 = d.to_f64()
+    if df < mf * 0.85 {
+        r.ctx.forget(t)
+        let est: f64 = std.num.max(df, base_rows * df / mf)
+        return .Some((est, true))
+    }
+    // For multi-column P (e.g. (l_suppkey, l_shipmode)), an individual text/low-cardinality column
+    // may still have few values in the sample even when the tuple didn't repeat.
+    let prod: f64 = 1.0
+    let improved: bool = false
+    if part_cols.len() > 1 {
+        for id in part_cols {
+            let known_d: f64 = if r.known.lookup(id) is .Some(c) && !c.assumed { std.num.max(c.distinct, 1.0) } else { base_rows }
+            let col_d: f64 = sample_col_distinct(r, t, id)
+            let est_c: f64 = if col_d > 0.0 && col_d * 16.0 < mf { col_d } else { known_d }
+            if est_c < known_d { improved = true }
+            prod = prod * std.num.max(est_c, 1.0)
+        }
+    }
+    r.ctx.forget(t)
+    if improved && prod < base_rows { .Some((prod, true)) } else { .None }
+}
+
+/// Counts distinct values of column `id` in an in-memory sample table `t` (at most `SAMPLED_ROWS` rows).
+priv fn sample_col_distinct(r: Runner, t: u64, id: u64) -> f64 {
+    if r.ctx.on_disk(t) { return 0.0 }
+    let n: u64 = r.ctx.rows(t)
+    if n == 0 { return 0.0 }
+    let typ: exec.Type = r.columns[id].typ
+    if typ.is_bytes() {
+        let seen: Map<str, bool> = Map.new()
+        for i in 0..n {
+            seen.insert(r.ctx.text(t, i, id), true)
+            if seen.len() * 16 >= n { return 0.0 }
+        }
+        return seen.len().to_f64()
+    }
+    let seen: Map<i64, bool> = Map.new()
+    for i in 0..n {
+        seen.insert(r.ctx.value(t, i, id) ?? 0, true)
+        if seen.len() * 16 >= n { return 0.0 }
+    }
+    seen.len().to_f64()
+}
+
+/// Runs Pass 1: reads only `P` and `W`'s columns from a copy of `base`, filtered by `W`, and aggregates distinct `P` + count.
+priv fn collect_wanted_parts(mut r: Runner, chain: WantedChain, pool: objstore.Pool) -> (u64, Vec<u64>, f64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let from: Plan = if chain.base is .Stored { .. } { chain.base.clone() } else { copied(chain.base, mut r.columns, mut old, mut new) }
+    let p_in: Vec<u64> = [map_col(id, old, new) for id in chain.part_cols]
+    let w_f: Vec<exec.Ex> = [e.replace(old, new) for e in chain.w_filters]
+    let pass1_ks: Vec<Keys> = remap_keys_copy(chain.base_ks, old, new)
+
+    let filtered: Plan = if chain.base is .Stored { .. } {
+        if w_f.len() > 0 { .Filter { input: move from, all: move w_f } } else { move from }
+    } else {
+        push_into_near(from, w_f)
+    }
+
+    let p_out: Vec<u64> = [new_id(mut r, r.columns[id].typ) for id in chain.part_cols]
+    let cnt_id: u64 = new_id(mut r, .Int)
+    let agg_out: Vec<u64> = p_out.clone()
+    agg_out.push(cnt_id)
+
+    let need_in: Vec<u64> = p_in.clone()
+    for k in pass1_ks { if !need_in.contains(k.id) { need_in.push(k.id) } }
+
+    let t: u64 = if chain.base is .Stored { .. } {
+        let p: Pipe = lower(mut r, filtered, [], pool)?
+        attach_stored_keys(r, mut p, pass1_ks)?
+        finish(mut r, p, .Aggregate { keys: p_in.clone(), aggs: [exec.Agg { id: cnt_id, kind: .Count, arg: [] }], sets: [], grouping: [] }, pool)?
+    } else {
+        let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+        let pruned_in: Plan = prune(filtered, need_in, mut read)
+        let p: Pipe = lower(mut r, pruned_in, pass1_ks, pool)?
+        finish(mut r, p, .Aggregate { keys: p_in.clone(), aggs: [exec.Agg { id: cnt_id, kind: .Count, arg: [] }], sets: [], grouping: [] }, pool)?
+    }
+
+    let src_ids: Vec<u64> = p_in.clone()
+    src_ids.push(cnt_id)
+    let alias_t: u64 = r.ctx.alias(t, src_ids, agg_out)
+    let w_rows: f64 = sum_count_col(mut r, alias_t, cnt_id)
+    (alias_t, move p_out, w_rows)
+}
+
+/// Filters a stored-table Pass 1 pipeline by join keys whose origin table is known.
+priv fn attach_stored_keys(r: Runner, mut p: Pipe, ks: Vec<Keys>) fails { exec.Error } {
+    for k in ks {
+        let src: Option<(u64, u64)> = if k.origin is .Some(_) { k.origin } else { k.from }
+        let .Some((bt, bc)) = src else { continue }
+        let typ: exec.Type = r.columns[k.id].typ
+        if typ == .Null || typ is .Collated(_) | .Nested(_) { continue }
+        let .Some(btyp) = (try r.ctx.type_of(bt, bc)).ok() else { continue }
+        let near: bool = typ is .Decimal { .. } && btyp is .Decimal { .. } && typ.scale() == btyp.scale()
+        if typ != btyp && !near { continue }
+        p.steps.push(.Join { join: exec.Join { kind: .Semi, build: bt, keys: exec.JoinKeys.new([exec.Ex.col(k.id, typ)], [bc])?, residual: [] } })
+    }
+}
+
+priv fn sum_count_col(mut r: Runner, t: u64, cnt_id: u64) -> f64 {
+    if r.ctx.on_disk(t) { return r.ctx.rows(t).to_f64() }
+    let n: u64 = r.ctx.rows(t)
+    let sum: i64 = 0
+    for i in 0..n { sum += r.ctx.value(t, i, cnt_id) ?? 0 }
+    std.num.max(sum.to_f64(), n.to_f64())
+}
+
+/// Computes the real share of partitions surviving Pass 1, accounting for NULL skew and unknown multi-column domains. `scan_sel` bounds the share
+/// of rows that the keys of single columns leave. It says nothing about rows that other join keys have already thinned out (pass 1.0 then): a
+/// supplier's few parts are all wanted although they are few of all parts.
+priv fn compute_real_share(r: Runner, t: u64, p_out: Vec<u64>, part_cols: Vec<u64>, p_wanted: u64, w_rows_real: f64, eff_rows: f64, parts: f64, certain: bool, scan_sel: f64) -> f64 {
+    let share: f64 = std.num.max(w_rows_real / std.num.max(eff_rows, 1.0), p_wanted.to_f64() / std.num.max(parts, 1.0))
+    // If a NULL partition key survived and NULLs make up a large share of the column, include that share.
+    for i in 0..p_out.len() {
+        if !r.ctx.is_full(t, p_out[i]) {
+            if r.known.lookup(part_cols[i]) is .Some(cs) { if cs.nulls is .Some(ns) { share = std.num.max(share, ns) } }
+        }
+    }
+    if !certain && p_wanted > 0 {
+        let k_hit: f64 = w_rows_real / p_wanted.to_f64()
+        let p_hit: f64 = std.num.min(poisson_hit_share(k_hit), scan_sel)
+        share = std.num.max(share, p_hit)
+    }
+    std.num.min(share, 1.0)
+}
+
+/// Estimates the hit fraction `1 - exp(-lambda)` from the conditional mean `k = lambda / (1 - exp(-lambda))`.
+priv fn poisson_hit_share(k: f64) -> f64 {
+    if k <= 1.02 { return 0.0 }
+    // For k = lambda / (1 - e^-lambda), Newton's method converges in 4 steps from lambda = 2*(k - 1).
+    let lam: f64 = if k < 2.0 { 2.0 * (k - 1.0) } else { k }
+    for _ in 0..5 {
+        let e: f64 = std.f64.exp(-lam)
+        let denom: f64 = 1.0 - e
+        if denom <= 1e-9 { break }
+        let f: f64 = lam / denom - k
+        let df: f64 = (denom - lam * e) / (denom * denom)
+        if df <= 1e-9 { break }
+        lam = std.num.max(lam - f / df, 1e-6)
+    }
+    1.0 - std.f64.exp(-lam)
+}
+
+/// Builds per-column scan `Keys` from `t` and determines whether a full null-safe semi join on `P` is also needed.
+priv fn build_part_keys(mut r: Runner, t: u64, p_out: Vec<u64>, base: Plan, part_cols: Vec<u64>, p_wanted: u64, eff_rows: f64, parts: f64, pool: objstore.Pool) -> (Vec<Keys>, bool, f64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let out: Vec<Keys> = []
+    if base is .Stored { .. } { return (move out, true, 1.0) }
+    let ahead: f64 = quiet_reading(mut r, base)
+    let all_exact: bool = true
+    let scan_sel: f64 = 1.0
+
+    for i in 0..part_cols.len() {
+        let pid: u64 = part_cols[i]
+        let tid: u64 = p_out[i]
+        let typ: exec.Type = r.columns[pid].typ
+        let full: bool = r.ctx.is_full(t, tid)
+        let plain: bool = scan_col_of(base, pid) is .Some(_)
+        if !r.opt.takes(.Keys) || !full || typ == .Double || !plain {
+            all_exact = false
+            continue
+        }
+        let .Some(k) = keys_in(mut r, t, tid, pid, ahead)? else {
+            all_exact = false
+            continue
+        }
+        let exact_col: bool = k.bits is .Some(_) || k.far.len() > 0 || k.texts.len() > 0
+        if !exact_col && k.sieve is .None { all_exact = false }
+        let col_sel: f64 = if exact_col { std.num.clamp(k.share, 0.0, 1.0) } else if k.sieve is .Some(_) { std.num.min(k.share + 0.02, 1.0) } else { 1.0 }
+        scan_sel = scan_sel * col_sel
+        out.push(move k)
+    }
+
+    let wanted_share: f64 = std.num.min(p_wanted.to_f64() / std.num.max(parts, 1.0), 1.0)
+    let need_semi: bool = !all_exact || (part_cols.len() > 1 && scan_sel > wanted_share * SEMI_OVERSHOOT)
+    (move out, need_semi, scan_sel)
+}
+
+/// Exact heap bytes of the key sets in `ks`, counted against `--memory` via [[exec.Context.key_bytes]].
+priv fn keys_byte_size(r: Runner, ks: Vec<Keys>) -> u64 {
+    let bytes: u64 = 0
+    for k in ks {
+        if k.bits is .Some((_, s)) && s < r.sets.len() { bytes += r.sets[s].len() * 8 }
+        bytes += k.far.len() * 8
+        bytes += k.runs.len() * 16
+        if k.sieve is .Some(sv) {
+            if sv.words < r.sets.len() { bytes += r.sets[sv.words].len() * 8 }
+            if sv.places is .Some((_, _, p)) && p < r.sets.len() { bytes += r.sets[p].len() * 8 }
+        }
+        for txt in k.texts { bytes += txt.len() }
+    }
+    bytes
+}
+
+// ---- Plan and key utilities ----
+
+/// Pushes predicates `preds` down through projections and filters into the leaf `.Scan.filter` so Pass 1 prunes files/pages.
+priv fn push_into_near(p: Plan, preds: Vec<exec.Ex>) -> Plan {
+    if preds.len() == 0 { return p.clone() }
+    match p {
+        .Scan { table, ids, fields, filter, extra } => {
+            let all: Vec<exec.Ex> = filter.clone()
+            all.append_cloned(preds)
+            .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move all, extra: extra.clone() }
+        }
+        .Filter { input, all } => {
+            let both: Vec<exec.Ex> = all.clone()
+            both.append_cloned(preds)
+            push_into_near(input, both)
+        }
+        .Project { input, items } => {
+            let pids: Vec<u64> = [id for (id, _) in items]
+            let pex: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+            let (down, stay): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+            for e in preds {
+                if !e.within(pids) {
+                    stay.push(e.clone())
+                    continue
+                }
+                let sub: exec.Ex = e.replace(pids, pex)
+                if !can_fail(sub) && !sub.draws() && !sub.counts() { down.push(move sub) } else { stay.push(e.clone()) }
+            }
+            let below: Plan = push_into_near(input, down)
+            let proj: Plan = .Project { input: move below, items: items.clone() }
+            if stay.len() > 0 { .Filter { input: move proj, all: move stay } } else { proj }
+        }
+        _ => .Filter { input: p.clone(), all: preds.clone() },
+    }
+}
+
+/// Returns the `.Scan` column id that `id` maps directly to through pure column projections/filters, if any.
+priv fn scan_col_of(p: Plan, id: u64) -> Option<u64> {
+    match p {
+        .Scan { ids, .. } => if ids.contains(id) { .Some(id) } else { .None },
+        .Filter { input, .. } => scan_col_of(input, id),
+        .Project { input, items } => {
+            let e: exec.Ex = for (x, ex) in items { if x == id { break ex.clone() } } else { return .None }
+            if e.op != .Col { return .None }
+            scan_col_of(input, e.v.to_u64())
+        }
+        _ => .None,
+    }
+}
+
+priv fn map_col(id: u64, old: Vec<u64>, new: Vec<exec.Ex>) -> u64 {
+    if place_in(old, id) is .Some(i) { new[i].v.to_u64() } else { id }
+}
+
+priv fn remap_keys_copy(ks: Vec<Keys>, old: Vec<u64>, new: Vec<exec.Ex>) -> Vec<Keys> {
+    let out: Vec<Keys> = []
+    for k in ks {
+        let x: Keys = k.clone()
+        x.id = map_col(k.id, old, new)
+        out.push(move x)
+    }
+    out
+}
+
+priv fn remap_keys_up(ks: Vec<Keys>, from: Vec<u64>, to: Vec<u64>) -> Vec<Keys> {
+    let out: Vec<Keys> = []
+    for k in ks {
+        let .Some(i) = place_in(from, k.id) else { continue }
+        let x: Keys = k.clone()
+        x.id = to[i]
+        out.push(move x)
+    }
+    out
+}
+
+priv fn wrap_chain(levels: Vec<Plan>, move leaf: Plan) -> Plan {
+    let cur: Plan = move leaf
+    let i: u64 = levels.len()
+    while i > 0 {
+        i -= 1
+        cur = levels[i].over([move cur])
+    }
+    cur
+}
+
+/// Applies the projection steps of `top_projs` (outermost first) onto `p`.
+priv fn apply_top_projs(mut r: Runner, mut p: Pipe, top_projs: Vec<Plan>) {
+    let i: u64 = top_projs.len()
+    while i > 0 {
+        i -= 1
+        let .Project { items, .. } = top_projs[i] else { continue }
+        let new_items: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if e.op != .Col || e.v.to_u64() != id]
+        if is_empty_pipe(r, p) {
+            p = table_pipe(empty_table(mut r, [id for (id, _) in items]))
+            return
+        }
+        if new_items.len() > 0 { p.steps.push(.Compute { items: move new_items }) }
+    }
+}

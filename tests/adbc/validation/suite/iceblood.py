@@ -73,7 +73,8 @@ class IcebloodQuirks(model.DriverQuirks):
         ]
 
     def split_statement(self, statement: str) -> list[str]:
-        return quirks.split_statement(statement, dialect="duckdb")
+        # With a dialect, the function rewrites the statements too: TIME(3), which iceblood refuses, would become TIME.
+        return quirks.split_statement(statement)
 
     def qualify_temp_table(self, cursor, name: str) -> list[str]:
         return ["temp", "main", name]

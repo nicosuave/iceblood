@@ -1,0 +1,75 @@
+/// Tests for top-level DISTINCT in Rerun, cardinality-aware build picking, cached pre-turn join
+/// ordering, one-row filter evaluation, empty settled UNION ALL pruning, and param-free turns.
+namespace engine
+
+test "repeated recursive step runs top-level DISTINCT and picks small builds before large additive lookup" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: "$d/temp" }
+
+        // UNION ALL with SELECT DISTINCT in the step: base duplicates stay, each turn's output is deduplicated.
+        // Additive 3-table join (x + dx = gx) with small factor table (dirs) and larger lookup table (grid).
+        let sql: str = "with recursive dirs(dx) as (values (1), (1), (2)), grid(gx) as (select i::bigint from range(40) t(i)), lim(m) as (select 12::bigint), r(step, x) as (select 0::bigint, 0::bigint union all select 0::bigint, 0::bigint union all select distinct r.step + 1, g.gx from r, dirs d, grid g, lim l where r.x + d.dx = g.gx and r.step < l.m and g.gx <= 15) select count(*), count(distinct (step, x)), max(x) from r"
+        let ans: Answer = execute(sql, [], mut lake, pool, lim)?
+        // Same query forced off Rerun with random() >= 0.0.
+        let sql_gen: str = "with recursive dirs(dx) as (values (1), (1), (2)), grid(gx) as (select i::bigint from range(40) t(i)), lim(m) as (select 12::bigint), r(step, x) as (select 0::bigint, 0::bigint union all select 0::bigint, 0::bigint union all select distinct r.step + 1, g.gx from r, dirs d, grid g, lim l where r.x + d.dx = g.gx and r.step < l.m and g.gx <= 15 and random() >= 0.0) select count(*), count(distinct (step, x)), max(x) from r"
+        let gen: Answer = execute(sql_gen, [], mut lake, pool, lim)?
+        assert "${ans.show(0, 0)}|${ans.show(0, 1)}|${ans.show(0, 2)}" == "${gen.show(0, 0)}|${gen.show(0, 1)}|${gen.show(0, 2)}"
+        // Base has 2 identical rows (0,0), so total rows = distinct pairs + 1.
+        assert ans.show(0, 0) != ans.show(0, 1)
+
+        // DISTINCT with nulls, -0.0 / +0.0, strings, and wide integers crossing 64 bits.
+        let sql_types: str = "with recursive dup(k) as (values (1), (2)), r(step, n, f, s, h) as (select 0, null::bigint, -0.0::double, 'a'::varchar, 5000000000000000000::hugeint union all select distinct step + 1, case when step % 2 = 0 then null else step end, case when k = 1 then -0.0::double else 0.0::double end, s || 'x', h * 2 from r, dup where step < 3) select count(*), sum(step) from r"
+        assert told_in(d, sql_types)? == ["4|6"]
+
+        // Projecting a non-bijective expression over SELECT DISTINCT must NOT collapse before DISTINCT.
+        let sql_non_bij: str = "with recursive r(step, x) as (select 0, 1 union all select 0, 3 union all select step + 1, x % 2 from (select distinct step, x from r where step < 2) t) select step, count(*) from r group by step order by step"
+        assert told_in(d, sql_non_bij)? == ["0|2", "1|2", "2|1"]
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "one-row filter evaluation handles pass, drop, null, short-circuit, and errors" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        // Passing filter and failing filter on 1-row stored tables.
+        assert told_in(d, "with one as materialized (select 1 as a, 0 as b) select a + 10 from one where a = 1 and b = 0")? == ["11"]
+        assert told_in(d, "with one as materialized (select 1 as a, 0 as b) select a + 10 from one where a = 2 and b = 0")? == []
+        assert told_in(d, "with one as materialized (select null::int as a) select a from one where a = 1")? == []
+        // A failing filter must short-circuit before a subsequent integer division by zero.
+        assert told_in(d, "with one as materialized (select 0 as a) select 1 // a from one where a = 1")? == []
+        // An erroring filter predicate must still fail.
+        let bad: Option<Vec<str>> = try told_in(d, "with one as materialized (select 0 as a) select a from one where 1 // a = 1")
+        assert bad is .None
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "pruned empty settled UNION ALL branches and cached pre-turn joins match general semantics" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        // Multi-branch recursive UNION ALL where settled guards leave only 1 active branch per outer turn.
+        let sql: str = "with recursive moves(s, d) as (select i::bigint, (i % 3)::bigint from range(1, 31) t(i)), sim(r, x) as (select 0::bigint, 0::bigint union all (with recursive cur as (select * from sim), mv as (select cur.x + 4 as lim, m.d from cur join moves m on cur.r + 1 = m.s limit 1), chain(v) as (select cur.x from cur union select v from (select c.v + 1 as v from chain c, mv where mv.d = 0 and c.v < mv.lim union all select c.v + 2 as v from chain c, mv where mv.d = 1 and c.v < mv.lim union all select c.v + 3 as v from chain c, mv where mv.d = 2 and c.v < mv.lim) u) select cur.r + 1, (select max(v) from chain) from cur, mv)) select r, x from sim where r = 30"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: "$d/temp" }
+        let ans: Answer = execute(sql, [], mut lake, pool, lim)?
+        assert ans.rows() == 1
+        assert ans.show(0, 0) == "30"
+        // Compare against general path with random() >= 0.0 to ensure exact match.
+        let sql_gen: str = "with recursive moves(s, d) as (select i::bigint, (i % 3)::bigint from range(1, 31) t(i)), sim(r, x) as (select 0::bigint, 0::bigint union all (with recursive cur as (select * from sim), mv as (select cur.x + 4 as lim, m.d from cur join moves m on cur.r + 1 = m.s where random() >= 0.0 limit 1), chain(v) as (select cur.x from cur union select v from (select c.v + 1 as v from chain c, mv where mv.d = 0 and c.v < mv.lim union all select c.v + 2 as v from chain c, mv where mv.d = 1 and c.v < mv.lim union all select c.v + 3 as v from chain c, mv where mv.d = 2 and c.v < mv.lim) u) select cur.r + 1, (select max(v) from chain) from cur, mv)) select r, x from sim where r = 30"
+        let gen: Answer = execute(sql_gen, [], mut lake, pool, lim)?
+        assert ans.show(0, 1) == gen.show(0, 1)
+
+        // All branches eliminated by settled guards yields 0 step rows (terminates after base).
+        let sql_all_empty: str = "with recursive g(k) as materialized (select 99), r(n) as (select 1 union all select n from (select r.n + 1 as n from r, g where g.k = 1 union all select r.n + 2 as n from r, g where g.k = 2) u) select count(*), sum(n) from r"
+        assert told_in(d, sql_all_empty)? == ["1|1"]
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}

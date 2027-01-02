@@ -79,7 +79,7 @@ pub struct Disk {
 pub fn Context.limit_files(mut cx: Context, bytes: u64) { cx.disk.most = bytes }
 
 /// What is wrong if the files take more than they may, those included that are written next.
-priv fn Disk.over(d: Disk) -> Option<Error> {
+pub fn Disk.over(d: Disk) -> Option<Error> {
     if d.most == std.u64.MAX || std.u64.saturating_sub(d.wrote.load(.Relaxed), d.freed.load(.Relaxed)) <= d.most { return .None }
     .Some(.Disk { what: "a query needs more temporary files than the ${d.most} bytes of max_temp_directory_size" })
 }
@@ -169,7 +169,7 @@ pub fn Context.held_loose(cx: Context) -> u64 {
     for d in cx.dicts { out += d.size() }
     for x in cx.nests { out += x.size() }
     for x in cx.indexes { out += x.size() }
-    out += cx.bucket_bytes()
+    out += cx.bucket_bytes() + cx.key_bytes
     out
 }
 
@@ -942,6 +942,8 @@ pub struct SpillOut {
     priv ch: std.sync.Channel<scan.Write>,
     priv failed: std.sync.Atomic<bool>,
     priv err: std.sync.Mutex<Option<str>>,
+    /// Where the rows go that are joined beside a split, see [[Beside]].
+    priv pour: Option<view Outlet> = .None,
 }
 
 pub fn SpillOut.new(cap: u64) -> SpillOut {
@@ -1000,14 +1002,20 @@ pub fn Context.wants_spill(cx: Context) -> bool {
 ///
 /// WebAssembly has one thread and `fork` runs its task to the end there. A writer would wait for files that `body` hasn't sent yet, so
 /// nothing is written inside a batch. Temporary files are in the same memory there anyway.
-pub fn Context.with_spill<R>(cx: Context, body: |Option<view SpillOut>| -> R from {}) -> (R, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn Context.with_spill<R>(cx: Context, body: |Option<view SpillOut>| -> R from {}, pour: Option<view Outlet> = .None) -> (R, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if pour is .Some(_) && !cx.wants_spill() {
+        // Nothing is written inside a batch, so there is no need for writers.
+        let spill = SpillOut { pour: pour, ..SpillOut.new(1) }
+        let out: R = body(.Some(spill))
+        return (move out, SpillOut.finish(move spill))
+    }
     if std.os.target() is .Wasm || !cx.wants_spill() { return (body(.None), .None) }
-    cx.with_spill_on(body)
+    cx.with_spill_on(body, pour)
 }
 
-priv fn Context.with_spill_on<R>(cx: Context, body: |Option<view SpillOut>| -> R from {}) -> (R, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn Context.with_spill_on<R>(cx: Context, body: |Option<view SpillOut>| -> R from {}, pour: Option<view Outlet> = .None) -> (R, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } {
     let writers: u64 = std.num.clamp(cx.workers / 2, 1, 4)
-    let spill: SpillOut = SpillOut.new(writers)
+    let spill = SpillOut { pour: pour, ..SpillOut.new(writers) }
     let out: R = scope {
         let beside: std.tasks.Task<(), std.tasks.NoError> = fork { spill.run_many(writers) }
         let res: R = body(.Some(spill))
@@ -1019,8 +1027,8 @@ priv fn Context.with_spill_on<R>(cx: Context, body: |Option<view SpillOut>| -> R
 }
 
 /// [[Context.with_spill]] for a driver returning workers, attaching any spill write error to the first worker.
-pub fn Context.with_spill_workers(cx: Context, body: |Option<view SpillOut>| -> Vec<Worker> from {}) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
-    let (ws, err) = cx.with_spill(body)
+pub fn Context.with_spill_workers(cx: Context, body: |Option<view SpillOut>| -> Vec<Worker> from {}, pour: Option<view Outlet> = .None) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (ws, err) = cx.with_spill(body, pour)
     if err is .Some(why) && ws.len() > 0 { ws[0].stop(.Disk { what: why }) }
     ws
 }
@@ -1046,6 +1054,8 @@ pub struct MidBatch {
     priv shared_evicts: Option<view std.sync.Atomic<u64>> = .None,
     priv yard: Option<view Yard> = .None,
     priv crew: Option<view objstore.Crew> = .None,
+    /// Set when a sibling worker fails so others stop at once.
+    priv stop: Option<view std.sync.Atomic<bool>> = .None,
 }
 
 pub fn MidBatch.shared_page_room(m: MidBatch) -> u64 {
@@ -1342,6 +1352,10 @@ pub fn Worker.flush(mut w: Worker, cx: Context, from: u64 = 0, maps: Option<[std
             if cx.cut_of(p, weight / std.num.max(r.n, 1)) is .Some(c) {
                 let of: Vec<u32> = c.place(r, names, own, cx.dicts)
                 pieces = c.pieces()
+                if p.null_at.len() > 0 {
+                    for a in p.null_at { if r.cols[a].nulls { for i in 0..r.n { if !r.cols[a].has(i) { of[i] = pieces.to_u32() } } } }
+                    pieces += 1
+                }
                 let blocks: u64 = split_blocks(mut of, pieces)
                 if r.cols.any(|x: Col| -> bool { x.high.len() > 0 }) {
                     let (rows, ends) = by_piece(of, pieces * blocks)
@@ -1372,6 +1386,7 @@ pub fn Worker.flush(mut w: Worker, cx: Context, from: u64 = 0, maps: Option<[std
             w.finish_part(cx, true)
             // Groups that wait for others go as they are.
             w.end_seen(p, w.seen.clone()) catch { e => w.stop(e.clone()) }
+            if w.nested.n > 0 { w.flush_nested_to_outbox(cx) }
             let parts: Vec<Part> = std.mem.replace<Vec<Part>>(mut w.parts, [])
             w.parted = 0
             w.paired = 0
@@ -1426,7 +1441,7 @@ pub fn Worker.flush(mut w: Worker, cx: Context, from: u64 = 0, maps: Option<[std
 /// The context's dictionary that has the strings of key `k`. Groups on disk then keep the numbers, as it outlives them. The
 /// branches of a union may each have another. They are one program by the time that their groups are read.
 pub fn Context.lasting(cx: Context, p: Prog, k: u64) -> Option<u64> {
-    if cx.progs.len() != 1 || p.beside { return .None }
+    if cx.active_progs() != 1 || p.beside { return .None }
     if p.meta[p.outs[k].to_u64()].names is .Shared(d) { .Some(d) } else { .None }
 }
 
@@ -1959,7 +1974,7 @@ pub fn Context.fits_twice(cx: Context, ws: Vec<Worker>) -> bool {
 priv fn group_bytes(p: Prog) -> u64 { 24 + 8 * p.outs.len() + 24 * p.states.len() }
 
 /// What all workers of the pipeline may gather together. Branches of a union share it.
-pub fn Context.budget(cx: Context, p: Prog) -> u64 { std.u64.saturating_mul(p.room, cx.workers * cx.progs.len()) }
+pub fn Context.budget(cx: Context, p: Prog) -> u64 { std.u64.saturating_mul(p.room, cx.workers * cx.active_progs()) }
 
 /// Pieces from which on workers gather more before they write.
 priv const MANY_PIECES: u64 = 32
@@ -2130,6 +2145,11 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std
         let _ = w.update_mapped(cx)
         lent = w.lent_room(cx, p, kept)
     }
+    if p.sink is .Group && p.nested_key is .Some(_) && w.nested.levels_bytes > 0 && (tight || cx.gathered.load(.Relaxed) >= cx.budget(p) / 2 || w.gathered(p) >= p.room / 2) {
+        w.nested.levels = []
+        w.nested.levels_bytes = 0
+        w.emptied = []
+    }
     let post_extra: u64 = if live_shared { 0 } else { w.update_mapped(cx) }
     if !able || !w.over_budget(cx, p, tight, post_extra, from, lent) { return }
     // Whoever runs the pipeline has another way, which sorts the rows and goes to disk with them.
@@ -2139,6 +2159,13 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std
         w.sift(cx, from)
         // That may be room enough for a while.
         if w.fed < had / 2 { return }
+    }
+    if p.sink is .Group && p.nested_key is .Some(_) && w.nested.n > 0 {
+        let had: u64 = w.nested.cols_bytes()
+        w.flush_nested_to_outbox(cx)
+        w.emptied = []
+        // Releasing buffered outermost rows may keep the inner grouping in memory for the current row group.
+        if had > 0 && had * 3 >= w.gathered(p) { return }
     }
     // Never spill while texts are in pages, mapped ones or the one that is still being read, which no table has yet.
     if w.holds_pages(p) || w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() }) {
@@ -2874,46 +2901,6 @@ pub fn Context.put_away(mut cx: Context, table: u64) needs { std.sys.Fs, std.tas
 priv fn index_in(xs: Vec<u64>, x: u64) -> Option<u64> {
     for i in 0..xs.len() { if xs[i] == x { return .Some(i) } }
     .None
-}
-
-/// Forgets the tables made since `m` but `tables`, which get new numbers, returned in their order. `.None` if that can't be
-/// done without more work: with lists among them, or rows on disk.
-pub fn Context.keep_since(mut cx: Context, m: Mark, tables: Vec<u64>) -> Option<Vec<u64>> {
-    if cx.nests.any(|x: Nest| -> bool { x.dict >= m.dicts }) { return .None }
-    if cx.held_on.any(|s: u64| -> bool { s >= m.stores }) { return .None }
-    for s in m.stores..cx.stores.len() { if cx.stores[s].chunks.len() > 0 { return .None } }
-    let (stores, dicts): (Vec<u64>, Vec<u64>) = ([], [])
-    for t in tables {
-        let s: u64 = cx.tables[t].store
-        if s < m.stores || stores.contains(s) { continue }
-        stores.push(s)
-        for c in cx.stores[s].cols { if c.typ.is_bytes() && c.dict >= m.dicts && !dicts.contains(c.dict) { dicts.push(c.dict) } }
-    }
-    // In their order, so that each only moves towards the front.
-    stores.sort()
-    dicts.sort()
-    for i in 0..dicts.len() { if dicts[i] < cx.dicts.len() { cx.dicts.swap(m.dicts + i, dicts[i]) } }
-    cx.dicts.truncate(m.dicts + dicts.len())
-    for i in 0..stores.len() {
-        cx.stores.swap(m.stores + i, stores[i])
-        for c in mut cx.stores[m.stores + i].cols { if index_in(dicts, c.dict) is .Some(d) { c.dict = m.dicts + d } }
-    }
-    cx.stores.truncate(m.stores + stores.len())
-    let moved: Vec<Table> = [cx.tables[t].clone() for t in tables]
-    let out: Vec<u64> = []
-    cx.tables.truncate(m.tables)
-    for i in 0..tables.len() {
-        if tables[i] < m.tables { out.push(tables[i]); continue }
-        if index_in(stores, moved[i].store) is .Some(s) { moved[i].store = m.stores + s }
-        out.push(cx.tables.len())
-        cx.tables.push(moved[i].clone())
-    }
-    let all: Vec<Index> = std.mem.replace<Vec<Index>>(mut cx.indexes, [])
-    for x in move all { if x.store < m.stores { cx.indexes.push(move x) } }
-    cx.highs = [h for h in cx.highs if h.0 < m.stores]
-    cx.grouped = [g for g in cx.grouped if g.0 < m.stores]
-    cx.numbered = [h for h in cx.numbered if h.0 < m.stores]
-    .Some(move out)
 }
 
 /// Moves a table to disk.

@@ -7,7 +7,7 @@ managers of C, C++, Go, Rust, R and others. Results are Arrow data from the engi
 Release archives and Linux packages [contain it](../../docs/server.md#adbc-driver) from 0.5.0 on. From source:
 
 ```sh
-blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so
+packaging/driver.sh libadbc_driver_iceblood.so --release
 ```
 
 Without `uri`, queries run in the client's process. The library is all it takes:
@@ -80,7 +80,7 @@ cur.execute("select count(*) from remote.shop.orders")                          
 | `adbc.iceblood.namespace` | database | Default namespace for unqualified table names (`--namespace`) |
 | `adbc.iceblood.workers` | database | Worker threads per query (`--workers`) |
 | `adbc.iceblood.queries` | database | Concurrent queries (`--queries`). Only with a process of its own |
-| `adbc.iceblood.memory` | database | Total query memory budget in MB (`--total-memory`) |
+| `adbc.iceblood.memory` | database | In the client's process, the most that each statement may take, in MB, [beside open results](#limits). With a process of its own, what all running queries divide (`--total-memory`) |
 | `adbc.iceblood.cache_memory` | database | Shared block cache budget in MB (`--cache-memory`) |
 | `adbc.iceblood.disk_cache` | database | Persistent disk cache directory (`--disk-cache`) |
 | `adbc.iceblood.disk_cache_size` | database | Maximum disk cache size in MB (`--disk-cache-size`) |
@@ -139,7 +139,9 @@ cur.adbc_ingest("events", table_or_reader, mode="create")   # or append, replace
 - **Columns** are matched by name. A new table has the closest types: fields that aren't nullable become `NOT NULL`, dictionaries are decoded, seconds and
   milliseconds become microseconds, half floats `FLOAT`, and decimals with a negative scale `NUMERIC(p, 0)`.
 - **Transactions**: all rows are one transaction, or part of the connection's if autocommit is off. A failure or a cancel leaves nothing behind.
-- **Memory**: rows are gathered up to an eighth of the memory limit, 16 to 512 MiB, and each such portion is written as an `INSERT`.
+- **Memory**: rows are gathered up to an eighth of the memory limit, 16 to 512 MiB, and each such portion is written as an `INSERT`. The texts of a
+  dictionary column count once for each batch, however many rows have them. Dictionaries inside of lists and structs are decoded, a part of the
+  batch at a time.
 - **Refused**: maps, unions, durations and decimals of 256 bits.
 
 With `uri`, the rows are uploaded to the server, or go into a temporary table or an attached catalog of the session. With a process of its own, there is no bulk ingestion.
@@ -157,12 +159,20 @@ In the client's process:
 - An internal error ends the session of the connection it happened on, with SQLSTATE `XX000`. Other connections and the process go on.
   What that statement had allocated isn't given back.
 - What can't be contained: a crash that the operating system causes, such as a stack overflow, or the system's out-of-memory
-  killer. Either ends the client's process. `adbc.iceblood.memory` limits what the engine takes, by default to a share of the
-  machine's memory. Memory that the client allocates while a statement runs counts towards that statement's limit.
+  killer. Either ends the client's process.
+- `adbc.iceblood.memory` limits each statement, not all that the engine takes. A result that fits in memory stays there until it is closed,
+  and doesn't count towards the limit of later statements, so many open results can take far more than the limit. Memory that the client
+  allocates while a statement runs counts towards that statement's limit. Without the option, a statement may take a share of the machine's
+  memory less what the process already holds, open results included, but at least a quarter of that share.
 - After `fork`, the child can't use an engine that ran before the fork, and is told so. Python's `multiprocessing` needs `spawn` or
   `forkserver`.
 - The library's threads outlive its connections, so it stays loaded until the process ends, also where a driver manager
   unloads it.
+- Don't attach a DuckLake catalog in an SQLite or DuckDB file while another library in the process, such as `sqlite3` or `duckdb` in Python, has that
+  file open. On Linux and macOS, a process loses its POSIX locks on a file when it closes any descriptor of it, and the engine closes one after
+  each read. Another process can then write to the file during the other library's transaction, or open a DuckDB file that is in use, and
+  [damage it](https://www.sqlite.org/howtocorrupt.html#_posix_advisory_locks_canceled_by_a_separate_thread_doing_close_). With
+  `adbc.iceblood.process`, or a server, the engine's descriptors are another process's and the locks stay.
 - The engine leaves the process's signal handlers, environment and limits as they are. Where the limit on open files is
   low (256 on macOS), many connections may need a higher one.
 
@@ -170,7 +180,7 @@ With a process of its own:
 
 - `ATTACH` and `USE` cannot be run through the driver; attach catalogs in `init.sql` (`adbc.iceblood.init`) or environment variables.
 - Statements on a connection do not share session state: `SET`, `SET VARIABLE`, `CREATE MACRO`, `PREPARE`, and temporary tables are refused by the engine (set variables and macros in `init.sql` instead).
-- Each local `AdbcDatabase` starts and owns its own engine process and cache, so share one database across connections rather than opening a database per query. If the local engine exits unexpectedly, statements fail with SQLSTATE `08006` without restarting it.
+- Each local `AdbcDatabase` starts and owns its own engine process and cache, so share one database across connections rather than opening a database per query. If the local engine exits unexpectedly, statements fail with SQLSTATE `08006` without restarting it, or with `08007` if they may have changed something before.
 
 ## Inside
 

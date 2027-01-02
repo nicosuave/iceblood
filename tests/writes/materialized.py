@@ -646,6 +646,26 @@ def test_concurrency(rest_port):
     print("concurrency ok (folder + rest)", flush=True)
 
 
+def test_schema_cascade(rest_port):
+    """DROP SCHEMA .. CASCADE takes materialized views along, with their storage."""
+    for mode in ("folder", "rest"):
+        tmp_dir = tempfile.mkdtemp(prefix=f"mv_cascade_{mode}_") if mode == "folder" else None
+        try:
+            c = Client(["--folder", tmp_dir], CLEAN_ENV) if tmp_dir else Client([], CLEAN_ENV | {"ICEBERG_CATALOG_URI": f"http://127.0.0.1:{rest_port}"})
+            c.run("CREATE SCHEMA mv_gone")
+            c.run("CREATE TABLE mv_gone.t AS SELECT 1 AS i")
+            c.run("CREATE MATERIALIZED VIEW mv_gone.m AS SELECT i FROM mv_gone.t")
+            c.run("CREATE VIEW mv_gone.v AS SELECT i FROM mv_gone.m")
+            c.run("DROP SCHEMA mv_gone CASCADE")
+            # Without CASCADE this fails if a storage table is left.
+            c.run("CREATE SCHEMA mv_gone")
+            c.run("DROP SCHEMA mv_gone")
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+    print("DROP SCHEMA CASCADE ok (folder + rest)", flush=True)
+
+
 def test_killed_refresh():
     """Killing a refresh mid-flight leaves old storage contents intact and no orphan data files."""
     tmp_dir = tempfile.mkdtemp(prefix="mv_kill_")
@@ -772,6 +792,7 @@ def main():
                     print(f"seeds {done}/{len(tasks)} ok ({time.monotonic() - t0:.1f}s)", flush=True)
 
         test_concurrency(rest_port)
+        test_schema_cascade(rest_port)
         test_killed_refresh()
         test_request_counting()
         print(f"ALL OK ({SEED_COUNT} seeds + concurrency + killed refresh + request counting in {time.monotonic() - t0:.1f}s)")

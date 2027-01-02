@@ -23,8 +23,8 @@ sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
 say "data and builds"
 seq 0 99 | xargs -P 25 -I{} curl -sSf --retry 5 -o ~/parts/hits_{}.parquet https://clickhouse-public-datasets.s3.amazonaws.com/hits_compatible/athena_partitioned/hits_{}.parquet &
 data=$!
-curl -fsSL -o ~/install-blood.sh https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-sh ~/install-blood.sh --version 0.0.24 >/dev/null
+curl -fsSL -o ~/install-blood.sh https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh
+sh ~/install-blood.sh --version 0.0.30 >/dev/null
 export PATH=$HOME/.blood/bin:$PATH
 [ -d ~/src ] || git clone -q https://github.com/nicosuave/iceblood ~/src
 for b in "$@"; do

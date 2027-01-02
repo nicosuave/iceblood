@@ -85,6 +85,8 @@ pub enum Do {
     InSet(u64)
     /// The first so many bytes of a string, 8 at most, as one number. 0 for a shorter one.
     Head(u64)
+    /// Direct comparison of `substring(args[0], args[2], args[3]?)` with `args[1]` without materializing the substring.
+    SubstrEq { eq: bool, same: bool, has_len: bool }
     /// The rank among cut points `v`.
     Rank(u64)
     Curve { bits: u32, hilbert: bool }
@@ -215,6 +217,8 @@ pub struct JoinRun {
     priv by_key: bool,
     /// Whether pairs mark their build rows, for [[Source.Missed]].
     priv notes: bool,
+    /// Separate `(start_pc, end_pc, cond_reg)` arms for short-circuiting top-level `OR` residuals on semi/anti/mark joins.
+    priv arms: Vec<(u64, u64, u32)> = [],
 }
 
 /// Small numbers for the distinct values that some columns take in a store.
@@ -344,6 +348,8 @@ pub struct Prog {
     priv early: Option<Cut> = .None,
     /// The pieces of `cut` whose rows go to the next program and not to disk, see [[Beside]].
     priv kept: Vec<bool> = [],
+    /// Where the keys of that split are. Rows with a null in one of them match nothing and are a piece of their own, the last in `kept`.
+    priv null_at: Vec<u64> = [],
     /// The source, the steps and the end, if they are to be measured.
     priv stages: Vec<Stage> = [],
     /// How many of the first instructions filter what a scan reads, by its columns alone. 0 if none do.
@@ -359,6 +365,10 @@ pub struct Prog {
     priv again: Vec<bool> = [],
     /// Instruction spans `[from, to)` of the first filter that the scan already applied when `Batch.tested[col]` is set.
     priv skips: Vec<(u64, u64, u64)> = [],
+    /// What another program of the scan may compute for this one, or this one for others.
+    priv handed: Handed = Handed {},
+    /// The instructions that begin with a column of the scan's batch and drop the rows where it is null, see null_checks.blood.
+    priv null_checks: Vec<u64> = [],
     /// Registers of numbers, and columns of the scan's batches, that take the batch's own vector where all rows pass: nothing else reads it.
     priv lifts: Vec<(u64, u64)> = [],
     /// The scan's column that each state counts or adds up, if that is all that there is to do. See [[scan.Sink.adds_up]].
@@ -408,6 +418,8 @@ pub struct Prog {
     priv ordered: Option<OrderedEmit> = .None,
     /// Whether what it leaves depends on the order of its source's rows, which one worker keeps. See [[Context.keep_line]].
     priv lined: bool = false,
+    /// Key index in `keys` used for per-row-group nested complete-group execution, when `cx.nested_levels > 0`.
+    priv nested_key: Option<u64> = .None,
     /// Which registers are still used after [[reuse_regs]]. Empty when every register is allocated.
     priv used: Vec<bool> = [],
     /// Bit width and sharing mode for [[Sinkhole.CountBuckets]].
@@ -866,8 +878,36 @@ priv fn Compiler.compare_heads(mut c: Compiler, op: Op, e: Ex) -> Option<u32> fa
     .Some(if op == .Eq { r } else { c.emit(.Not, [r], .Bool, .None) })
 }
 
+/// Direct comparison of `substring(s, start[, len])` with `target` on uncollated text without allocating a substring.
+priv fn Compiler.compare_substr(mut c: Compiler, op: Op, e: Ex) -> Option<u32> fails { Error } {
+    for k in 0..2 {
+        let sub: view Ex = e.args[k]
+        if sub.op != .Call(.Substring) || !(sub.args.len() is 2 | 3) { continue }
+        let tgt: view Ex = e.args[1 - k]
+        if sub.args[0].typ != .Text || tgt.typ != .Text || sub.args[1].typ != .Int { continue }
+        if sub.args.len() == 3 && sub.args[2].typ != .Int { continue }
+        let sr: u32 = c.expr(sub.args[0])?
+        let tr: u32 = c.expr(tgt)?
+        let st: u32 = c.expr(sub.args[1])?
+        let sn: Names = c.p.meta[sr.to_u64()].names
+        let tn: Names = c.p.meta[tr.to_u64()].names
+        if c.typ(sr) != .Text || c.typ(tr) != .Text || c.typ(st) != .Int || sn is .None | .Slot { .. } || tn is .None | .Slot { .. } {
+            return .None
+        }
+        let args: Vec<u32> = [sr, tr, st]
+        if sub.args.len() == 3 {
+            let lr: u32 = c.expr(sub.args[2])?
+            if c.typ(lr) != .Int { return .None }
+            args.push(lr)
+        }
+        return .Some(c.emit(.SubstrEq { eq: op != .NotEq, same: op == .Same, has_len: sub.args.len() == 3 }, args, .Bool, .None))
+    }
+    .None
+}
+
 pub fn Compiler.compare(mut c: Compiler, op: Op, e: Ex) -> u32 fails { Error } {
     if op is .Eq | .NotEq { if c.compare_heads(op, e)? is .Some(r) { return r } }
+    if op is .Eq | .NotEq | .Same { if c.compare_substr(op, e)? is .Some(r) { return r } }
     let r0: u32 = c.expr(e.args[0])?
     let r1: u32 = c.expr(e.args[1])?
     c.compare_in(op, r0, r1)?
@@ -1930,6 +1970,47 @@ pub fn Compiler.settle(mut c: Compiler, j: Join, hit: u32) {
     let _ = c.step(.Filter, [keep], keep)
 }
 
+/// Synthetic column ID base for probe-side subexpressions hoisted before a `Pairs` join.
+priv const HOISTED_COL_BASE: u64 = 1u64 << 60
+
+/// Whether every potentially failing operation in `e` records per-row `Reg.err` bits without writing row-indexed `Worker.said`.
+priv fn deferred_safe(e: Ex) -> bool {
+    if !e.risky() { return true }
+    if e.fails_itself() {
+        let ok: bool = match e.op {
+            .Add | .Sub | .Mul | .Neg | .IntDiv | .Mod => true,
+            .Cast => !e.args[0].typ.is_bytes(),
+            .Call(.Maths(_)) => true,
+            _ => false,
+        }
+        if !ok { return false }
+    }
+    e.args.all(deferred_safe)
+}
+
+/// Whether `e` contains any lambda, parameter, or pack node that should not be hoisted across `Pairs`.
+priv fn has_unhoistable(e: Ex) -> bool {
+    if e.op is .MapList | .FoldList | .Let | .Pack | .Arg | .Param { return true }
+    e.args.any(has_unhoistable)
+}
+
+/// Collects maximal non-trivial subexpressions of `e` that read only probe columns (`probe_ids`) and no `build_ids`.
+priv fn collect_probe_subs(e: Ex, probe_ids: Vec<u64>, build_ids: Vec<u64>, mut out: Vec<Ex>) {
+    if e.op is .Col | .Const | .Null | .Param | .MapList | .FoldList | .Let | .Pack | .Arg { return }
+    if e.column_list().len() > 0 && e.within(probe_ids) && !e.touches(build_ids) && !e.draws() && !has_unhoistable(e) && deferred_safe(e) {
+        if !out.contains(e) { out.push(e.clone()) }
+        return
+    }
+    for a in e.args { collect_probe_subs(a, probe_ids, build_ids, mut out) }
+}
+
+/// Replaces any subexpression in `e` matching `from[i]` with `to[i]`.
+priv fn replace_probe_sub(e: Ex, from: Vec<Ex>, to: Vec<Ex>) -> Ex {
+    for i in 0..from.len() { if e == from[i] { return to[i].clone() } }
+    if e.args.len() == 0 || e.op is .MapList | .FoldList | .Let { return e.clone() }
+    Ex { args: [replace_probe_sub(a, from, to) for a in e.args], ..e.clone() }
+}
+
 /// A join in which a row may have many matches.
 pub fn Compiler.join_pairs(mut c: Compiler, cx: Context, j: Join, k: u64) fails { Error } {
     let pair: u32 = c.reg(.Int, .None)
@@ -1952,20 +2033,74 @@ pub fn Compiler.join_pairs(mut c: Compiler, cx: Context, j: Join, k: u64) fails 
             c.p.joins[k].gates.push(r)
         } else { rest.push(e.clone()) }
     }
+    let outer: Vec<Bind> = c.binds.clone()
+    // Hoist maximal probe-only subexpressions once per probe row before `Pairs`; per-row `Reg.err` stays unchecked until gathered.
+    if rest.len() > 0 && cx.rows(j.build) > 0 {
+        let build_ids: view Vec<u64> = cx.tables[j.build].ids
+        let probe_ids: Vec<u64> = [b.id for b in c.binds if !build_ids.contains(b.id)]
+        let psubs: Vec<Ex> = []
+        for e in rest { collect_probe_subs(e, probe_ids, build_ids, mut psubs) }
+        if psubs.len() > 0 {
+            let to_cols: Vec<Ex> = []
+            for idx in 0..psubs.len() {
+                let r: u32 = c.expr(psubs[idx])?
+                let tid: u64 = HOISTED_COL_BASE + idx
+                c.bind(tid, r)
+                to_cols.push(Ex.col(tid, psubs[idx].typ))
+            }
+            rest = [replace_probe_sub(e, psubs, to_cols) for e in rest]
+        }
+        // Materialize in-memory probe columns read by `rest` once per probe row to avoid two-hop gathers inside the pair loop.
+        if c.p.joins[k].keys.len() == 0 || cx.rows(j.build) > 1 {
+            let seen_cols: Vec<u64> = []
+            for e in rest {
+                for id in e.column_list() {
+                    if build_ids.contains(id) || seen_cols.contains(id) { continue }
+                    seen_cols.push(id)
+                    let .Some(b) = c.binding(id) else { continue }
+                    if b.reg is .None && b.from is .Store(_) | .Piece(_) && !(b.typ is .Nested(_)) && c.fixed_of(b.at) is .None {
+                        let r: u32 = c.column(id)?
+                        c.bind(id, r)
+                    }
+                }
+            }
+        }
+    }
     // Among the rows of a stretch, a shortlist of the whole key would find ones outside it.
     if !(j.kind is .Inner | .Left) && j.nearest is .None && c.p.joins[k].spans is .None && c.p.joins[k].forks.len() == 0 && rest.len() > 0 { c.p.joins[k].residual = c.residual(cx, j, rest, mut args)? }
     let at: u64 = c.step(.Pairs(k), args, dst)
     if rest.len() > 0 {
-        let outer: Vec<Bind> = c.binds.clone()
         let known: Vec<u64> = std.mem.replace<Vec<u64>>(mut c.known, [])
-        // Within the conditions, every column is read through the pair it belongs to.
-        c.through(pair)
-        c.bind_store(cx, j.build, row, false, false)
-        let cond: u32 = c.conditions(rest, [])?
-        c.p.ins[at].cond = .Some(cond)
-        c.binds = move outer
+        let build_nested: bool = cx.stores[cx.tables[j.build].store].cols.any(|col: Col| -> bool { col.typ is .Nested(_) })
+        let use_arms: bool = !build_nested && j.kind is .Semi | .Anti | .Mark && rest.len() == 1 && rest[0].op == .Or && rest[0].args.len() >= 2 && j.nearest is .None && c.p.joins[k].spans is .None && c.p.joins[k].forks.len() == 0
+        if use_arms {
+            let pre_through: Vec<Bind> = c.binds.clone()
+            let arm_list: Vec<(u64, u64, u32)> = []
+            for a in rest[0].args {
+                let a_start: u64 = c.p.ins.len()
+                c.binds = pre_through.clone()
+                c.known.clear()
+                // Within each arm, only rewrite columns read by that arm through the active pairs.
+                c.through_only(pair, a.column_list())
+                c.bind_store(cx, j.build, row, false, false)
+                let a_cond: u32 = c.truth(a)?
+                let a_end: u64 = c.p.ins.len()
+                arm_list.push((a_start, a_end, a_cond))
+            }
+            c.p.ins[at].cond = .Some(arm_list[0].2)
+            c.p.joins[k].arms = move arm_list
+        } else {
+            // Within the conditions, every column is read through the pair it belongs to.
+            let used: Vec<u64> = []
+            for e in rest { used.append_copy(e.column_list()) }
+            c.through_only(pair, used)
+            c.bind_store(cx, j.build, row, false, false)
+            let cond: u32 = c.conditions(rest, [])?
+            c.p.ins[at].cond = .Some(cond)
+        }
         c.known = move known
     }
+    c.binds = move outer
     c.p.ins[at].end = c.p.ins.len()
     if j.kind is .Semi | .Anti | .Mark { return c.settle(j, dst) }
     // Rows repeat from here on.
@@ -1992,7 +2127,7 @@ pub fn Compiler.find_passing(mut c: Compiler) {
         }
         for i in 0..x.args.len() {
             let .Own(d) = c.p.meta[x.args[i].to_u64()].names else { continue }
-            let reads: bool = x.op is .Pack { .. } | .Text(_) | .Head(_) | .IsNull | .Spread(_) | .Slot { .. } || x.op is .Each(_) && i == 0
+            let reads: bool = x.op is .Pack { .. } | .Text(_) | .Head(_) | .SubstrEq { .. } | .IsNull | .Spread(_) | .Slot { .. } || x.op is .Each(_) && i == 0
             if !reads { kept[d] = true }
         }
     }
@@ -2068,6 +2203,7 @@ priv fn Compiler.find_plain(mut c: Compiler) {
         if l.cond is .Some(r) { exact[r.to_u64()] = true }
         if l.first is .Some(r) { exact[r.to_u64()] = true }
     }
+    for j in c.p.joins { for arm in j.arms { exact[arm.2.to_u64()] = true } }
     let n: u64 = c.p.ins.len()
     for k in 0..n {
         // What reads a register comes after what makes it.
@@ -2116,6 +2252,7 @@ pub fn Compiler.liveness(mut c: Compiler) {
         if x.op is .Pairs(k) {
             made[c.p.joins[k].pair.to_u64()] = i
             made[c.p.joins[k].row.to_u64()] = i
+            for arm in c.p.joins[k].arms { read[arm.2.to_u64()] = std.num.max(read[arm.2.to_u64()], x.end) }
         }
         if x.op is .Spread(k) {
             made[c.p.spreads[k].pair.to_u64()] = i
@@ -2153,10 +2290,12 @@ pub fn Compiler.liveness(mut c: Compiler) {
     c.p.weighted_col = wcol
     c.p.weighted_tested = wtested
     c.p.near = c.p.takes_near()
+    c.find_handed(made, read)
     c.p.loads = c.loads(made, read)
     c.p.spread_loads = c.spread_loads(made, read)
     c.p.pairs = c.p.column_pairs()
     reuse_regs(mut c.p)
+    c.p.null_checks = null_checks(c.p)
 }
 
 /// See [[Prog.lifts]]. Rows that a join spreads may go to other workers with all their columns, so there it has none.
@@ -2333,6 +2472,7 @@ priv fn Compiler.needed_after(c: Compiler, read: Vec<u64>) -> Vec<bool> {
         for a in x.args { want[a.to_u64()] = true }
         if x.op is .Fetch { from: .Reg(r), .. } { want[r.to_u64()] = true }
         if x.cond is .Some(r) { want[r.to_u64()] = true }
+        if x.op is .Pairs(k) { for arm in c.p.joins[k].arms { want[arm.2.to_u64()] = true } }
     }
     out
 }
@@ -2484,7 +2624,8 @@ pub fn Compiler.group(mut c: Compiler, mut cx: Context, keys: Vec<u64>, given: V
         let other: Option<u32> = if a.kind.takes_two() {
             if distinct || a.arg.len() != 2 { fail unsupported("DISTINCT pairs") }
             let x: u32 = c.expr(a.arg[1])?
-            .Some(if c.typ(x) == .Double { x } else { c.convert(x, .Double)? })
+            let y: u32 = if c.typ(x) == .Double { x } else { c.convert(x, .Double)? }
+            .Some(if only is .Some(f) { c.emit(.Mask, [y, f], .Double, .None) } else { y })
         } else if a.kind.is_by() && lead is .None {
             if distinct || a.arg.len() != (if a.second is .Some(_) { 3u64 } else { 2 + a.rest.len() }) { fail unsupported("DISTINCT pairs") }
             let x: u32 = c.expr(a.arg[1])?
@@ -3043,6 +3184,7 @@ priv fn compile_as(mut cx: Context, p: Pipeline, first: u64, stop: u64, alone: b
                 }
             }
             .Compute { items } => {
+                let begun: u64 = c.p.ins.len()
                 // A column under another name is read where it is needed, and still known to be of its table's row.
                 let same: Vec<Bind> = []
                 let made: Vec<(u64, u32)> = []
@@ -3063,6 +3205,7 @@ priv fn compile_as(mut cx: Context, p: Pipeline, first: u64, stop: u64, alone: b
                 }
                 for b in same { c.binds.push(b) }
                 for (id, r) in made { c.bind(id, r) }
+                if branch && first == 0 && items.len() > 0 && (i == 0 || i == 1 && p.steps[0] is .Filter { .. }) { c.p.handed = Handed { from: begun, to: c.p.ins.len() } }
             }
             .Join { join } => { c.join(mut cx, join)? }
             .Unnest { lists, ids, types, place, keep } => { c.unnest(lists, ids, types, place, keep)? }

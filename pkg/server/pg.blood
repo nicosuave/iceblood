@@ -76,13 +76,16 @@ pub struct PgConn {
     priv sess: Option<pgwire.SessionState>
     priv tx_id: str
     priv tx_slot: Option<u64>
-    priv pending_portal: Option<PgPendingPortal>
+    /// One for each suspended portal of `sess`.
+    priv pending: Vec<PgPendingPortal>
     priv cursors: Vec<PgNamedCursor>
     priv copy_in: Option<PgCopyIn>
-    /// Bytes of [[pending_portal]] and [[cursors]] as [[PgShared.kept]] counts them.
+    /// Bytes of [[pending]] and [[cursors]] as [[PgShared.kept]] counts them.
     priv kept: u64
     /// The settings as the session began, for RESET.
     priv first: Vec<(str, str)>
+    /// Whether the open block has had a query, after which it can't become one that writes.
+    priv queried: bool
     priv tx_buf: std.bytes.Bytes
 }
 
@@ -104,22 +107,35 @@ pub fn PgConn.new(handshake_held: bool) -> PgConn {
         sess: .None,
         tx_id: "",
         tx_slot: .None,
-        pending_portal: .None,
+        pending: [],
         cursors: [],
         copy_in: .None,
         kept: 0,
         first: [],
+        queried: false,
         tx_buf: std.bytes.Bytes.new(),
     }
 }
 
 /// Has [[PgShared.kept]] count what this session holds now.
-priv fn PgConn.count_kept(mut pg: PgConn, s: Site) {
-    let now: u64 = if pg.pending_portal is .Some(p) { p.rows.len() } else { 0 }
+fn PgConn.count_kept(mut pg: PgConn, s: Site) {
+    let now: u64 = 0
+    for p in pg.pending { now += p.rows.len() }
     for cur in pg.cursors { now += cur.rows.len() }
     if now > pg.kept { let _ = s.pg.kept.fetch_add(now - pg.kept, .AcqRel) }
     if now < pg.kept { let _ = s.pg.kept.fetch_sub(pg.kept - now, .AcqRel) }
     pg.kept = now
+}
+
+/// Takes out the rows that portal `name` has left.
+priv fn PgConn.take_pending(mut pg: PgConn, name: str) -> Option<PgPendingPortal> {
+    for i in 0..pg.pending.len() {
+        if pg.pending[i].portal_name == name {
+            pg.pending.swap(i, pg.pending.len() - 1)
+            return pg.pending.try_pop()
+        }
+    }
+    .None
 }
 
 /// Bytes of a COPY that wait to be inserted.
@@ -197,7 +213,7 @@ priv fn pg_disconnect(s: Site, mut c: Conn)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Host }
 {
     let .Some(pg) = std.mem.replace(mut c.pg, .None) else { return }
-    pg.pending_portal = .None
+    pg.pending = []
     pg.cursors = []
     pg.count_kept(s)
     if pg.handshake_held {
@@ -475,6 +491,11 @@ priv fn pg_handle_frame(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, msg: 
             return false
         }
         let .Some(sc) = std.mem.replace(mut pg.scram, .None) else { return false }
+        // Other connections may have failed since this one got its challenge.
+        if pg.startup is .Some(info) && s.login_wait(info.user, peer_text(c.client.address), (wall_ms() / 1000).to_i64()) is .Some(wait) {
+            pg_send_fatal(mut c, mut d, too_many_attempts(wait))
+            return false
+        }
         let step_res: Result<str, pgwire.WireError> = try sc.step_final(payload)
         match step_res {
             .Ok(server_final) => {
@@ -499,10 +520,15 @@ priv fn pg_handle_frame(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, msg: 
     if msg is .Terminate { return false }
 
     let .Some(sess) = std.mem.replace(mut pg.sess, .None) else { return false }
-    if !(msg is .Sync | .CopyData { .. }) { s.pg.cancels.with(|mut reg: PgCancels| { reg.note_busy(pg.conn_id) }) }
+    // The messages of a COPY belong to the statement that began it, or to one that has failed.
+    if !(msg is .Sync | .CopyData { .. } | .CopyDone | .CopyFail { .. }) { s.pg.cancels.with(|mut reg: PgCancels| { reg.note_busy(pg.conn_id) }) }
+    let of_query: bool = sess.copy_in_active && !sess.copy_in_extended
     let keep: bool = pg_handle_ready_msg(mut c, mut pg, mut sess, mut d, s, msg)?
-    let ready: bool = msg is .Sync || msg is .Query { .. } | .CopyDone | .CopyFail { .. } && !sess.copy_in_active && !sess.awaiting_sync
+    // After a COPY of a pipeline more statements may follow.
+    let ends: bool = msg is .Query { .. } | .Sync || of_query
+    let ready: bool = ends && !sess.copy_in_active && !sess.awaiting_sync
     if ready { s.pg.cancels.with(|mut reg: PgCancels| { reg.note_ready(pg.conn_id) }) }
+    pg.pending.retain { p => sess.is_suspended(p.portal_name) }
     pg.sess = .Some(move sess)
     keep
 }
@@ -548,14 +574,14 @@ priv fn pg_handle_ready_msg(
     true
 }
 
+priv fn too_many_attempts(wait: u64) -> pgwire.ErrorInfo { pgwire.ErrorInfo.fatal("53300", "too many failed attempts; retry after $wait seconds") }
+
 /// What the password of `user` is checked against, and who that is. Everyone who may not come in gets something to fail at, so that
 /// nobody finds out which users there are. The server's own token is a password for any other name.
 priv fn Site.pg_verifier(s: Site, user: str, peer: str) -> (auth.ScramVerifier, Option<auth.SecurityContext>) needs { std.sys.Clock } fails { pgwire.ErrorInfo } {
     let a: view AuthState = s.auth_state
     let now: i64 = (wall_ms() / 1000).to_i64()
-    if a.limiter.with(|mut l: auth.LoginLimiter| -> Option<u64> { l.check(user, peer, now) }) is .Some(wait) {
-        fail pgwire.ErrorInfo.fatal("53300", "too many failed attempts; retry after $wait seconds")
-    }
+    if s.login_wait(user, peer, now) is .Some(wait) { fail too_many_attempts(wait) }
     let (v, who): (auth.ScramVerifier, Option<auth.SecurityContext>) = a.temp_scram.with(|mut t: auth.TempScramStore| -> (auth.ScramVerifier, Option<auth.SecurityContext>) {
         auth.lookup_scram_user(a.config, mut t, a.secret, user, now)
     })
@@ -615,7 +641,6 @@ priv fn pg_handle_simple_query(mut c: Conn, mut pg: PgConn, mut sess: pgwire.Ses
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
 {
     sess.begin_simple_query()
-    pg.pending_portal = .None
     let stmts: Vec<(u64, str)> = sql.split(raw_sql) catch { sql.SyntaxError { what, .. } => {
         sess.handle_error(pgwire.ErrorInfo.error("42601", what), false, mut pg.tx_buf)
         pg_flush_out(mut c, mut pg, mut d)?
@@ -635,9 +660,20 @@ priv fn pg_handle_simple_query(mut c: Conn, mut pg: PgConn, mut sess: pgwire.Ses
         return
     }
 
-    for st in non_empty {
-        let entered_copy: bool = pg_exec_one_stmt(mut c, mut pg, mut sess, mut d, s, st, [], .Unified { code: pgwire.FORMAT_TEXT }, [], .Unified { code: pgwire.FORMAT_TEXT }, false, 0, "")?
+    pg_run_statements(mut c, mut pg, mut sess, mut d, s, non_empty)?
+}
+
+/// Carries out the statements of a simple query, or those after a COPY in it, up to one that fails or begins a COPY.
+priv fn pg_run_statements(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, stmts: [str])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    for i in 0..stmts.len() {
+        let entered_copy: bool = pg_exec_one_stmt(mut c, mut pg, mut sess, mut d, s, stmts[i], [], .Unified { code: pgwire.FORMAT_TEXT }, [], .Unified { code: pgwire.FORMAT_TEXT }, false, 0, "")?
         if entered_copy {
+            if std.mem.replace(mut pg.copy_in, .None) is .Some(ci) {
+                ci.rest = [x.clone() for x in stmts[i + 1..stmts.len()]]
+                pg.copy_in = .Some(move ci)
+            }
             pg_flush_out(mut c, mut pg, mut d)?
             return
         }
@@ -682,6 +718,12 @@ priv fn pg_exec_one_stmt(
         }
     }
 
+    if pg_is_query(action) { pg.queried = true }
+    if pg_mode_refusal(pg, sess, s, action) is .Some(ei) {
+        sess.handle_error(ei, true, mut pg.tx_buf)
+        return false
+    }
+
     let fmt_opts: PgFormatOpts = pg_format_options_from_session(sess)
     let timeout_ms: u64 = pg_statement_timeout_ms(sess)
 
@@ -692,7 +734,8 @@ priv fn pg_exec_one_stmt(
         .Engine { sql: x } => !(x == "COMMIT") && engine.may_change(x),
         _ => false,
     }
-    if changes && (sess.get_guc(if sess.tx_status == .Idle { "default_transaction_read_only" } else { "transaction_read_only" }) == .Some("on")) {
+    let only_reads: bool = sess.get_guc(if sess.tx_status == .Idle { "default_transaction_read_only" } else { "transaction_read_only" }) == .Some("on")
+    if changes && only_reads {
         sess.handle_error(pgwire.ErrorInfo.error("25006", if s.cfg.max_transactions == 0 { "this server is read-only" } else { "this changes something, which a read-only transaction can't" }), true, mut pg.tx_buf)
         return false
     }
@@ -704,7 +747,7 @@ priv fn pg_exec_one_stmt(
         }
         .LocalUtility { tag, set_guc, set_local, reset_guc, reset_all, deallocate_all, deallocate_name, close_all_portals, close_portal_name } => {
             if set_guc is .Some((k, v)) {
-                if set_local { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) }
+                if set_local || k == "transaction_read_only" { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) }
             }
             for (k, v) in pg.first {
                 if reset_all && !(k is "transaction_read_only" | "transaction_isolation") || (reset_guc is .Some(g) && g == k) { if set_local { sess.set_local_guc(k.clone(), v.clone()) } else { sess.set_reportable_guc(k.clone(), v.clone()) } }
@@ -713,19 +756,17 @@ priv fn pg_exec_one_stmt(
             if deallocate_name is .Some(nm) { sess.close_statement(nm) }
             if close_all_portals {
                 sess.clear_portals()
-                pg.pending_portal = .None
                 pg.cursors = []
             }
             if close_portal_name is .Some(nm) {
                 sess.close_portal(nm)
-                if pg.pending_portal is .Some(pp) && pp.portal_name == nm { pg.pending_portal = .None }
                 pg.cursors = [cur.clone() for cur in pg.cursors if cur.name != nm]
             }
             pgwire.encode_command_complete(tag, mut pg.tx_buf)
             false
         }
         .LocalRows { tag, fields, rows, set_guc, set_local } => {
-            if set_guc is .Some((k, v)) { if set_local { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) } }
+            if set_guc is .Some((k, v)) { if set_local || k == "transaction_read_only" { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) } }
             let adj_fields: Vec<pgwire.FieldDesc> = []
             for i in 0..fields.len() {
                 let f: pgwire.FieldDesc = fields[i].clone()
@@ -736,9 +777,6 @@ priv fn pg_exec_one_stmt(
                 }
                 adj_fields.push(pgwire.FieldDesc { format_code: code, ..f })
             }
-            if !is_extended {
-                pgwire.encode_row_description(adj_fields, mut pg.tx_buf)
-            }
             let frames: std.bytes.Bytes = std.bytes.Bytes.new()
             let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
             for row in rows {
@@ -747,11 +785,19 @@ priv fn pg_exec_one_stmt(
                 for col_i in 0..adj_fields.len() {
                     match row[col_i] {
                         .None => pgwire.datarow_push_null(mut rbuf),
-                        .Some(val) => pgwire.datarow_push_str(val, mut rbuf),
+                        .Some(val) => {
+                            if (try pg_encode_local_cell(val, adj_fields[col_i], mut rbuf)) is .Err(we) {
+                                sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
+                                return false
+                            }
+                        }
                     }
                 }
                 pgwire.datarow_end(mark, mut rbuf)
                 frames.push_bytes(rbuf.view_of())
+            }
+            if !is_extended {
+                pgwire.encode_row_description(adj_fields, mut pg.tx_buf)
             }
             pg_emit_rows_or_suspend(mut pg, mut sess, PgDone { counted: tag == "SELECT", tag: tag, rows: rows.len(), kept: move frames }, max_rows, portal_name)
             false
@@ -778,7 +824,7 @@ priv fn pg_exec_one_stmt(
             false
         }
         .CopyOut { query_sql, shape } => {
-            match pg_run(mut c, mut pg, mut d, s, PgAsk { sql: query_sql, format: fmt_opts, timeout_ms: timeout_ms, described: true, copy: .Some(shape) }, false)? {
+            match pg_run(mut c, mut pg, mut d, s, PgAsk { sql: query_sql, format: fmt_opts, timeout_ms: timeout_ms, described: true, copy: .Some(shape), only_reads: only_reads }, false)? {
                 .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
                 .Ok(done) => pgwire.encode_command_complete(done.said(), mut pg.tx_buf),
             }
@@ -861,7 +907,7 @@ priv fn pg_exec_one_stmt(
             let cur_fmts: pgwire.FormatSpec = if binary { .Unified { code: pgwire.FORMAT_BINARY } } else { .Unified { code: pgwire.FORMAT_TEXT } }
             let ask = PgAsk {
                 sql: query_sql, oids: param_oids.to_vec(), formats: param_fmts.clone(), params: [x.clone() for x in params], results: cur_fmts,
-                format: fmt_opts, timeout_ms: timeout_ms, described: false,
+                format: fmt_opts, timeout_ms: timeout_ms, described: false, only_reads: only_reads,
             }
             match move pg_run(mut c, mut pg, mut d, s, ask, true)? {
                 .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
@@ -902,7 +948,7 @@ priv fn pg_exec_one_stmt(
             }
             let ask = PgAsk {
                 sql: exec_sql, oids: param_oids.to_vec(), formats: param_fmts.clone(), params: [x.clone() for x in params], results: res_fmts.clone(),
-                format: fmt_opts, timeout_ms: timeout_ms, described: is_extended,
+                format: fmt_opts, timeout_ms: timeout_ms, described: is_extended, only_reads: only_reads,
             }
             let part: bool = is_extended && max_rows > 0
             match move pg_run(mut c, mut pg, mut d, s, ask, part)? {
@@ -991,7 +1037,7 @@ priv fn pg_emit_part(mut pg: PgConn, mut sess: pgwire.SessionState, move p: PgPe
     if max_rows > 0 && n == max_rows.to_u64() {
         pgwire.encode_portal_suspended(mut pg.tx_buf)
         sess.set_portal_phase(p.portal_name, .Suspended)
-        pg.pending_portal = .Some(move p)
+        pg.pending.push(move p)
         return
     }
     pgwire.encode_command_complete(if p.counted { "${p.tag} $n" } else { p.tag.clone() }, mut pg.tx_buf)
@@ -1005,7 +1051,7 @@ priv fn pg_handle_begin(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
         sess.handle_error(pgwire.ErrorInfo.error("25006", "this server is read-only"), true, mut pg.tx_buf)
         return
     }
-    let read_only: bool = want ?? (sess.get_guc("default_transaction_read_only") == .Some("on"))
+    let read_only: bool = s.fronts() && s.cfg.max_transactions == 0 || (want ?? (sess.get_guc("default_transaction_read_only") == .Some("on")))
     if sess.tx_status != .Idle {
         pgwire.encode_notice_response(pgwire.ErrorInfo.warning("25001", "there is already a transaction in progress"), mut pg.tx_buf)
         pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
@@ -1020,14 +1066,12 @@ priv fn pg_handle_begin(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
         let begin_res: Result<(), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(), engine.Error> {
             l.bind_caller(pg.caller)
             defer l.clear_caller()
-            try { l.check_caller()?; l.begin(read_only)? }
+            try { l.check_caller()?; l.begin(false)? }
         })
         match begin_res {
             .Ok(_) => {
                 pg.tx_slot = .Some(k)
-                sess.on_begin()
-                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
-                pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
+                pg_note_begin(mut pg, mut sess, read_only)
             }
             .Err(e) => {
                 leave(s, k)
@@ -1037,20 +1081,12 @@ priv fn pg_handle_begin(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
         }
         return
     }
-    if s.cfg.max_transactions > 0 && !read_only {
-        match pg_front_tx_begin(mut c, mut d, s, pg.caller) {
-            .Ok(id) => {
-                pg.tx_id = id
-                sess.on_begin()
-                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
-                pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
-            }
-            .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
+    match pg_front_tx_begin(mut c, mut d, s, pg.caller, read_only) {
+        .Ok(id) => {
+            pg.tx_id = id
+            pg_note_begin(mut pg, mut sess, read_only)
         }
-    } else {
-        sess.on_begin()
-                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
-        pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
+        .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
     }
 }
 
@@ -1141,6 +1177,7 @@ priv fn pg_handle_parse(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
         }
     }
 
+    if pg_is_query(action) { pg.queried = true }
     let described: Result<PgDescribeResult, pgwire.ErrorInfo> = match action {
         .Forbidden { sqlstate, message } => .Err(pgwire.ErrorInfo.error(sqlstate, message)),
         .LocalUtility { tag, .. } => .Ok(PgDescribeResult {
@@ -1268,9 +1305,6 @@ priv fn pg_handle_bind(
             return
         }
     }
-    if pg.pending_portal is .Some(pp) && pp.portal_name == portal {
-        pg.pending_portal = .None
-    }
     match (try sess.bind_portal(portal, statement, param_formats.clone(), params.clone(), result_formats.clone())) {
         .Ok(_) => pgwire.encode_bind_complete(mut pg.tx_buf),
         .Err(we) => sess.handle_error(we.to_error_info(), true, mut pg.tx_buf),
@@ -1314,14 +1348,17 @@ priv fn pg_handle_execute(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionS
     }
 
     if portal.phase == .Suspended {
-        let pend_opt: Option<PgPendingPortal> = std.mem.replace(mut pg.pending_portal, .None)
-        if move pend_opt is .Some(pp) {
-            if pp.portal_name == portal_name {
-                pg_emit_part(mut pg, mut sess, move pp, max_rows)
-                return
-            }
-            pg.pending_portal = .Some(move pp)
+        if sess.tx_status == .Failed {
+            sess.handle_error(pgwire.WireError.AbortedTransaction.to_error_info(), true, mut pg.tx_buf)
+            return
         }
+        if pg.take_pending(portal_name) is .Some(rest) {
+            pg_emit_part(mut pg, mut sess, move rest, max_rows)
+            return
+        }
+        // Its statement has run, and may have changed something: it must not run again.
+        sess.handle_error(pgwire.ErrorInfo.error("55000", "the remaining rows of portal \"$portal_name\" are gone: bind it again"), true, mut pg.tx_buf)
+        return
     }
 
     if portal.kind == .Empty {
@@ -1342,8 +1379,9 @@ priv fn pg_handle_execute(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionS
         portal_name,
     )?
     if entered_copy {
+        sess.set_portal_phase(portal_name, .Finished)
         pg_flush_out(mut c, mut pg, mut d)?
-    } else if pg.pending_portal is .None {
+    } else if !sess.is_suspended(portal_name) {
         sess.set_portal_phase(portal_name, .Finished)
     }
 }
@@ -1353,9 +1391,6 @@ priv fn pg_handle_close(mut pg: PgConn, mut sess: pgwire.SessionState, target: p
         .Statement => sess.close_statement(name),
         .Portal => {
             sess.close_portal(name)
-            if pg.pending_portal is .Some(pp) && pp.portal_name == name {
-                pg.pending_portal = .None
-            }
             pg.cursors = [cur.clone() for cur in pg.cursors if cur.name != name]
         }
     }
@@ -1444,7 +1479,7 @@ priv fn pg_handle_copy_in_msg(mut c: Conn, mut pg: PgConn, mut sess: pgwire.Sess
                     sess.copy_in_active = false
                     sess.handle_error(ei, was_ext, mut pg.tx_buf)
                 }
-                .None => sess.finish_copy_in(ci.total, mut pg.tx_buf),
+                .None => if !sess.finish_copy_in(ci.total, mut pg.tx_buf) { pg_run_statements(mut c, mut pg, mut sess, mut d, s, ci.rest)? }
             }
             pg_flush_out(mut c, mut pg, mut d)?
             true

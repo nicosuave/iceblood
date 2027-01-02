@@ -6,7 +6,7 @@ BIN = os.path.abspath(sys.argv[1]); HERE = os.path.dirname(os.path.abspath(__fil
 HOME = tempfile.mkdtemp(dir=TESTS); os.mkdir(HOME + '/.iceblood'); INIT = HOME + '/.iceblood/init.sql'
 def port():
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
-S3, A, B, FLAT, SERVE = port(), port(), port(), port(), port()
+S3, A, B, FLAT, CAPS, SERVE = port(), port(), port(), port(), port(), port()
 env = {'PATH': os.environ['PATH'], 'HOME': HOME, 'AWS_EC2_METADATA_DISABLED': 'true', 'NO_PROXY': '127.0.0.1'}
 procs = []
 def nested(): return json.load(urllib.request.urlopen(f'http://127.0.0.1:{FLAT}/v1/stats'))['nested']
@@ -35,6 +35,7 @@ try:
     start(sys.executable, HERE + '/../writes/rest_catalog.py', str(A), f'http://127.0.0.1:{S3}', 'lake')
     start(sys.executable, HERE + '/../writes/rest_catalog.py', str(B), f'http://127.0.0.1:{S3}', 'other'); up(A); up(B)
     start(sys.executable, HERE + '/../writes/rest_catalog.py', str(FLAT), f'http://127.0.0.1:{S3}', 'other', env=os.environ | {'FLAT': '1'}); up(FLAT)
+    start(sys.executable, HERE + '/../writes/rest_catalog.py', str(CAPS), f'http://127.0.0.1:{S3}', 'other', env=os.environ | {'NO_VIEWS': '1'}); up(CAPS)
     a, b = f"ATTACH '' AS prod (TYPE iceberg, URI 'http://127.0.0.1:{A}')", f"ATTACH '' AS dev (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{B}', DEFAULT_SCHEMA 'work')"
     # Without anything set up.
     same('select 1 as x', '1')
@@ -105,6 +106,11 @@ try:
         before = nested(); same(flat + q, want, '--no-init'); same(flat + 'select 1 as x', '1', '--no-init'); n += 1
         if nested() - before > 1: bad += 1; print('FAIL asked for nested namespaces', nested() - before, 'times:', q)
     same(flat + 'drop schema f cascade; show schemas', 'database_name,schema_name,current|flat,default,true|flat,g,false', '--no-init')
+    # Names in capitals, in a catalog that isn't the current one and refuses to list views, as Snowflake Horizon does.
+    caps = f"ATTACH '' AS caps (TYPE iceberg, URI 'http://127.0.0.1:{CAPS}'); "
+    same(caps + 'use caps; create schema "UP"; create table "UP"."T" (id int); insert into "UP"."T" values (1)', 'Success|Count|1', '--no-init')
+    same(caps + 'select id from caps.up.t', '1'); same(caps + 'select id from caps."UP"."T"', '1'); same(caps + 'show tables from caps."UP"', 'T')
+    same(caps + 'select id from caps.up.none', '!there is no table caps.up.none')
     # What DuckDB's documentation tells its readers to run.
     r2 = f"INSTALL iceberg; LOAD httpfs; CREATE SECRET r2_secret (TYPE iceberg, TOKEN 'x',); ATTACH '' AS r2 (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{A}', SECRET r2_secret, SUPPORT_NESTED_NAMESPACES);"
     same(r2 + 'select count(*) as n from r2.sales.orders', '3')

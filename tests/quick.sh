@@ -18,6 +18,7 @@ remote/trips.py
 server/descriptor_table.py
 server/crashed.py
 server/query_limits.py
+plain-parquet/closed_pipe.py
 server/full.py
 server/shared_pages.py
 server/held_texts.py 1 24
@@ -56,6 +57,8 @@ server/auth.py
 attach-server/run.py
 attach-server/shapes.py
 attach-server/writes.py
+adbc-attach/attach.py --quick
+adbc-attach/typed.py 3 400
 server/flight.py
 server/three_ways.py 1 2
 server/access.py
@@ -70,6 +73,8 @@ ducklake/hostile.py
 ducklake/writes.py 1 25
 ducklake/writes.py 3 25 --mixed
 ducklake/writers.py 1 10
+ducklake/transactions.py
+ducklake/races.py
 mcp/pipe.py 1 8 2
 pgwire/run.py
 pgwire/differential.py
@@ -97,6 +102,7 @@ sql-compare/xlsx_random.py 1 150
 sql-compare/xml_files.py 1 15
 sql-compare/xml_random.py 1 300
 sql-compare/sets.py 1 150
+sql-compare/multi_table_eq_joins.py 1 100
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
 sql-compare/anymatch.py 1 150
@@ -107,17 +113,26 @@ sql-compare/plain_keys.py 1 100
 sql-compare/window_limit.py 1 80
 sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
+sql-compare/edge_shapes.py 1 3000
 sql-compare/window_keys.py 1 100
+sql-compare/wanted_partitions.py 1 40
 sql-compare/stacked_windows.py 1 40
 sql-compare/laid_windows.py 1 40
 sql-compare/split_windows.py 1 8
 sql-compare/branches.py 1 150
+sql-compare/distinct_recursion.py 1 200
 sql-compare/wholes.py 1 150
 sql-compare/joined_totals.py 1 200
 sql-compare/late_texts.py 1 300
 sql-compare/recursion.py 1 200
+sql-compare/recursive_joins.py 1 200
+sql-compare/recursive_steps.py 1 200
+sql-compare/recursive_readers.py 1 200
+sql-compare/outer_ctes.py 1 200
+sql-compare/nested_recursion.py 1 200
 sql-compare/twins.py 1 150
 sql-compare/alike_joins.py 1 100
+sql-compare/empty_unions.py 1 200
 sql-compare/passed_bounds.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
@@ -169,10 +184,13 @@ sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100
 sql-compare/few_valid.py 1 100
 sql-compare/delta_pages.py 1 100
+page-cache/kept_deltas.py 1 40
 sql-compare/lists_apart.py 1 100
 nested/short_lists.py 1 150
 nested/struct_keys.py 1 200
 sql-compare/linear_sums.py 1 100
+sql-compare/sum_joins.py 1 120
+sql-compare/stored_rows.py 5 4
 sql-compare/early_unnest.py 1 100
 sql-compare/early_ranges.py 1 100
 sql-compare/early_distinct.py 1 20
@@ -213,6 +231,7 @@ sql-compare/best_groups.py 1 100
 sql-compare/heavy_keys.py 1 12 2200000
 sql-compare/heavy_buckets.py 1 12 2200000
 sql-compare/complete_groups.py 1 100
+sql-compare/nested_complete.py 1 60
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
 sql-compare/shared_groups.py 1 12
@@ -296,6 +315,7 @@ functions/geometry_nan.py 1 100
 functions/geoparquet.py 1 60
 functions/geo_boxes.py 1 5
 functions/small_differences.py 1
+functions/variant_hash_json_rowid.py 1 200
 types/fixed_lists.py 1 10
 types/nested_mix.py 2 100
 match/compare.py 1 1500
@@ -319,6 +339,7 @@ sql-compare/filtered_joins.py 1 200
 sql-compare/fixed_keys.py 61 150 --fused
 sql-compare/type_ends.py 1 200
 sql-compare/outer_chains.py 1 500
+sql-compare/unnest_filters.py 1 200
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2
@@ -327,8 +348,10 @@ writes/turns_random.py 5 400
 writes/view_names.py 1
 writes/sequences_race.py --rounds 12
 writes/renames.py 1 6
+writes/stopped_drops.py 2
 writes/partition_paths.py --rounds 60
 writes/writes_within.py 1 60
+range-joins/wide_limits.py 3 40
 writes/triggers_random.py 1 20
 writes/union_order.py 8 150
 remote/dead_files.py --rows 300000
@@ -347,5 +370,6 @@ history/branches.py 1 30
 history/changes.py 1 30
 writes/overwrites.py 1 8
 writes/small_copies.py 1 6
+writes/waiting_texts.py 1 12
 writes/incremental_queries.py 10000 5
 X

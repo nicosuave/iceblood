@@ -1,0 +1,257 @@
+/// Moving additive terms across an inner-join equality so any split of its inputs can form a hash key:
+/// `e.i5 = a.i5 + b.i5 + c.i5 + d.i5` becomes `e.i5 - d.i5 = a.i5 + b.i5 + c.i5` when `(d, e)` is on
+/// one side and `(a, b, c)` on the other, or `e.i5 = a.i5 + b.i5 + c.i5 + d.i5` when `e` is alone.
+///
+/// Only exact integers, dates, and decimals of one scale with `+`, `-`, unary `-`, and constants are
+/// decomposed; `DOUBLE` and `REAL` are never moved. Keys are computed with 64-bit wrapping arithmetic
+/// (`Maths.WrapAdd` / `WrapSub` / `WrapLow`), so equal sums stay equal modulo 2^64 without raising an
+/// overflow that the original expression would not raise, and the original equality always stays in
+/// the join residual to verify matches and preserve exact overflow semantics.
+namespace engine
+
+@derive(Copy, Eq)
+priv enum SumMode {
+    Int
+    Date
+    Decimal(u32)
+}
+
+/// An equality `sum(if neg then -term else +term) + shift == 0` over exact additive terms.
+priv struct SumEq {
+    priv terms: Vec<(exec.Ex, bool)> = [],
+    priv shift: u64 = 0,
+    /// True when `DATE + INT` or `DATE - INT` appeared, where `DATE 'infinity'` absorbs offsets.
+    priv needs_finite_date: bool = false,
+    /// Date leaf terms whose finiteness rules out `infinity + n = infinity` false misses.
+    priv date_terms: Vec<exec.Ex> = [],
+}
+
+/// Maximum number of non-constant additive terms decomposed for a hash key.
+priv const MOST_SUM_TERMS: u64 = 16
+
+/// Decomposes an equality `e` into exact additive terms, or `.None` if `e` is not an eligible equality.
+priv fn parse_sum_eq(e: exec.Ex) -> Option<SumEq> {
+    if e.op != .Eq || e.args.len() != 2 || e.draws() { return .None }
+    let mode: SumMode = match e.args[0].typ {
+        .Int => if e.args[1].typ == .Int { .Int } else { return .None },
+        .Date => if e.args[1].typ == .Date { .Date } else { return .None },
+        .Decimal { scale: s0, .. } => if e.args[1].typ is .Decimal { scale: s1, .. } && s0 == s1 { .Decimal(s0) } else { return .None },
+        _ => return .None,
+    }
+    let se = SumEq {}
+    if !collect_sum_terms(e.args[0], false, mode, mut se) || !collect_sum_terms(e.args[1], true, mode, mut se) { return .None }
+    if se.terms.len() < 2 || se.terms.len() > MOST_SUM_TERMS { return .None }
+    .Some(move se)
+}
+
+/// Collects additive terms of `x` into `se` with sign `neg` (true for subtracted).
+@overflow(wrap)
+priv fn collect_sum_terms(x: exec.Ex, neg: bool, mode: SumMode, mut se: SumEq) -> bool {
+    if x.op == .Null || x.draws() { return false }
+    if x.op == .Const {
+        let ok: bool = match mode {
+            .Int => x.typ == .Int,
+            .Date => (x.typ == .Int) || (x.typ == .Date && x.v != exec.FAR_DAY && x.v != 0 - exec.FAR_DAY),
+            .Decimal(s) => x.typ is .Decimal { scale, .. } && scale == s,
+        }
+        if !ok { return false }
+        let v: u64 = x.value().lo
+        se.shift = if neg { se.shift - v } else { se.shift + v }
+        return true
+    }
+    if mode == .Int && x.op == .Call(.Maths(.Within)) && x.args.len() >= 1 && x.args[0].typ == .Int {
+        return collect_sum_terms(x.args[0], neg, mode, mut se)
+    }
+    if x.op == .Cast && x.args.len() == 1 {
+        let same: bool = match mode {
+            .Int => x.typ == .Int && x.args[0].typ == .Int && !can_fail(x),
+            .Decimal(s) => x.typ is .Decimal { precision: p0, scale: s0 } && s0 == s && x.args[0].typ is .Decimal { precision: p1, scale: s1 } && s1 == s && p0 >= p1,
+            .Date => false,
+        }
+        if same { return collect_sum_terms(x.args[0], neg, mode, mut se) }
+    }
+    if x.op == .Neg && x.args.len() == 1 && x.args[0].typ == x.typ {
+        let ok: bool = match mode {
+            .Int => x.typ == .Int,
+            .Decimal(s) => x.typ is .Decimal { scale, .. } && scale == s,
+            .Date => false,
+        }
+        if ok { return collect_sum_terms(x.args[0], !neg, mode, mut se) }
+    }
+    if x.op is .Add | .Sub && x.args.len() == 2 {
+        let sub: bool = x.op == .Sub
+        match mode {
+            .Int => {
+                if x.args[0].typ == .Int && x.args[1].typ == .Int {
+                    return collect_sum_terms(x.args[0], neg, .Int, mut se) && collect_sum_terms(x.args[1], neg != sub, .Int, mut se)
+                }
+                if sub && x.args[0].typ == .Date && x.args[1].typ == .Date {
+                    return collect_sum_terms(x.args[0], neg, .Date, mut se) && collect_sum_terms(x.args[1], !neg, .Date, mut se)
+                }
+            }
+            .Decimal(s) => {
+                if x.args[0].typ is .Decimal { scale: s0, .. } && s0 == s && x.args[1].typ is .Decimal { scale: s1, .. } && s1 == s {
+                    return collect_sum_terms(x.args[0], neg, mode, mut se) && collect_sum_terms(x.args[1], neg != sub, mode, mut se)
+                }
+            }
+            .Date => {
+                if x.args[0].typ == .Date && x.args[1].typ == .Int {
+                    se.needs_finite_date = true
+                    return collect_sum_terms(x.args[0], neg, .Date, mut se) && collect_sum_terms(x.args[1], neg != sub, .Int, mut se)
+                }
+                if !sub && x.args[0].typ == .Int && x.args[1].typ == .Date {
+                    se.needs_finite_date = true
+                    return collect_sum_terms(x.args[0], neg, .Int, mut se) && collect_sum_terms(x.args[1], neg, .Date, mut se)
+                }
+            }
+        }
+    }
+    if x.column_list().len() == 0 || can_fail(x) { return false }
+    let leaf_ok: bool = match mode {
+        .Int => x.typ == .Int,
+        .Date => x.typ == .Date,
+        .Decimal(s) => x.typ is .Decimal { scale, .. } && scale == s,
+    }
+    if !leaf_ok { return false }
+    if mode == .Date { se.date_terms.push(x.clone()) }
+    se.terms.push((x.clone(), neg))
+    se.terms.len() <= MOST_SUM_TERMS
+}
+
+/// Whether at least one date term in `se` is proven finite (`-FAR_DAY < d < FAR_DAY`), ruling out `infinity + n = infinity`.
+priv fn has_finite_date(r: Runner, se: SumEq, build_table: Option<u64>) -> bool needs { std.tasks.Tasks } {
+    let lim: i64 = exec.FAR_DAY
+    for d in se.date_terms {
+        if d.op != .Col { continue }
+        let id: u64 = d.v.to_u64()
+        if r.known.lookup(id) is .Some(s) && s.bounded && s.lo > 0 - lim && s.hi < lim { return true }
+        if build_table is .Some(bt) && r.ctx.place(bt, id) is .Some(_) {
+            if r.ctx.key_ends(bt, id) is .Some((lo, hi)) && lo > 0 - lim && hi < lim { return true }
+        }
+    }
+    false
+}
+
+/// Builds a 64-bit wrapping `.Int` expression for `sum(if neg then -t else +t) + shift`.
+@overflow(wrap)
+priv fn wrap_sum(terms: Vec<(exec.Ex, bool)>, shift: u64) -> exec.Ex {
+    let out: Option<exec.Ex> = .None
+    for (x, neg) in terms {
+        if neg { continue }
+        out = .Some(if out is .Some(acc) {
+            call_of(.Maths(.WrapAdd), .Int, [acc, x.clone()])
+        } else {
+            x.clone()
+        })
+    }
+    let single_pos: bool = out is .Some(_)
+    let cur: exec.Ex = if out is .Some(acc) {
+        move acc
+    } else if shift != 0 {
+        exec.Ex.int(shift.to_i64())
+    } else {
+        exec.Ex.int(0)
+    }
+    let applied_shift: bool = !single_pos && shift != 0
+    let ops: u64 = if single_pos { 0 } else { 0 }
+    for (x, neg) in terms {
+        if !neg { continue }
+        cur = call_of(.Maths(.WrapSub), .Int, [move cur, x.clone()])
+        ops += 1
+    }
+    if shift != 0 && !applied_shift {
+        cur = call_of(.Maths(.WrapAdd), .Int, [move cur, exec.Ex.int(shift.to_i64())])
+        ops += 1
+    }
+    // Guarantee narrow 64-bit `.Int` even for a single wide (`HUGEINT` / `DECIMAL`) or `.Date` term.
+    if ops == 0 && !(cur.op is .Call(.Maths(.WrapAdd)) | .Call(.Maths(.WrapSub))) {
+        cur = call_of(.Maths(.WrapLow), .Int, [move cur])
+    }
+    cur
+}
+
+/// Partitions `se` across `build_ids` into `(probe_key, build_key)` using 64-bit wrapping arithmetic.
+@overflow(wrap)
+priv fn partition_sum_eq(se: SumEq, build_ids: Vec<u64>) -> Option<(exec.Ex, exec.Ex)> {
+    let built: Vec<(exec.Ex, bool)> = []
+    let probe: Vec<(exec.Ex, bool)> = []
+    for (x, neg) in se.terms {
+        if x.within(build_ids) {
+            built.push((x.clone(), neg))
+        } else if !x.touches(build_ids) {
+            probe.push((x.clone(), neg))
+        } else {
+            return .None
+        }
+    }
+    if built.len() == 0 || probe.len() == 0 { return .None }
+    // Equation: sum(built) + sum(probe) + shift == 0  =>  sum(built) == -sum(probe) - shift
+    // Flip signs if build side has no positive term so the build expression avoids leading `0 - x`.
+    let flip: bool = !built.any(|p: (exec.Ex, bool)| -> bool { !p.1 })
+    let b_terms: Vec<(exec.Ex, bool)> = [(x.clone(), if flip { !neg } else { neg }) for (x, neg) in built]
+    let p_terms: Vec<(exec.Ex, bool)> = [(x.clone(), if flip { neg } else { !neg }) for (x, neg) in probe]
+    let p_shift: u64 = if flip { se.shift } else { 0u64 - se.shift }
+    .Some((wrap_sum(p_terms, p_shift), wrap_sum(b_terms, 0u64)))
+}
+
+/// Returns `(probe_key, build_key)` for inner-join equality `e` against build columns `build_ids`,
+/// checking date finiteness when `DATE ± INT` is present and eliding `WrapLow` on narrow 64-bit `.Int` columns.
+priv fn split_sum_eq(r: Runner, e: exec.Ex, build_ids: Vec<u64>, build_table: Option<u64>) -> Option<(exec.Ex, exec.Ex)> needs { std.tasks.Tasks } {
+    let se: SumEq = parse_sum_eq(e)?
+    if se.needs_finite_date && !has_finite_date(r, se, build_table) { return .None }
+    let (pk, bk) = partition_sum_eq(se, build_ids)?
+    if bk.op == .Call(.Maths(.WrapLow)) && bk.args.len() == 1 && bk.args[0].op == .Col {
+        if build_table is .Some(bt) && r.ctx.is_narrow_int(bt, bk.args[0].v.to_u64()) {
+            return .Some((move pk, bk.args[0].clone()))
+        }
+    }
+    .Some((move pk, move bk))
+}
+
+/// Pure variant for precomputing build keys during `keys_within` (skips `DATE ± INT`, which needs finiteness proof).
+priv fn split_sum_eq_pure(e: exec.Ex, build_ids: Vec<u64>) -> Option<(exec.Ex, exec.Ex)> {
+    let se: SumEq = parse_sum_eq(e)?
+    if se.needs_finite_date { return .None }
+    partition_sum_eq(se, build_ids)
+}
+
+/// Bitmask of `live` inputs touched by expression `x`.
+priv fn live_mask(x: exec.Ex, inputs: Vec<Input>, live: Vec<u64>) -> u64 {
+    let raw: u64 = reads(x, inputs)
+    let m: u64 = 0
+    for k in 0..live.len() { if (raw >> live[k]) & 1 == 1 { m |= 1u64 << k } }
+    m
+}
+
+/// For join ordering (`order_step`), returns `(term_masks, term_distinct, moved)` for an equality `e`
+/// over `live` inputs. For additive equalities touching 3+ inputs (or unseparated 2-input equalities),
+/// each term gets its own input mask so any valid split `(p, b)` is recognized as a hash key.
+/// For non-additive 3+-input equalities (`a * b = c`), returns the two sides' masks so only splits
+/// that separate the two sides are costed as hash keys.
+priv fn sum_edge_terms(r: Runner, e: exec.Ex, inputs: Vec<Input>, live: Vec<u64>, m: u64) -> (Vec<u64>, Vec<f64>, bool) {
+    if e.op != .Eq || e.args.len() != 2 { return ([], [], false) }
+    let n_inputs: u64 = std.u64.popcount(m)
+    let lhs_m: u64 = live_mask(e.args[0], inputs, live)
+    let rhs_m: u64 = live_mask(e.args[1], inputs, live)
+    let already_two_sides: bool = lhs_m != 0 && rhs_m != 0 && (lhs_m & rhs_m) == 0
+    if n_inputs < 3 && already_two_sides { return ([], [], false) }
+    if parse_sum_eq(e) is .Some(se) {
+        let masks: Vec<u64> = []
+        let dists: Vec<f64> = []
+        for (term, _) in se.terms {
+            let tm: u64 = live_mask(term, inputs, live)
+            if tm == 0 { continue }
+            masks.push(tm)
+            let d: f64 = 0.0
+            if term.op == .Col {
+                if r.known.lookup(term.v.to_u64()) is .Some(st) && !st.assumed { d = std.num.max(st.distinct, 1.0) }
+            }
+            dists.push(d)
+        }
+        if masks.len() >= 2 { return (move masks, move dists, true) }
+    }
+    if n_inputs >= 3 && lhs_m != 0 && rhs_m != 0 {
+        return ([lhs_m, rhs_m], [0.0, 0.0], false)
+    }
+    ([], [], false)
+}

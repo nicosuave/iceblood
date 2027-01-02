@@ -1,5 +1,6 @@
 /// Pieces of a join that stay in memory while the probe side is read, as in a hybrid hash join: their probe rows are joined
-/// at once, and only the others are written. DuckDB does the same with the partitions that fit.
+/// at once, and only the others are written. DuckDB does the same with the partitions that fit. Probe rows with a null key, which match
+/// nothing, count as such a piece.
 namespace exec
 
 /// What follows a split of the probe side for the rows of some pieces.
@@ -9,52 +10,64 @@ pub struct Beside {
     /// Their join, over the build rows of them all, and what comes after it.
     priv steps: Vec<Step>,
     priv finish: Finish,
+    /// The columns that the split has the keys in, where nulls match nothing.
+    priv keys: Vec<u64>,
 }
 
 /// What reading the probe side has in memory, about, whatever the limit is.
 priv const SCAN_BYTES: u64 = 100_000_000
 
 /// Chooses pieces of join `i` in `p` that can stay in memory while `first`, the pipeline before the join, runs, and loads
-/// their build rows.
-pub fn Context.keep_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>, first: Pipeline, cut: Option<Cut>, poured: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+/// their build rows. If `outlet` takes rows in any order, theirs go there at once, whatever comes after the join.
+pub fn Context.keep_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>, first: Pipeline, cut: Option<Cut>, poured: bool, outlet: Option<view Outlet> = .None) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     cx.beside = .None
     cx.beside_made = .None
+    cx.beside_pours = false
     let .Join { join } = p.steps[i] else { return }
     if cut is .Some(_) || join.nulls == .In || join.notes is .Some(_) || !(join.kind is .Inner | .Left | .Semi | .Anti | .Mark) { return }
     if first.steps.any(|s: Step| -> bool { ends_in_touch(s) }) || cx.join_apart(first) is .Some(_) { return }
-    let (steps, finish, _, _) = cx.piece_plan(p, i, poured)
+    let pours: bool = outlet is .Some(o) && cx.pours_beside(p, i, o)
+    let (steps, finish, _, _) = cx.piece_plan(p, i, poured && !pours)
     // Groups or rows that the pieces leave need the room themselves.
-    if !few_kept(finish) { return }
+    if pours { finish = p.finish.clone() } else if !few_kept(finish) { return }
     // The rest is for the rows that go to disk.
+    // Workers that send rows need it too, for a row group each, and gained nothing from pieces in memory.
     let most: u64 = std.num.max(std.u64.saturating_sub(cx.disk.memory, SCAN_BYTES) / 2, cx.disk.memory / 4)
     let kept: Vec<bool> = [false for _ in built]
     let chunks: Vec<Chunk> = []
     let (n, taken): (u64, u64) = (0, 0)
     for k in 0..built.len() {
         let need: u64 = cx.size(built[k]) + cx.rows(built[k]) * INDEX_BYTES
-        if taken + need > most { continue }
+        if pours || taken + need > most { continue }
         taken += need
         kept[k] = true
         n += cx.rows(built[k])
         chunks.append_cloned(cx.stretches(built[k])?)
     }
-    if n == 0 { return }
+    let by_null: bool = join.nulls == .Distinct
+    if n == 0 && !(pours && by_null) { return }
     let build: u64 = cx.disk_table(built[0], n, move chunks)
     cx.load_loosely(build)?
     let probe: Vec<Ex> = []
-    // As [[Context.before_join]] converts them.
-    let .Compute { items } = first.steps[first.steps.len() - 1] else { return }
-    for (id, e) in items { probe.push(Ex.col(id, e.typ)) }
+    // As [[Context.before_join]] leaves them.
+    let ids: Vec<u64> = cx.split_ids(join)?
+    for k in 0..ids.len() {
+        let (to, same) = cx.split_type(join, k)?
+        probe.push(Ex.col(ids[k], if same { join.keys.probe[k].typ } else { to }))
+    }
     let all: Vec<Step> = [.Join { join: Join { build: build, keys: JoinKeys.new(move probe, join.keys.built.clone())?, ..join.clone() } }]
     all.append_cloned(steps)
     cx.load_builds(Pipeline { source: .One, steps: all.clone(), finish: finish.clone() })?
-    cx.beside = .Some(Beside { kept: move kept, steps: move all, finish: move finish })
+    if by_null { kept.push(true) }
+    cx.beside_pours = pours
+    if pours && outlet is .Some(o) { o.scatter() }
+    cx.beside = .Some(Beside { kept: move kept, steps: move all, finish: move finish, keys: if by_null { move ids } else { [] } })
 }
 
 /// Compiles what runs beside `made`, the program that splits the probe side.
 pub fn Context.begin_beside(mut cx: Context, move made: Prog, halt: std.sync.Atomic<bool>) needs { std.tasks.Tasks } fails { Error } {
     let p: Prog = move made
-    let b: Beside = match cx.beside { .Some(x) => Beside { kept: x.kept.clone(), steps: x.steps.clone(), finish: x.finish.clone() }, .None => { return } }
+    let b: Beside = match cx.beside { .Some(x) => Beside { kept: x.kept.clone(), steps: x.steps.clone(), finish: x.finish.clone(), keys: x.keys.clone() }, .None => { return } }
     // The rows come as a stretch read from disk does. Nothing is known of them yet.
     let r = Rows { n: 0, cols: [], chunks: [Chunk { path: "", n: 0, segs: Segs {} }] }
     for i in 0..p.out_ids.len() {
@@ -74,6 +87,9 @@ pub fn Context.begin_beside(mut cx: Context, move made: Prog, halt: std.sync.Ato
         inner.room = room / 2
     }
     p.kept = b.kept.clone()
+    for id in b.keys { if index_in(p.out_ids, id) is .Some(at) { p.null_at.push(at) } }
+    inner.dict_values = p.dict_values
+    inner.dict_bytes = p.dict_bytes
     cx.progs = [move p, move inner]
 }
 
@@ -141,7 +157,7 @@ priv fn Worker.take_rows(mut w: Worker, cx: Context, move rows: Rows, names: Vec
         w.reported_fed = 0
         w.spread_rows = 0
         let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n, .None, if want_mid { .Some(mid) } else { .None })
-        w.relieve(cx, false)
+        if spill is .Some(s) && s.pour is .Some(o) { w.hand_over(cx, o, false) } else { w.relieve(cx, false) }
         base += n
     }
     w.chunk = Rows { n: 0, cols: [] }
