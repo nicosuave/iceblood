@@ -1078,7 +1078,7 @@ def eager(n):
         'statistics': {'WORTH_SAMPLE': 3, 'PIVOT_SAMPLE': 3, 'PIVOT_BESIDE': 1}, 'steady': {'FEW_STEADY': 256 if n == 1 else 0}, 'text_count': {'MOST_TEXT_ROWS': 2_000_000 if n == 1 else 0}, 'top_key': {'TOP_KEY_POOLED': 1024 if n == 1 else 0, 'TOP_KEY_MAX_REST': 1},
         'twos': {'TWO_GROUPS': n - 1}, 'whole_quantiles': {'GUESSED_FROM': 1, 'OFF_BY': 0}, 'window': {'LOOKS': 1}, 'worker': {'FROZEN_GROUPS': 1, 'RECENT': n, 'LOCAL_BITS': n, 'SLIDE_BITS': n},
         '../engine/computed_keys': {'MOST_GROUPS_LISTED': 1024 if n == 1 else 0}, '../engine/erase': {'FEW_BESIDE': 65_536 if n == 1 else 0, 'MANY_BESIDE': 1 if n == 1 else 1000}, '../engine/few_rows': {'MOST_FEW_ROWS': 64 if n == 1 else 1, 'MOST_SEARCHES': 1},
-        '../engine/gathered': {'FEW_LISTS': 4096 if n == 1 else 0}, '../engine/id_joins': {'NEAR_TEXTS': MANY if n == 1 else 0.0}, '../engine/one_scan': {'PAGES_IN_MEMORY': 0.0 if n == 1 else MANY}, '../engine/order': {'BETTER': 0.0 if n == 1 else MANY, 'WIDEST': 13 if n == 1 else 1, 'READ_COST': 0.0},
+        '../engine/gathered': {'FEW_LISTS': 4096 if n == 1 else 0}, '../engine/id_joins': {'NEAR_TEXTS': MANY if n == 1 else 0.0}, '../engine/order': {'BETTER': 0.0 if n == 1 else MANY, 'WIDEST': 13 if n == 1 else 1, 'READ_COST': 0.0},
         '../engine/region': {'MATCHED': 0.0 if n == 1 else 1.0, 'ALIKE_ROWS': MANY if n == 1 else 0.0, 'LARGE_SIEVE': MANY if n == 1 else 0.0}, '../engine/sketched_groups': {'SKETCHED_GROUPS': 0.0 if n == 1 else MANY, 'SKETCHED_VALUES': MANY if n == 1 else 0.0},
         '../engine/streamed_left': {'UNPACKED': MANY if n == 1 else 0.0}, '../engine/together': {'FEW_GROUPS': MANY if n == 1 else 0.0, 'TRIPS': MANY if n == 1 else 0.0},
         '../scan/exec': {'SCREEN_KEEPS': 0 if n == 1 else 1_000_000}, '../scan/members': {'MAX_SPREAD': 1_000_000 if n == 1 else 0}, '../scan/rivals': {'MOST_RIVALS': n - 1},
@@ -1119,7 +1119,7 @@ ALWAYS = [
     # Rows found besides those asked for, in case that some have no match. With 8 of them every small table is found whole.
     ('../engine/late_joins.blood', '{ n + n / 8 + 8 }', '{ n }'),
     ('../engine/some_groups.blood', '    if first * 8.0 > rows { return p.clone() }\n', ''),
-    ('../engine/one_scan.blood', 'if !keys_everywhere(mut r, reg, g, l) || is_unpacked(r, reg.parts[l], pool) {', 'if !keys_everywhere(mut r, reg, g, l) && is_unpacked(r, reg.parts[l], pool) && false {'),
+    ('../engine/one_scan.blood', 'if !keys_everywhere(mut r, reg, g, l) {', 'if !keys_everywhere(mut r, reg, g, l) && false {'),
     # Leaving rows out before a window pays from a half or three quarters of them on.
     ('leading.blood', 'if left > r.n / 4 {', 'if left > r.n {'),
     ('leading.blood', 'if rows.len() > r.n / 2 {', 'if rows.len() > r.n {'),
