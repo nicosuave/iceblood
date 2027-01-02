@@ -94,7 +94,7 @@ class H(BaseHTTPRequestHandler):
         if k[3]<time.time(): cnt('expired'); return s.err(400,'ExpiredToken','late '+p)
         time.sleep(SLOW); cnt('read'); N[0]+=1; f=open(DATA+p[1:],'rb'); sz=os.fstat(f.fileno()).st_size; a,b=0,sz; g=s.headers.get('Range')
         if g: x,y=g[6:].split('-'); a,b=(sz-int(y),sz) if not x else (int(x),min(int(y or sz)+1,sz))
-        f.seek(a); s.send_response(206 if g else 200); s.send_header('Content-Length',str(b-a)); s.end_headers()
+        f.seek(a); s.send_response(206 if g else 200); s.send_header('Content-Length',str(b-a)); g and s.send_header('Content-Range',f'bytes {a}-{b-1}/{sz}'); s.end_headers()
         if s.command=='GET': s.wfile.write(f.read(b-a))
     do_HEAD=do_GET
 ThreadingHTTPServer(('127.0.0.1',PORT),H).serve_forever()

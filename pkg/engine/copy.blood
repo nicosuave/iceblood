@@ -409,10 +409,10 @@ priv fn copy_files(j: Job, given: sql.CopyTo, mut lake: Lake, pool: objstore.Poo
     }
     let at: str = whole_path(to)?
     if there.any(|u: str| -> bool { u.contains(".metadata.json") }) { lake.check_frozen(at, true, pool)? } else { lake.check_target(at, p.many(), pool)? }
-    let there_set: Map<str, bool> = Map.new()
-    for u in there { there_set.insert(u.clone(), true) }
+    let folds: bool = p.many() && folds_names(to)?
+    let dirs: PartDirs = part_dirs(to, folds, if p.hive && !p.by_path { parts.len() } else { 0 })
     let source: Map<u64, tabular.Field> = origins(q)
-    let w = Copying { plan: p, to: move to, parts: move parts, workers: std.num.max(j.limits.scan.workers, 1), pieces: false, memory: j.limits.memory, there: move there_set }
+    let w = Copying { plan: p, to: move to, parts: move parts, workers: std.num.max(j.limits.scan.workers, 1), pieces: false, memory: j.limits.memory, there: copied_files(there, folds), dirs: move dirs }
     w.sorted = filed_order(q.statement, width, true)
     let n: u64 = 0
     // While the query runs, the order in which rows of a partition arrive decides where its files are cut. Files of an earlier run would stay
@@ -433,9 +433,8 @@ priv fn copy_files(j: Job, given: sql.CopyTo, mut lake: Lake, pool: objstore.Poo
     }
     pool.keep_finished() catch { e => fail store_failed(e) }
     if w.plan.conflict == .Replace {
-        let new: Map<str, bool> = Map.new()
-        for u in w.sent { new.insert(u.clone(), true) }
-        pool.remove_all([u.clone() for u in there if new.lookup(u) is .None]) catch { e => fail store_failed(e) }
+        let new: CopiedFiles = copied_files(w.sent, folds)
+        pool.remove_all([u.clone() for u in there if !has_file(new, u)]) catch { e => fail store_failed(e) }
     }
     (if w.plan.stats_back { files_answer(w.told, w.sent, columns) } else { copy_answer(n, [objstore.plain_url(u) for u in w.sent], w.plan.files_back, columns) }, w.trace.clone(), w.scans.clone())
 }
@@ -525,17 +524,18 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
     let given: Vec<std.sync.Mutex<Option<Copying>>> = []
     for _ in 1..lanes { given.push(std.sync.Mutex.new<Option<Copying>>(.Some(Copying { plan: w.plan.clone(), to: w.to.clone(), parts: w.parts.clone(), labels: w.labels.clone(), head: w.head.clone(), workers: w.workers, pieces: false, memory: memory / lanes, there: w.there.clone(), sorted: w.sorted.clone() }))) }
     w.memory = memory / lanes
+    let dirs: PartDirs = std.mem.replace<PartDirs>(mut w.dirs, PartDirs {})
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
     given.push(std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank))))
-    let shared_owners: std.sync.Mutex<Map<str, (u64, str)>> = std.sync.Mutex.new<Map<str, (u64, str)>>(Map.new())
+    let shared_dirs: std.sync.Mutex<PartDirs> = std.sync.Mutex.new<PartDirs>(move dirs)
     let (each, ran): (Vec<Result<u64, Error>>, Result<Answer, Error>) = scope {
         let writers: Vec<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>>()
-        for i in 0..lanes { writers.push_linear(fork { copy_along(given[i], o, schema, pool, i, j.limits.dir, shared_owners) }) }
+        for i in 0..lanes { writers.push_linear(fork { copy_along(given[i], o, schema, pool, i, j.limits.dir, shared_dirs) }) }
         let ran: Result<Answer, Error> = o.guarded(|| -> Result<Answer, Error> {
             try {
                 let a: Answer = q.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false, .Some(o))?
                 if use_direct && a.rows() == 0 && o.has_piles() {
-                    drain_copy_direct(o, a.runner.ctx, direct, schema, pool, shared_owners) catch { e => { a.close(); fail e } }
+                    drain_copy_direct(o, a.runner.ctx, direct, schema, pool, shared_dirs) catch { e => { a.close(); fail e } }
                     o.set_whole()
                 } else {
                     o.drain(a.runner.ctx) catch { e => { a.close(); fail located("", e) } }
@@ -549,9 +549,10 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
         for t in move writers { each.push(t.join_ok()) }
         (move each, move ran)
     }
-    let _ = shared_owners.into_inner()
     o.close()
     if given.try_pop() is .Some(last) { if last.into_inner() is .Some(back) { w = move back } }
+    // Rows that are left go into the same directories.
+    w.dirs = shared_dirs.into_inner()
     let met: bool = false
     for g in move given { if g.into_inner() is .Some(x) { met = w.take_over(move x) || met } }
     let (direct_rows, direct_met): (u64, bool) = take_direct_copy(mut w, move direct)
@@ -874,9 +875,9 @@ priv fn SharedFiles.end(names: SharedFiles, mut open: Vec<(pqwrite.File, objstor
 /// Whether `f` is as large as a file may be, by what the statement says.
 priv fn CopyPlan.fills(p: CopyPlan, f: pqwrite.File) -> bool { f.size() >= (p.file_bytes ?? std.u64.MAX) || f.splits.len() >= (p.file_groups ?? std.u64.MAX) }
 
-priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str, owners: view std.sync.Mutex<Map<str, (u64, str)>>) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
+priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str, dirs: view std.sync.Mutex<PartDirs>) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
     let .Some(w) = held.with(|mut x: Option<Copying>| -> Option<Copying> { std.mem.take(mut x) }) else { return .Ok(0) }
-    let r: Result<u64, Error> = w.follow(o, s, pool, lane, temp, owners)
+    let r: Result<u64, Error> = w.follow(o, s, pool, lane, temp, dirs)
     let back: Vec<Copying> = [move w]
     held.with(|mut x: Option<Copying>| -> () { x = back.try_pop() })
     r
@@ -924,7 +925,7 @@ priv fn EarlyGroups.clear(mut g: EarlyGroups) {
 
 /// Takes the row groups that a query sends in lane `lane` until it ends. If one can't be written, the query is told to stop. Text that comes too early waits,
 /// also in files in the directory `temp`.
-priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str, owners: std.sync.Mutex<Map<str, (u64, str)>>) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
+priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str, dirs: std.sync.Mutex<PartDirs>) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
     let rows: u64 = 0
     let gen: u64 = 0
     let bad: Option<Error> = .None
@@ -945,8 +946,7 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
                     if n == 0 { continue }
                     rows += n
                     let dir: str = if w.plan.hive {
-                        let named: str = directory_named(w.labels, part)
-                        if w.plan.by_path { claim_part_path(owners, gen, named, if part.len() > 0 { exact_text(part[part.len() - 1]) } else { .None })? } else { named }
+                        dir_for(dirs, gen, w.plan.by_path, w.labels, part)?
                     } else { "" }
                     if w.plan.text is .Some(_) {
                         if waits && at.group != exec.UNPLACED { early.add(at, move text, pool)? } else { w.put_text(dir, move text, s, pool)? }
@@ -1381,11 +1381,12 @@ priv fn check_path(path: sql.Expr, s: Statement, parts: Vec<str>) fails { exec.E
 
 /// The directory of the partition that `named` says, as Hive names it: that, or what PARTITION_PATH `said` of it.
 priv fn Copying.directory(mut w: Copying, named: str, said_path: Option<str>) -> str fails { Error } {
-    if !w.plan.by_path { return named.clone() }
+    if !w.plan.by_path { return spelled_dir(mut w.dirs, named) }
     let (out, key) = validate_part_path(named, said_path)?
-    if w.owners.lookup(out) is .Some(other) {
+    let place: str = case_key(out, w.dirs.folds)
+    if w.owners.lookup(place) is .Some(other) {
         if other != key { fail said("the partitions $other and $key are in the same directory \"${out[1..out.len()]}\"") }
-    } else { w.owners.insert(out.clone(), key) }
+    } else { w.owners.insert(move place, key) }
     out
 }
 
@@ -1431,7 +1432,8 @@ priv struct Copying {
     /// What is in them, if the statement asks for it.
     priv told: Vec<FileTold> = [],
     /// Files that were there before.
-    priv there: Map<str, bool> = Map.new(),
+    priv there: CopiedFiles = CopiedFiles {},
+    priv dirs: PartDirs = PartDirs {},
     /// For PER_THREAD_OUTPUT without FILE_SIZE_BYTES / ROW_GROUPS_PER_FILE.
     priv spread_rows: u64 = 0,
     priv spread_opened: u64 = 0,
@@ -1590,7 +1592,7 @@ priv fn Copying.spread_full(w: Copying) -> bool {
     w.spread_rows >= (w.spread_total / w.spread_goal) * (w.spread_closed + 1) + (w.spread_total % w.spread_goal) * (w.spread_closed + 1) / w.spread_goal || left_rows <= left_files * w.plan.opt.group_rows
 }
 
-priv fn Copying.is_there(w: Copying, url: str) -> bool { w.there.contains(url) }
+priv fn Copying.is_there(w: Copying, url: str) -> bool { has_file(w.there, url) }
 
 priv fn Copying.held_limit(w: Copying) -> u64 { std.num.min(SEND_BYTES, std.num.max(w.memory / 8, 1)) }
 
