@@ -24,6 +24,8 @@ for f in ('shapes', 'shop', 'reports'):
         n, q = line.strip().split(': ', 1)
         queries.append((f'{f} {n}', re.sub(r'\{([a-z])\}', lambda m: f"'{D}/{m[1]}.parquet'", q)))
 
+queries = queries[:4] + queries[4::int(os.environ.get('EVERY', 1))]
+
 class PMC(ctypes.Structure):
     _fields_ = [('cb', ctypes.c_uint32), ('faults', ctypes.c_uint32)] + [(n, ctypes.c_size_t) for n in ('peak', 'ws', 'a', 'b', 'c', 'd', 'commit', 'most')]
 def spend(args):
