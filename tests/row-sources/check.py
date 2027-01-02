@@ -882,6 +882,15 @@ def main():
             assert re.search(r"scan files\s+320\s+320\b", p_exp.stdout), (
                 f"expected 'scan files  320  320' in EXPLAIN ANALYZE:\n{p_exp.stdout}"
             )
+            assert "0 of 0 files" not in p_exp.stdout and "remote object storage" not in p_exp.stdout, (
+                f"unexpected Parquet/remote wording in row-source EXPLAIN ANALYZE:\n{p_exp.stdout}"
+            )
+            assert re.search(r"read 320 rows in \d+ batches, \d+ reads \(", p_exp.stdout), (
+                f"missing row-source batches/reads/bytes in EXPLAIN ANALYZE:\n{p_exp.stdout}"
+            )
+            assert "in library)" in p_exp.stdout, (
+                f"missing library time in row-source EXPLAIN ANALYZE:\n{p_exp.stdout}"
+            )
 
             # High-cardinality strings (> 2 MiB COPIED_TEXTS) trigger drop_outgrown mid-scan;
             # verify reused worker-local dict (offsets == NULL) AND dict_id == 0 both survive cleanly.
