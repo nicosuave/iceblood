@@ -1,0 +1,114 @@
+/// `array_contains` where rows share long lists, as they do when a window gives each row the list of its partition. Searching that for every row
+/// takes as long as the square of the partition. So a list that comes again in a batch gets a hash table of its elements.
+namespace exec
+
+/// Shorter lists are always searched, and so are those beyond [[MOST_INDEXED]], whose table would take much memory.
+priv const LEAST_INDEXED: u64 = 64
+priv const MOST_INDEXED: u64 = 1_048_576
+
+/// How many lists [[Worker.hold_rows]] remembers at a time.
+priv const LISTS_KEPT: u64 = 8
+
+struct SearchedList {
+    /// The number of its bytes in their table of strings.
+    priv id: i64,
+    /// Where the elements are in those bytes and their hashes, a power of two of each. No element is at 0. Empty until the list comes again.
+    priv places: Vec<u64> = [],
+    priv hashes: Vec<u64> = [],
+}
+
+@overflow(wrap)
+priv fn hash_number(x: i64) -> u64 {
+    let h: u64 = x.to_u64() * 0x9E37_79B9_7F4A_7C15u64
+    h ^ (h >> 32)
+}
+
+/// The hash of the element of `b` at `at`, a text or a number of one word.
+priv fn hash_element(text: bool, b: [u8], at: u64) -> u64 { if text { std.hash.xxh64(b[at + 5..at + 5 + count_at(b, at + 1)], 0) } else { hash_number(std.bytes.load_i64_le(b, at + 1)) } }
+
+/// The first place in `places` from that of `h` on where nothing is.
+priv fn free_place(places: [u64], h: u64) -> u64 requires places.len() > 0 {
+    let mask: u64 = places.len() - 1
+    let k: u64 = h & mask
+    while places[k] != 0 { k = (k + 1) & mask }
+    k
+}
+
+/// Enters all elements of `b`, each value once.
+priv fn SearchedList.index(mut l: SearchedList, parts: [tabular.Part], b: [u8]) {
+    let text: bool = parts[1].typ.is_bytes()
+    let (places, hashes): (Vec<u64>, Vec<u64>) = (Vec.filled<u64>(256, 0), Vec.filled<u64>(256, 0))
+    let (at, count): (u64, u64) = (4, 0)
+    for _ in 0..count_at(b, 0) {
+        let here: u64 = at
+        skip_part(parts, 1, b, mut at)
+        if b[here] == 0 { continue }
+        let (mask, h): (u64, u64) = (places.len() - 1, hash_element(text, b, here))
+        let k: u64 = h & mask
+        while places[k] != 0 && !(hashes[k] == h && same_bytes(b[places[k]..places[k] + at - here], b[here..at])) { k = (k + 1) & mask }
+        if places[k] != 0 { continue }
+        places[k] = here
+        hashes[k] = h
+        count += 1
+        if count * 2 < places.len() { continue }
+        let (more, its): (Vec<u64>, Vec<u64>) = (Vec.filled<u64>(places.len() * 2, 0), Vec.filled<u64>(places.len() * 2, 0))
+        for i in 0..places.len() {
+            if places[i] == 0 { continue }
+            let to: u64 = free_place(more, hashes[i])
+            more[to] = places[i]
+            its[to] = hashes[i]
+        }
+        places = move more
+        hashes = move its
+    }
+    l.places = move places
+    l.hashes = move hashes
+}
+
+/// Whether the text `s`, or else the number `x`, is among the elements of `b`, whose table this is.
+priv fn SearchedList.has(l: SearchedList, parts: [tabular.Part], b: [u8], s: [u8], x: i64) -> bool {
+    let (mask, h): (u64, u64) = (l.places.len() - 1, if parts[1].typ.is_bytes() { std.hash.xxh64(s, 0) } else { hash_number(x) })
+    let k: u64 = h & mask
+    while l.places[k] != 0 {
+        if l.hashes[k] == h && part_is(parts, 1, b, l.places[k], s, x, x >> 63) { return true }
+        k = (k + 1) & mask
+    }
+    false
+}
+
+/// Whether each row's list has its value, both from columns. Returns false, having done nothing, for other calls, and for elements that are nested,
+/// of two words, or equal without having the same bytes.
+fn Worker.hold_rows(w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, mut d: Reg, n: u64) -> bool {
+    if call.op != .Plain(.Call(.Holds)) || call.args.len() != 2 || call.shape.len() != 2 || call.shape[0].form != .List || d.wide { return false }
+    let (a, b): (view TextArg, view TextArg) = (call.args[0], call.args[1])
+    let (.Some(lists), .Some(keys)) = (a.reg, b.reg) else { return false }
+    let typ: tabular.Type = call.shape[1].typ
+    let text: bool = typ.is_bytes()
+    if call.shape[1].form != .Value || text != b.typ.is_bytes() || !text && (scan.is_long(typ) || type_of(typ) == .Some(.Double) || w.regs[keys.to_u64()].wide) { return false }
+    let (kept, next): (Vec<SearchedList>, u64) = ([], 0)
+    let none: [u8] = ""
+    let out: Vec<u8> = []
+    for i in 0..n {
+        if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+        let list: [u8] = w.arg_text(cx, names, a, i)
+        let s: [u8] = if text { w.arg_text(cx, names, b, i) } else { none }
+        let x: i64 = if text { 0 } else { w.regs[keys.to_u64()].vals[i] }
+        let size: u64 = if list.len() < 4 { 0 } else { count_at(list, 0) }
+        if size >= LEAST_INDEXED && size <= MOST_INDEXED {
+            let id: i64 = w.regs[lists.to_u64()].vals[i]
+            let g: u64 = 0
+            while g < kept.len() && kept[g].id != id { g += 1 }
+            if g < kept.len() {
+                if kept[g].places.len() == 0 { kept[g].index(call.shape, list) }
+                d.vals[i] = if kept[g].has(call.shape, list, s, x) { 1 } else { 0 }
+                continue
+            }
+            if kept.len() < LISTS_KEPT { kept.push(SearchedList { id: id }) } else {
+                kept[next % LISTS_KEPT] = SearchedList { id: id }
+                next += 1
+            }
+        }
+        d.vals[i] = if nested_call(.Holds, call.shape, list, s, x, x >> 63, mut out) is .Num(1) { 1 } else { 0 }
+    }
+    true
+}

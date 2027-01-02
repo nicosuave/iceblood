@@ -9,6 +9,8 @@ import argparse, math, subprocess, sys, tempfile
 
 import duckdb
 
+import tpch
+
 p = argparse.ArgumentParser()
 p.add_argument("iceblood")
 p.add_argument("lakes", nargs="+")
@@ -38,7 +40,7 @@ bad = runs = 0
 for lake in a.lakes:
     suite = "tpcds" if "tpcds" in lake else "tpch"
     db.execute(f"LOAD {suite}")
-    texts = [(q, sql) for q, sql in db.execute(f"SELECT query_nr, query FROM {suite}_queries() ORDER BY 1").fetchall() if not only or q in only]
+    texts = [(q, sql) for q, sql in tpch.queries(db, tpch.scale_in(lake) if suite == "tpch" else 1, suite).items() if not only or q in only]
     first = {}
     for n in range(a.rounds):
         for q, sql in texts:

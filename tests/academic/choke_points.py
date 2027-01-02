@@ -6,7 +6,12 @@ import argparse
 import os
 import pathlib
 import subprocess
+import sys
+
 import duckdb
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / "benchmark"))
+import tpch
 
 # dbgen: l_shipdate is 1 to 121 days after o_orderdate, and l_receiptdate 1 to 30 days after l_shipdate.
 IMPLIED = {
@@ -29,7 +34,7 @@ a = p.parse_args()
 con = duckdb.connect(config={"memory_limit": "8GB", "temp_directory": f"{a.folder}.tmp"})
 con.execute("install tpch")
 con.execute("load tpch")
-queries = dict(con.execute("select query_nr, query from tpch_queries()").fetchall())
+queries = tpch.queries(con, a.scale)
 
 
 def run(sql, *options):

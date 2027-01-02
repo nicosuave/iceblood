@@ -36,6 +36,8 @@ import urllib.error
 import urllib.request
 
 import duckdb
+
+import tpch
 import pyarrow.ipc
 
 import versions
@@ -155,7 +157,7 @@ def clickhouse_sql(sql):
 def mix(name):
     if name == "tpch":
         con.execute("LOAD tpch")
-        return {f"q{n:02}": q.strip().rstrip(";") for n, q in con.execute("SELECT query_nr, query FROM tpch_queries()").fetchall()}
+        return {f"q{n:02}": q.strip().rstrip(";") for n, q in tpch.queries(con, tpch.scale_in(a.lake)).items()}
     out = {n: open(f"{HERE}/../events/queries/{n}.sql").read().strip().rstrip(";") for n in SHORT}
     return {n: clickhouse_sql(q) for n, q in out.items()} if a.engine == "clickhouse" else out
 

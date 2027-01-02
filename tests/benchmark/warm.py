@@ -8,6 +8,7 @@ the third and fourth. The second still decompresses pages that iceblood then kee
 """
 import argparse, glob, json, math, os, re, subprocess, sys, tempfile
 import duckdb
+import tpch
 
 p = argparse.ArgumentParser()
 p.add_argument("suite"), p.add_argument("lake")
@@ -31,7 +32,7 @@ found = [f"SET extension_directory='{a.extensions}'"] if a.extensions else []
 con = duckdb.connect()
 if a.suite in ("tpch", "tpcds"):
     for s in found + [f"LOAD {a.suite}"]: con.execute(s)
-    queries = {f"Q{n}": q for n, q in con.execute(f"SELECT query_nr, query FROM {a.suite}_queries() ORDER BY query_nr").fetchall()}
+    queries = {f"Q{n}": q for n, q in tpch.queries(con, tpch.scale_in(a.lake) if a.suite == "tpch" else 1, a.suite).items()}
 else:
     names = [os.path.basename(f)[:-4] for f in glob.glob(f"{a.suite}/*.sql")]
     queries = {n: open(f"{a.suite}/{n}.sql").read() for n in sorted(names, key=lambda n: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)])}
