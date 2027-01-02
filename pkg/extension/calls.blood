@@ -1,0 +1,336 @@
+/// Calls to trusted local modules. The frame, vectors and input bytes share one
+/// allocation. An extension can return slices into that block or its own storage.
+namespace extension
+
+pub shareable extern service CallApi {
+    fn calloc(n: u64, size: u64) -> std.ffi.MutPtr<u8> = "calloc";
+    fn free(p: std.ffi.MutPtr<u8>) = "free";
+    fn copy_out(to: std.ffi.MutPtr<u8>, @ptr from: [u8], n: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn copy_in(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> std.ffi.Ptr<u8> = "memcpy";
+    @indirect fn invoke(callback: u64, frame: u64) -> i32;
+    @indirect fn release(callback: u64, owner: u64);
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeCall {
+    priv count: u64,
+    priv argc: u64,
+    priv args: u64,
+    priv out: u64,
+    priv state: u64,
+    priv other: u64,
+    priv user: u64,
+    priv error: u64,
+    priv release: u64 = 0,
+    priv owner: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeVector {
+    priv kind: u64,
+    priv data: u64,
+    priv valid: u64,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeString {
+    priv data: u64,
+    priv size: u64,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeWide {
+    priv lo: i64,
+    priv hi: i64,
+}
+
+priv const CALL_BYTES: u64 = 80
+priv const VECTOR_BYTES: u64 = 24
+priv const CALL_ERROR_BYTES: u64 = 512
+priv const FRAME_BYTES: u64 = CALL_BYTES + CALL_ERROR_BYTES
+priv const MAX_VALUE_BYTES: u64 = 512 * 1024 * 1024
+
+pub fn string_slot(kind: u64) -> bool { kind is 4 | 7 | 20 || kind >= NESTED }
+
+pub fn wide_slot(kind: u64) -> bool { kind is 21 | 22 | 23 || kind >> 16 == 1 }
+
+priv fn slot_bytes(kind: u64) -> u64 { if string_slot(kind) || wide_slot(kind) { 16 } else { 8 } }
+
+priv fn new_block(size: u64) -> u64 needs { CallApi } fails { Error } {
+    let p: u64 = CallApi.calloc(1, size).raw()
+    if p == 0 { fail .Message { what: "out of memory calling extension" } }
+    p
+}
+
+priv fn put_bytes(p: u64, bytes: [u8]) needs { CallApi, std.Unsafe } {
+    if bytes.len() > 0 { let _ = CallApi.copy_out(at<u8>(p), bytes, bytes.len()) }
+}
+
+priv fn get_bytes(p: u64, size: u64) -> Vec<u8> needs { CallApi, std.Unsafe } {
+    let bytes: Vec<u8> = Vec.filled<u8>(size, 0)
+    if size > 0 { let _ = CallApi.copy_in(mut bytes, std.ffi.Ptr.from_raw<u8>(p), size) }
+    bytes
+}
+
+priv fn call_error(p: u64) -> Error needs { CallApi, std.Unsafe } {
+    let n: u64 = 0
+    while n < CALL_ERROR_BYTES && at<u8>(p + n).read() != 0 { n += 1 }
+    if n == 0 { return .Message { what: "extension callback failed without a message" } }
+    .Message { what: std.text.from_utf8_lossy(get_bytes(p, n)) }
+}
+
+/// Each column starts on an eight-byte boundary, with validity following the data.
+priv fn slots_size(kind: u64, count: u64) -> u64 {
+    count * slot_bytes(kind) + (count + 7) / 8 * 8
+}
+
+priv fn vector_at(kind: u64, p: u64, count: u64) -> NativeVector {
+    NativeVector { kind, data: p, valid: p + count * slot_bytes(kind) }
+}
+
+priv fn write_argument(v: NativeVector, c: Column, mut next: u64) needs { CallApi, std.Unsafe } {
+    put_bytes(v.valid, c.valid)
+    if string_slot(c.kind) {
+        for i in 0..c.texts.len() {
+            let bytes: [u8] = c.texts[i]
+            at<NativeString>(v.data + i * 16).write(NativeString { data: next, size: bytes.len() })
+            put_bytes(next, bytes)
+            next += bytes.len()
+        }
+    } else if wide_slot(c.kind) {
+        for i in 0..c.bits.len() {
+            at<NativeWide>(v.data + i * 16).write(NativeWide { lo: c.bits[i], hi: c.high[i] })
+        }
+    } else {
+        for i in 0..c.bits.len() { at<i64>(v.data + i * 8).write(c.bits[i]) }
+    }
+}
+
+/// 10^precision once per vector. The descriptor check limits each factor to 10^19.
+priv fn decimal_limit(kind: u64) -> std.u64.Wide {
+    let precision: u64 = if kind >> 16 == 1 { (kind >> 8) & 255 } else { 0 }
+    let factor: u64 = 1
+    for _ in 0..(precision / 2) { factor *= 10 }
+    std.u64.mul_wide(factor, if precision % 2 == 0 { factor } else { factor * 10 })
+}
+
+/// Compare unsigned magnitudes, including the magnitude of the least signed HUGEINT.
+@overflow(wrap)
+priv fn fits_decimal(v: NativeWide, limit: std.u64.Wide) -> bool {
+    let (hi, lo): (u64, u64) = (v.hi.to_u64(), v.lo.to_u64())
+    if v.hi < 0 {
+        lo = ~lo + 1
+        hi = ~hi + if lo == 0 { 1 } else { 0 }
+    }
+    hi < limit.hi || hi == limit.hi && lo < limit.lo
+}
+
+/// DATE includes both infinity sentinels. TIME includes 24:00:00.
+priv fn result_word(kind: u64, bits: i64) -> i64 fails { Error } {
+    if kind == 1 && bits != 0 && bits != 1 { fail .Message { what: "extension returned an invalid BOOLEAN" } }
+    if kind == 5 && bits.to_i32().to_i64() != bits { fail .Message { what: "extension returned an out-of-range INTEGER" } }
+    if kind == 8 && (bits < -128 || bits > 127) { fail .Message { what: "extension returned an out-of-range TINYINT" } }
+    if kind == 9 && (bits < -32768 || bits > 32767) { fail .Message { what: "extension returned an out-of-range SMALLINT" } }
+    if kind == 10 && (bits < 0 || bits > 255) { fail .Message { what: "extension returned an out-of-range UTINYINT" } }
+    if kind == 11 && (bits < 0 || bits > 65535) { fail .Message { what: "extension returned an out-of-range USMALLINT" } }
+    if kind == 12 && (bits < 0 || bits > 4_294_967_295) { fail .Message { what: "extension returned an out-of-range UINTEGER" } }
+    if kind == 13 {
+        let x: f64 = std.f64.from_bits(bits.to_u64())
+        let y: f64 = x.to_f32().to_f64()
+        if y - y != 0.0 && x - x == 0.0 { fail .Message { what: "extension returned an out-of-range FLOAT" } }
+        return y.to_bits().to_i64()
+    }
+    if kind == 14 && (bits < -2_147_483_647 || bits > 2_147_483_647) { fail .Message { what: "extension returned an out-of-range DATE" } }
+    if kind == 15 && (bits < 0 || bits > 86_400_000_000) { fail .Message { what: "extension returned an out-of-range TIME" } }
+    bits
+}
+
+priv fn output_room(mut left: u64, size: u64, table: bool) fails { Error } {
+    if size > left {
+        let what: str = if table { "extension table batch exceeds memory limit" } else { "extension result batch exceeds memory limit" }
+        fail .Message { what: move what }
+    }
+    left -= size
+}
+
+/// Account for every output, including unprojected columns, before copying any
+/// payload. A string in Column.texts has three words in addition to its bytes.
+priv fn vector_room(v: NativeVector, count: u64, mut left: u64, table: bool) needs { std.Unsafe } fails { Error } {
+    let strings: bool = string_slot(v.kind)
+    let width: u64 = if strings { 24 } else { slot_bytes(v.kind) }
+    output_room(mut left, count * (width + 1), table)?
+    if !strings { return }
+    for i in 0..count {
+        if at<u8>(v.valid + i).read() != 1 { continue }
+        let s: NativeString = at<NativeString>(v.data + i * 16).read()
+        if s.size > MAX_VALUE_BYTES {
+            if table { fail .Message { what: "extension table batch exceeds memory limit" } }
+            if s.size > std.i64.MAX.to_u64() || s.data == 0 || s.data > std.u64.MAX - s.size { fail .Message { what: "invalid extension result string" } }
+            fail .Message { what: "extension result string exceeds 512 MiB" }
+        }
+        output_room(mut left, s.size, table)?
+    }
+}
+
+priv fn reserve_batch(room: BatchRoom, bytes: u64) fails { Error } {
+    if room.shared is .Some(shared) {
+        let ok: bool = shared.with_mutex(|mut left: u64| -> bool {
+            if bytes > left { return false }
+            left -= bytes
+            true
+        })
+        if !ok { fail .Message { what: "extension result batch exceeds memory limit" } }
+    }
+}
+
+priv fn read_result(v: NativeVector, count: u64) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+    let out = Column { kind: v.kind, valid: get_bytes(v.valid, count) }
+    let strings: bool = string_slot(v.kind)
+    let wide: bool = wide_slot(v.kind)
+    let limit: std.u64.Wide = decimal_limit(v.kind)
+    if strings { out.texts = Vec.with_capacity(count) } else { out.bits = Vec.with_capacity(count) }
+    if wide { out.high = Vec.with_capacity(count) }
+    for i in 0..count {
+        let valid: u8 = out.valid[i]
+        if valid > 1 { fail .Message { what: "invalid extension result validity byte" } }
+        if strings {
+            if valid == 0 { out.texts.push([]); continue }
+            let s: NativeString = at<NativeString>(v.data + i * 16).read()
+            if v.kind == 20 && s.size != 16 { fail .Message { what: "extension returned an invalid UUID" } }
+            if s.size > std.i64.MAX.to_u64() || s.size > 0 && s.data == 0 || s.data > std.u64.MAX - s.size {
+                fail .Message { what: "invalid extension result string" }
+            }
+            if s.size > MAX_VALUE_BYTES { fail .Message { what: "extension result string exceeds 512 MiB" } }
+            let bytes: Vec<u8> = get_bytes(s.data, s.size)
+            if v.kind == 4 && !std.bytes.is_valid_utf8(bytes) { fail .Message { what: "extension returned invalid UTF-8 for VARCHAR" } }
+            out.texts.push(move bytes)
+        } else if wide {
+            let w: NativeWide = if valid == 0 { NativeWide { lo: 0, hi: 0 } } else { at<NativeWide>(v.data + i * 16).read() }
+            if v.kind >= 0x10000 && !fits_decimal(w, limit) { fail .Message { what: "extension returned an out-of-range DECIMAL" } }
+            out.bits.push(w.lo)
+            out.high.push(w.hi)
+        } else {
+            let bits: i64 = if valid == 0 { 0 } else { at<i64>(v.data + i * 8).read() }
+            out.bits.push(if valid == 0 { 0 } else { result_word(v.kind, bits)? })
+        }
+    }
+    out
+}
+
+priv fn check_arguments(f: NativeFunction, args: Vec<Column>, count: u64) needs { std.Unsafe } fails { Error } {
+    if args.len() != f.argc { fail .Message { what: "extension argument count mismatch" } }
+    for i in 0..args.len() {
+        let kind: u64 = at<u64>(f.args + 8 * i).read()
+        let n: u64 = if string_slot(kind) { args[i].texts.len() } else { args[i].bits.len() }
+        if args[i].kind != kind || args[i].valid.len() != count || n != count || wide_slot(kind) && args[i].high.len() != count {
+            fail .Message { what: "extension argument type or length mismatch" }
+        }
+        if kind == 20 {
+            for j in 0..count {
+                if args[i].valid[j] != 0 && args[i].texts[j].len() != 16 { fail .Message { what: "invalid extension UUID argument" } }
+            }
+        }
+    }
+}
+
+/// Only scalar and finalize have an output. The others return an empty column.
+priv fn invoke(f: NativeFunction, callback: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: Option<view BatchRoom>) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+    let output: bool = room is .Some(_)
+    let head: u64 = FRAME_BYTES
+    let data: u64 = head + (args.len() + (if output { 1 } else { 0 })) * VECTOR_BYTES
+    let payload: u64 = data + (if output { slots_size(f.result, count) } else { 0 })
+    let bytes: u64 = 0
+    for c in args {
+        payload += slots_size(c.kind, count)
+        for s in c.texts { bytes += s.len() }
+    }
+    let p: u64 = new_block(payload + bytes)?
+    defer CallApi.free(at<u8>(p))
+    let vectors: u64 = p + head
+    let cursor: u64 = p + data
+    let next: u64 = p + payload
+    for i in 0..args.len() {
+        let v: NativeVector = vector_at(args[i].kind, cursor, count)
+        at<NativeVector>(vectors + i * VECTOR_BYTES).write(v)
+        write_argument(v, args[i], mut next)
+        cursor += slots_size(v.kind, count)
+    }
+    let result: u64 = if output { vectors + args.len() * VECTOR_BYTES } else { 0 }
+    let out: NativeVector = vector_at(f.result, cursor, count)
+    if output { at<NativeVector>(result).write(out) }
+    let frame = NativeCall {
+        count, argc: args.len(), args: if args.len() == 0 { 0 } else { vectors },
+        out: result, state, other, user: f.user, error: p + CALL_BYTES,
+    }
+    at<NativeCall>(p).write(frame)
+    let status: i32 = CallApi.invoke(callback, p)
+    let done: NativeCall = at<NativeCall>(p).read()
+    defer { if done.release != 0 { CallApi.release(done.release, done.owner) } }
+    if status != 1 { fail call_error(frame.error) }
+    let .Some(budget) = room else { return Column { kind: f.result } }
+    let returned: NativeVector = at<NativeVector>(result).read()
+    if done.out != result || returned.kind != out.kind || returned.data != out.data || returned.valid != out.valid {
+        fail .Message { what: "extension replaced its output vector" }
+    }
+    let left: u64 = budget.most
+    output_room(mut left, FRAME_BYTES + VECTOR_BYTES + slots_size(out.kind, count), false)?
+    vector_room(out, count, mut left, false)?
+    reserve_batch(budget, budget.most - left)?
+    read_result(out, count)?
+}
+
+priv fn raw_scalar(address: u64, args: Vec<Column>, count: u64, room: BatchRoom) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+    let f: NativeFunction = at<NativeFunction>(address).read()
+    if f.scalar == 0 { fail .Message { what: "missing scalar callback" } }
+    check_arguments(f, args, count)?
+    invoke(f, f.scalar, 0, 0, args, count, .Some(room))?
+}
+
+/// A failed batch can leave no memory for cleanup. Reserve the destroy frame
+/// with the state. Its size is a multiple of 16, preserving state alignment.
+priv fn start_state(f: NativeFunction, args: Vec<Column>, count: u64) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+    let prefix: u64 = if f.destroy == 0 { 0 } else { FRAME_BYTES }
+    let p: u64 = new_block(prefix + f.state_size)?
+    errdefer CallApi.free(at<u8>(p))
+    let state: u64 = p + prefix
+    let _ = invoke(f, f.init, state, 0, args, count, .None)?
+    state
+}
+
+priv fn destroy_state(f: NativeFunction, state: u64) needs { CallApi, std.Unsafe } {
+    if f.destroy == 0 { CallApi.free(at<u8>(state)); return }
+    let p: u64 = state - FRAME_BYTES
+    defer CallApi.free(at<u8>(p))
+    at<NativeCall>(p).write(NativeCall {
+        count: 0, argc: 0, args: 0, out: 0, state, other: 0, user: f.user, error: p + CALL_BYTES,
+    })
+    // Destruction cannot report a second error, but may still return an owner.
+    let _ = CallApi.invoke(f.destroy, p)
+    let done: NativeCall = at<NativeCall>(p).read()
+    if done.release != 0 { CallApi.release(done.release, done.owner) }
+}
+
+priv fn raw_start(address: u64) -> u64 needs { CallApi, std.Unsafe } fails { Error } {
+    start_state(at<NativeFunction>(address).read(), [], 0)?
+}
+
+priv fn raw_update(address: u64, state: u64, args: Vec<Column>, count: u64) needs { CallApi, std.Unsafe } fails { Error } {
+    let f: NativeFunction = at<NativeFunction>(address).read()
+    check_arguments(f, args, count)?
+    let _ = invoke(f, f.update, state, 0, args, count, .None)?
+}
+
+priv fn raw_combine(address: u64, state: u64, other: u64) needs { CallApi, std.Unsafe } fails { Error } {
+    let f: NativeFunction = at<NativeFunction>(address).read()
+    let _ = invoke(f, f.combine, state, other, [], 0, .None)?
+}
+
+priv fn raw_finish(address: u64, state: u64, room: BatchRoom) -> Column needs { CallApi, std.Unsafe } fails { Error } {
+    let f: NativeFunction = at<NativeFunction>(address).read()
+    invoke(f, f.finalize, state, 0, [], 1, .Some(room))?
+}
+
+priv fn raw_destroy(address: u64, state: u64) needs { CallApi, std.Unsafe } {
+    if state == 0 { return }
+    destroy_state(at<NativeFunction>(address).read(), state)
+}

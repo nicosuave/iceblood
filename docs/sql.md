@@ -71,7 +71,7 @@ EXECUTE recent(region := 'eu');
 | `default_order` | `ASC` | `ASC` or `DESC`, for `ORDER BY` keys that name no direction |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `immediate_transaction_mode` | `false` | With `true`, `BEGIN` fixes the snapshots of all tables in the current schema. Otherwise a transaction fixes each table's when it first reads it |
-| `preserve_insertion_order` | `true` | Whether `INSERT ... SELECT`, `CREATE TABLE AS`, and `COPY` to Parquet, CSV or JSON without `ORDER BY` [keep the order of their source](tables.md#order-of-rows). `false` writes rows in the order in which threads finish them. Also whether `LIMIT`, `OFFSET` and windows without `ORDER BY` go by [table order](queries.md#ordering-limits-and-samples): with `false` they take rows as the scan delivers them |
+| `preserve_insertion_order` | `true` | Whether `INSERT ... SELECT`, `CREATE TABLE AS`, and `COPY` to Parquet, CSV, JSON or Arrow without `ORDER BY` [keep the order of their source](tables.md#order-of-rows). `false` writes rows in the order in which threads finish them. Also whether `LIMIT`, `OFFSET` and windows without `ORDER BY` go by [table order](queries.md#ordering-limits-and-samples): with `false` they take rows as the scan delivers them |
 | `max_execution_time` | `0` | Milliseconds after which a statement is stopped with an error, including the time to plan it. `0` is no limit. A commit that has been sent is not stopped |
 | `pivot_limit` | `100000` | A `PIVOT` has to make fewer columns than this |
 | `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, a language such as `de`, or several with dots between |
@@ -296,7 +296,7 @@ What a DuckDB user may notice. See [Functions](functions.md#intentional-differen
 ### From Iceberg and Parquet
 
 - **`CREATE TYPE`**: Lasts for the session. A column of an `ENUM` type keeps the names itself.
-- **`HUGEINT` in files**: `COPY` writes `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
+- **`HUGEINT` in files**: `COPY` writes `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE` to Parquet. Values with more than 38 digits raise an error.
 - **Lists of old Parquet writers**: If the repeated group of a `LIST` has no annotation and a single field, which repeats too, the elements are structs with a list in them, as the format's rules and PyArrow have it. DuckDB leaves the struct out.
 - **Errors in pruned rows**: Files, row groups, and rows that a filter, a top-N query, `MIN`, or `MAX` rules out are not evaluated, so an expression that would fail for them raises no error.
 - **`MERGE`**: Raises an error if several source rows match one target row. DuckDB takes one of them.

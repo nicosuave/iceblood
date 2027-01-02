@@ -24,6 +24,7 @@ priv enum Draft {
     One
     Table(u64)
     Scan(ScanDraft)
+    Extension(exec.ExtensionScan)
     Remote(exec.RemoteSource)
     Upload(exec.UploadSource)
     /// The rows of each of `parts`, all of which have the columns `ids`.
@@ -633,6 +634,7 @@ priv fn source_of(r: Runner, p: Pipe, out: f64 = 0.0, move rel: Option<scan.Rela
     match p.source {
         .One | .Union { .. } => .One,
         .Table(t) => .Table { table: t },
+        .Extension(x) => .Extension(x.clone()),
         .Missed { table, notes, .. } => .Missed { table: table, notes: notes },
         .Remote(rem) => .Remote(rem.clone()),
         .Upload(up) => .Upload(up.clone()),
@@ -1160,11 +1162,18 @@ priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
         .Sort { .. } => few_in_line(mut r, move lower_sort(mut r, p, ks, pool)?),
         .Rows { ids, rows } => table_pipe(literal_rows(mut r, ids, rows, pool)?),
         .Held { .. } => lower_held(mut r, p),
+        .Extension(x) => Pipe { source: .Extension(x.clone()), steps: [] },
         .Join { .. } => lower_join(mut r, p, pool)?,
         .Recurse { base, step, ids, step_ids, cycle } => table_pipe(recurse(mut r, base, step, ids, step_ids, cycle, pool)?),
         .Cut { .. } => lower_cut(mut r, p, ks, pool)?,
         .Window { .. } => lower_window(mut r, p, ks, pool)?,
         .Match { .. } => lower_match(mut r, p, ks, pool)?,
+        .Apply { input, scan, on, keep } => {
+            let mine: Vec<u64> = input.outputs()
+            let out: Pipe = lower(mut r, input, [k.clone() for k in ks if mine.contains(k.id)], pool)?
+            out.steps.push(.Apply { scan: scan.clone(), on: on.clone(), keep: keep })
+            out
+        }
         .Unnest { input, lists, ids, place, keep } => {
             let mine: Vec<u64> = input.outputs()
             let out: Pipe = lower(mut r, input, [k.clone() for k in ks if mine.contains(k.id)], pool)?
@@ -1405,9 +1414,12 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
     if limit is .None { if in_file_order(mut r, from, ids, keys, .None, offset, pool)? is .Some(t) { return table_pipe(t) } }
     if limit is .Some(n) && (keys.len() == 0 || line is .Some(_)) && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, keys, n, offset, pool)?) }
+    if limit is .Some(n) && keys.len() == 0 && from.source is .Union { parts, .. } && (applies(from) || parts.any(reads_cursor)) {
+        return table_pipe(limited_cursors(mut r, from, ids, n, offset, pool)?)
+    }
     // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
     let many: bool = limit is .Some(n) && keys.len() > 0 && line is .None && too_many_first(r, input, keys[0].id, std.u64.saturating_add(n, offset))
-    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_) | .Remote(_) | .Upload(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
+    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_) | .Extension(_) | .Remote(_) | .Upload(_) || applies(from)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
     let first: Option<exec.SortKey> = if keys.len() > 0 { .Some(keys[0].clone()) } else { .None }
     // The table lacks rows that others may want, so it isn't kept for them.
     let t: u64 = if many && at_hand(mut r, from, ids) is .None {
@@ -1418,6 +1430,29 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     let sorted: u64 = exec.sort(mut r.ctx, t, keys, limit, offset, .Some(pool.halted()))?
     noted(mut r, "sort by ${std.text.join(["#${k.id}" for k in keys], ", ")}", begin, r.ctx.rows(sorted), [], pool)
     table_pipe(sorted)
+}
+
+priv fn reads_cursor(p: Pipe) -> bool { p.source is .Extension(_) || applies(p) }
+
+/// A plain LIMIT over a UNION ALL shares one budget among all branches. Opening
+/// later cursors once that budget is exhausted could even make the query fail.
+priv fn limited_cursors(mut r: Runner, p: Pipe, ids: Vec<u64>, limit: u64, offset: u64, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let parts: Vec<Pipe> = branches_of(p)
+    let goal: u64 = std.u64.saturating_add(limit, offset)
+    let first: exec.Finish = .Top { ids: ids.clone(), keys: [], limit: goal, offset: 0 }
+    let t: u64 = finish(mut r, by_itself(parts[0]), first, pool)?
+    for i in 1..parts.len() {
+        let rows: u64 = r.ctx.rows(t)
+        if rows >= goal { break }
+        let rest: exec.Finish = .Top { ids: ids.clone(), keys: [], limit: goal - rows, offset: 0 }
+        let u: u64 = finish(mut r, by_itself(parts[i]), rest, pool)?
+        t = exec.set_op(mut r.ctx, .UnionAll, t, u)?
+    }
+    if offset == 0 { return t }
+    r.ctx.write_nests(t)?
+    exec.sort(mut r.ctx, t, [], .Some(limit), offset, .Some(pool.halted()))?
 }
 
 @cold
@@ -1697,6 +1732,7 @@ priv fn called_right(mut r: Runner, w: Unended, t: u64) -> u64 {
 priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: bool, pool: objstore.Pool, changed: bool = false, beside: bool = false, best: Option<exec.BestGroups> = .None, pieces: bool = false, unread: Vec<u64> = []) -> Grouping
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    if agg.aggs.any(|a: exec.Agg| -> bool { a.kind is .Extension(_) }) { return .Done(extension_groups(mut r, input, agg, ks, pool)?) }
     if counted_exactly(mut r, input, agg, pool)? is .Some(exact) { return plan_groups(mut r, input, exact, ks, leading, pool, true)? }
     if r.opt.takes(.EarlyGroups) && !leading { if grouped_each(mut r, input, agg, pool)? is .Some(p) { return .Done(store(mut r, p, Plan.Aggregate { input: input.clone(), agg: agg.clone() }.outputs(), pool)?) } }
     if r.opt.takes(.TextIndex) { if known_totals(mut r, input, agg, pool)? is .Some(t) { return .Done(t) } }
@@ -1722,7 +1758,7 @@ priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
         }
     }
     if r.opt.takes(.IdKeys) && !leading && !changed && ks.len() == 0 {
-        if joined_ids_as_keys(mut r, input, agg) is .Some(q) {
+        if joined_ids_as_keys(mut r, input, agg) is .Some(q) && !draws_in(q) {
             let tried: Result<Grouping, exec.Error> = try { grouped_by_ids(mut r, q, best, pool, pieces)? }
             match move tried {
                 .Ok(g) => { return move g }
@@ -1744,7 +1780,7 @@ priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
     if r.opt.takes(.IdKeys) && !leading && !changed && ks.len() == 0 && !(beside && quiet_guess(mut r, .Aggregate { input: input.clone(), agg: agg.clone() }) <= MANY_GROUPS) {
         // Several texts a row cost more to number than they do as integers. All groups' texts would cost more to make than that saves.
         let few: Vec<u64> = if agg.keys.len() < 2 { [] } else if best is .Some(_) { [id for (id, _) in agg.keys] } else { unread }
-        if ids_as_keys(mut r, input, agg, few) is .Some(q) {
+        if ids_as_keys(mut r, input, agg, few) is .Some(q) && !draws_in(q) {
             let tried: Result<Grouping, exec.Error> = try { grouped_by_ids(mut r, q, best, pool, pieces)? }
             match move tried {
                 .Ok(g) => { return move g }
@@ -2017,7 +2053,7 @@ priv fn looks_back(c: exec.WindowCall) -> bool {
 priv fn can_stream_full(p: Pipe, plan: Plan) -> bool {
     match p.source {
         .Scan(_) | .Table(_) | .One | .Remote(_) | .Upload(_) => {}
-        .Union { .. } | .Missed { .. } => return false,
+        .Extension(_) | .Union { .. } | .Missed { .. } => return false,
     }
     if draws_in(plan) { return false }
     for s in p.steps {
@@ -2059,7 +2095,7 @@ priv fn key_parts(e: exec.Ex) -> Vec<exec.Ex> {
     if !splits_same(t) { return [e.clone()] }
     let zero: exec.Ex = if t.is_bytes() { exec.Ex { typ: t, ..exec.Ex.text("") } } else { exec.Ex { op: .Const, typ: t } }
     let (x, y): (exec.Ex, exec.Ex) = (e.args[0].clone(), e.args[1].clone())
-    let (a, b): (exec.Ex, exec.Ex) = (exec.Ex { op: .Coalesce, typ: t, args: when_missing([x.clone(), zero.clone()]) }, exec.Ex { op: .Coalesce, typ: t, args: when_missing([y.clone(), zero]) })
+    let (a, b): (exec.Ex, exec.Ex) = (exec.Ex { op: .Coalesce, typ: t, args: [x.clone(), zero.clone()] }, exec.Ex { op: .Coalesce, typ: t, args: [y.clone(), zero] })
     [exec.Ex.eq(a, b), exec.Ex.eq(is_null(x), is_null(y))]
 }
 
@@ -2069,7 +2105,7 @@ priv const SORTED_BUILD: u64 = 65_536
 /// Collects maximal non-trivial subexpressions of `e` that depend solely on build columns `ids`.
 priv fn collect_build_subs(e: exec.Ex, ids: Vec<u64>, mut out: Vec<exec.Ex>) {
     if e.op is .Col | .Const | .Null | .Param | .MapList | .FoldList | .Let | .Pack | .Arg { return }
-    if e.column_list().len() > 0 && e.within(ids) && !e.draws() && !has_any_param(e) {
+    if e.column_list().len() > 0 && e.within(ids) && !e.draws() && !can_fail(e) && !has_any_param(e) {
         if !out.contains(e) { out.push(e.clone()) }
         return
     }
