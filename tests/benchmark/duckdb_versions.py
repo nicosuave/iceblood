@@ -14,6 +14,7 @@ import sys
 
 import duckdb
 
+import tpch
 import versions as labels
 
 RUN = """
@@ -51,7 +52,7 @@ con = duckdb.connect()
 if a.extensions:
     con.execute(f"SET extension_directory='{a.extensions}'")
 con.execute(f"LOAD {a.suite}")
-queries = [(n, q) for n, q in con.execute(f"SELECT query_nr, query FROM {a.suite}_queries() ORDER BY 1").fetchall() if not a.queries or str(n) in a.queries.split(",")]
+queries = [(n, q) for n, q in tpch.queries(con, tpch.scale_in(a.lake) if a.suite == "tpch" else 1, a.suite).items() if not a.queries or str(n) in a.queries.split(",")]
 versions = dict(x.split("=", 1) for x in a.versions)
 given = json.dumps({"threads": a.threads, "memory": a.memory, "lake": os.path.abspath(a.lake), "queries": queries})
 got = {v: {} for v in versions}

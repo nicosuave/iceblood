@@ -36,6 +36,8 @@ import versions
 
 import duckdb
 
+import tpch
+
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("suite")
 ap.add_argument("lake")
@@ -86,7 +88,7 @@ if a.suite in ("tpch", "tpcds"):
     if a.extensions:
         con.execute(f"SET extension_directory='{a.extensions}'")
     con.execute(f"LOAD {a.suite}")
-    queries = {f"Q{n}": q for n, q in con.execute(f"SELECT query_nr, query FROM {a.suite}_queries() ORDER BY query_nr").fetchall()}
+    queries = {f"Q{n}": q for n, q in tpch.queries(con, tpch.scale_in(a.lake) if a.suite == "tpch" else 1, a.suite).items()}
     con.close()
 else:
     found = [os.path.basename(f)[:-4] for f in glob.glob(os.path.join(a.suite, "*.sql"))]

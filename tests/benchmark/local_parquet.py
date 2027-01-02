@@ -53,6 +53,7 @@ sys.path.append(sys.path.pop(0))  # concurrent.py in this directory would hide t
 
 import duckdb
 
+import tpch
 import versions
 
 HOST = """
@@ -189,7 +190,7 @@ def reference():
         texts = [(int(f[1:-4]), {k: text(f, "duckdb" if k == "iceblood" else k) for k in KINDS}) for f in files]
     else:
         ref.execute(f"LOAD '{a.extension}'" if a.extension else f"LOAD {a.suite}")
-        rows = ref.execute(f"SELECT query_nr, query FROM {a.suite}_queries() ORDER BY 1").fetchall()
+        rows = tpch.queries(ref, tpch.scale_of(ref) if a.suite == "tpch" else 1, a.suite).items()
         texts = [(n, dict.fromkeys(KINDS, q.strip().rstrip(";"))) for n, q in rows]
     wanted = set(a.queries.split(",")) if a.queries else None
     texts = [(n, q) for n, q in texts if not wanted or str(n) in wanted]

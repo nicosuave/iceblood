@@ -34,7 +34,7 @@ iceblood --mode trash --repeat 5 --cold --file q.sql             # time a query 
 ## Output and exit codes
 
 - **Standard output**: Results in the format of `--mode`, by default CSV with a header line. The interactive shell defaults to `duckbox`.
-- **Standard error**: Errors, a `time_us=` line with the time of the run in microseconds, and the output of `--stats` and `--profile`.
+- **Standard error**: Errors, a `time_us=` line with the time of the run in microseconds, from planning to the last byte of output (repeated runs format their rows and drop them), and the output of `--stats` and `--profile`.
 - **Errors**: Start with the line and column of the statement text, such as `1:8: there is no column nope`. Statements before the failed one have taken effect, and those after it don't run. To make several changes atomic, use a [transaction](tables.md#transactions).
 
 | Exit code | Meaning |

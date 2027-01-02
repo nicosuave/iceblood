@@ -86,23 +86,28 @@ for n,rows,waits,DELAY in ('one',1000,1,.15),('few',5000,1,.15),('many',60000,3,
 DELAY=.15
 a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,1)
 _,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),2)
-# With no data cache a second probe must fetch its own files, but even speculative
-# read-ahead must leave the reused build alone. The uncached pair is the control.
+# The data cache is too small for either table's file, so a second probe must fetch its own, but even speculative read-ahead must
+# leave the reused build alone, whose few rows fit. Without the join cache, and without any cache, the build is read again.
 def join_reads():
-    # Small files would be held in full by the separate footer cache.
-    table("dim", 1, 80000)
-    table("fact", 1, 400000)
-    first = "select sum(o.a),max(c.b) from fact o join dim c on o.a % 80000 = c.a where c.b <> 'q' and o.a >= 0"
+    def texts(name, rows):
+        t = mk(name, pa.table({'a': pa.array([0], pa.int64()), 'b': ['']}).slice(0, 0))
+        # Texts that don't compress, and a few that the filter takes.
+        t.append(pa.table({'a': pa.array(range(rows), pa.int64()), 'b': ['few' if i % 1000 == 7 else os.urandom(24).hex() for i in range(rows)]})); pin(t)
+    texts("dim", 200000); texts("fact", 200000)
+    first = "select sum(o.a),max(o.b),count(c.b) from fact o join dim c on o.a % 200000 = c.a where c.b = 'few' and o.a >= 0"
     both = first + "; " + first.replace(">= 0", ">= 1000")
-    def reads(sql, *opts):
-        rows, _, paths = run(sql, "--cache-memory", "0", *opts)
+    def reads(sql, memory, *opts):
+        rows, _, paths = run(sql, "--cache-memory", memory, *opts)
         return rows, sum("/dim/data/" in p for p in paths), sum("/fact/data/" in p for p in paths)
-    _, builds, probes = reads(first)
-    rows, warm, again = reads(both)
-    reference, cold, _ = reads(both, "--without", "join-cache")
-    check("cached join answers", rows, reference)
-    check("remote build was read once", builds > 0 and warm == builds and cold > warm, True)
-    check("second probe read its own files", again > probes, True)
+    _, builds, probes = reads(first, "2")
+    rows, warm, again = reads(both, "2")
+    reference, cold, _ = reads(both, "2", "--without", "join-cache")
+    _, one, _ = reads(first, "0")
+    bare, two, _ = reads(both, "0")
+    check("cached join answers", rows, reference); check("join answers without caches", bare, reference)
+    check("remote build was read once", builds > 0 and warm == builds and cold > warm or (builds, warm, cold), True)
+    check("second probe read its own files", again > probes or (again, probes), True)
+    check("without a cache the build is read again", two > one or (one, two), True)
 join_reads()
 # Concurrent scans of large tables: after the footers, column requests of every table are sent before any of them is answered.
 import numpy as np

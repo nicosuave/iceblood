@@ -29,6 +29,7 @@ import urllib.request
 
 import duckdb
 
+import tpch
 import versions
 
 TABLES = ["lineitem", "orders", "customer", "part", "partsupp", "supplier", "nation", "region"]
@@ -99,7 +100,7 @@ def load(con):
 
 ref = duckdb.connect(a.reference, read_only=True)
 load(ref)
-queries = dict(ref.execute("SELECT query_nr, query FROM tpch_queries()").fetchall())
+queries = tpch.queries(ref, tpch.scale_of(ref))
 queries = {n: q.strip().rstrip(";") for n, q in queries.items()}
 answers = {n: [[plain(v) for v in r] for r in ref.execute(q).fetchall()] for n, q in queries.items()}
 ref.close()

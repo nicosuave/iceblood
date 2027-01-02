@@ -26,6 +26,7 @@ import urllib.request
 
 import duckdb
 
+import tpch
 import versions
 
 ROUNDS, WHICH, SPECS = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
@@ -99,7 +100,7 @@ if EXT:
     con.execute(f"SET extension_directory='{EXT}'")
 suite = "tpch" if "tpch" in LAKE else "tpcds"
 con.execute(f"LOAD {suite}")
-queries = {n: q.strip().rstrip(";") for n, q in con.execute(f"SELECT query_nr, query FROM {suite}_queries()").fetchall()}
+queries = {n: q.strip().rstrip(";") for n, q in tpch.queries(con, tpch.scale_in(LAKE) if suite == "tpch" else 1, suite).items()}
 chosen = sorted(queries) if WHICH == "all" else [int(n) for n in WHICH.split(",")]
 engines = {("duck" if s == "duck" else s.split("=")[0]): ("duck" if s == "duck" else os.path.realpath(s.split("=", 1)[1])) for s in SPECS}
 mid = {e: {} for e in engines}
