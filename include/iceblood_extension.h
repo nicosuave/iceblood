@@ -241,12 +241,25 @@ struct ArrowArray {
 #define IB_RS_COL_STRING      4
 #define IB_RS_COL_DICT_STRING 5
 
+/* Struct versioning:
+   The host allocates ib_rs_host, ib_rs_estimate, ib_rs_read_req,
+   ib_rs_scan_request, ib_rs_scan_reply and ib_rs_batch, and fills each
+   struct's leading `size` field with its own sizeof(...). A library MUST read
+   or write a field only when `size` covers it (size >= offsetof(T, f) + sizeof(f)).
+   For arrays of structs (`filters`, `values`, `cols`), the host supplies the
+   element stride (`filter_size`, `value_size`, `col_size`); libraries MUST
+   step through those arrays by the supplied stride and access only fields
+   within that element size.
+   A library MUST answer IB_RS_FILTER_REFUSED for any filter op or value kind
+   it does not recognize. */
+
 typedef struct {
     ib_string key;
     ib_string value;
 } ib_rs_option;
 
 typedef struct {
+    uint64_t size; /* sizeof(ib_rs_host) */
     uint32_t max_workers;
     uint32_t reserved;
     uint64_t batch_rows;
@@ -254,6 +267,8 @@ typedef struct {
 } ib_rs_host;
 
 typedef struct {
+    uint64_t size;  /* sizeof(ib_rs_estimate) */
+    uint64_t flags; /* 0 for now */
     uint8_t has_rows;
     uint8_t reserved[7];
     uint64_t estimated_rows;
@@ -261,6 +276,7 @@ typedef struct {
 } ib_rs_estimate;
 
 typedef struct {
+    uint64_t size; /* sizeof(ib_rs_read_req) */
     uint64_t id;
     uint32_t kind; /* IB_RS_READ_* */
     uint32_t reserved;
@@ -282,10 +298,13 @@ typedef struct {
     uint32_t op;     /* IB_RS_OP_* */
     uint32_t column; /* 0-based index into describe() schema */
     uint64_t value_count;
+    uint64_t value_size; /* sizeof(ib_rs_filter_value); libraries must step values by this stride */
     const ib_rs_filter_value *values;
 } ib_rs_filter_spec;
 
 typedef struct {
+    uint64_t size;  /* sizeof(ib_rs_scan_request) */
+    uint64_t flags; /* 0 for now */
     uint32_t max_workers;
     uint8_t has_limit;
     uint8_t want_flat;
@@ -295,10 +314,12 @@ typedef struct {
     uint64_t column_count;
     const uint32_t *columns; /* 0-based indices into describe() schema */
     uint64_t filter_count;
+    uint64_t filter_size; /* sizeof(ib_rs_filter_spec); libraries must step filters by this stride */
     const ib_rs_filter_spec *filters;
 } ib_rs_scan_request;
 
 typedef struct {
+    uint64_t size; /* sizeof(ib_rs_scan_reply) */
     /* May only be set to 1 when req->has_limit == 1 AND every offered filter
        is marked IB_RS_FILTER_EXACT. */
     uint8_t limit_applied;
@@ -339,8 +360,10 @@ typedef struct {
 } ib_rs_batch_col;
 
 typedef struct {
+    uint64_t size;      /* sizeof(ib_rs_batch) */
     uint64_t n_rows;
     uint64_t col_count; /* Number of projected columns; cols has col_count zeroed entries. */
+    uint64_t col_size;  /* sizeof(ib_rs_batch_col); libraries must step cols by this stride */
     ib_rs_batch_col *cols;
     uint64_t bytes;     /* Optional byte estimate; 0 lets the host estimate from copied buffers. */
     /* Optional release hook for flat column buffers in this batch. If non-NULL, the host

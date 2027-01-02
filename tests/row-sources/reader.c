@@ -5,10 +5,26 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define IB_HAS(ptr, T, field) \
+    ((ptr) != NULL && (ptr)->size >= offsetof(T, field) + sizeof(((const T *)0)->field))
+#define IB_ELEM_HAS(elem_size, T, field) \
+    ((elem_size) >= offsetof(T, field) + sizeof(((const T *)0)->field))
+
+_Static_assert(sizeof(ib_rs_host) == 32, "ib_rs_host size");
+_Static_assert(sizeof(ib_rs_estimate) == 40, "ib_rs_estimate size");
+_Static_assert(sizeof(ib_rs_read_req) == 56, "ib_rs_read_req size");
+_Static_assert(sizeof(ib_rs_filter_value) == 48, "ib_rs_filter_value size");
+_Static_assert(sizeof(ib_rs_filter_spec) == 32, "ib_rs_filter_spec size");
+_Static_assert(sizeof(ib_rs_scan_request) == 80, "ib_rs_scan_request size");
+_Static_assert(sizeof(ib_rs_scan_reply) == 24, "ib_rs_scan_reply size");
+_Static_assert(sizeof(ib_rs_batch) == 64, "ib_rs_batch size");
+_Static_assert(sizeof(ib_rs_batch_col) == 248, "ib_rs_batch_col size");
 
 /* ---- RSF1 type tags ---- */
 enum {
@@ -723,8 +739,16 @@ static int eval_one_filter_row(const rsf_col_def *cd, const rsf_col_view *cv, ui
     }
 }
 
-static int filter_supported(const rsf_col_def *cd, const ib_rs_filter_spec *fs) {
+static int filter_supported(const rsf_col_def *cd, const ib_rs_filter_spec *fs, uint64_t fsize) {
+    if (!IB_ELEM_HAS(fsize, ib_rs_filter_spec, values)) return 0;
+    if (fs->op < IB_RS_OP_EQ || fs->op > IB_RS_OP_SUBSTRING) return 0;
     if (fs->op == IB_RS_OP_IS_NULL || fs->op == IB_RS_OP_IS_NOT_NULL) return 1;
+    if (fs->value_count == 0 || !fs->values || !IB_ELEM_HAS(fs->value_size, ib_rs_filter_value, bytes)) return 0;
+    for (uint64_t k = 0; k < fs->value_count; k++) {
+        const ib_rs_filter_value *fv =
+            (const ib_rs_filter_value *)((const uint8_t *)fs->values + (size_t)k * (size_t)fs->value_size);
+        if (fv->kind < IB_RS_VAL_BOOL || fv->kind > IB_RS_VAL_BYTES) return 0;
+    }
     switch (cd->tag) {
     case T_BOOL: case T_INT8: case T_INT16: case T_INT32: case T_INT64:
     case T_UINT8: case T_UINT16: case T_UINT32:
@@ -733,7 +757,7 @@ static int filter_supported(const rsf_col_def *cd, const ib_rs_filter_spec *fs) 
     case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS:
     case T_DECIMAL128:
     case T_UTF8: case T_BINARY: case T_DICT_UTF8:
-        return fs->value_count > 0;
+        return 1;
     default:
         return 0;
     }
@@ -1451,7 +1475,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
     j->hdr.ext = ext;
     atomic_init(&j->hdr.closed, 0);
     pthread_mutex_init(&j->mu, NULL);
-    j->max_workers = host ? host->max_workers : 1u;
+    j->max_workers = IB_HAS(host, ib_rs_host, max_workers) ? host->max_workers : 1u;
     j->url_count = url_count;
     j->urls = (char **)calloc((size_t)url_count, sizeof(char *));
     j->file_sizes = (uint64_t *)calloc((size_t)url_count, sizeof(uint64_t));
@@ -1559,10 +1583,10 @@ static int32_t cb_describe(void *job, struct ArrowSchema *schema_out,
     schema_out->children = p->children_arr;
 
     if (est_out) {
-        memset(est_out, 0, sizeof(*est_out));
-        est_out->has_rows = 1;
-        est_out->estimated_rows = j->total_rows;
-        est_out->estimated_bytes = j->total_bytes;
+        if (IB_HAS(est_out, ib_rs_estimate, flags)) est_out->flags = 0;
+        if (IB_HAS(est_out, ib_rs_estimate, has_rows)) est_out->has_rows = 1;
+        if (IB_HAS(est_out, ib_rs_estimate, estimated_rows)) est_out->estimated_rows = j->total_rows;
+        if (IB_HAS(est_out, ib_rs_estimate, estimated_bytes)) est_out->estimated_bytes = j->total_bytes;
     }
     return 1;
 }
@@ -1596,31 +1620,36 @@ static int32_t cb_scan(void *table_job, const ib_rs_scan_request *req,
     atomic_init(&s->hdr.closed, 0);
     s->parent = parent;
     pthread_mutex_init(&s->mu, NULL);
-    s->max_workers = req->max_workers > 0 ? req->max_workers : 1u;
-    s->n_proj = req->column_count;
+    s->max_workers = (IB_HAS(req, ib_rs_scan_request, max_workers) && req->max_workers > 0) ? req->max_workers : 1u;
+    s->n_proj = IB_HAS(req, ib_rs_scan_request, columns) ? req->column_count : 0;
     if (s->n_proj > 0) {
         s->proj = (uint32_t *)malloc((size_t)s->n_proj * sizeof(uint32_t));
         memcpy(s->proj, req->columns, (size_t)s->n_proj * sizeof(uint32_t));
     }
 
     int all_exact = 1;
-    s->n_filters = req->filter_count;
+    uint64_t fcount = IB_HAS(req, ib_rs_scan_request, filters) ? req->filter_count : 0;
+    uint64_t fsize = IB_HAS(req, ib_rs_scan_request, filter_size) ? req->filter_size : 0;
+    uint8_t *fstatus = IB_HAS(reply, ib_rs_scan_reply, filter_status) ? reply->filter_status : NULL;
+    s->n_filters = fcount;
     if (s->n_filters > 0) {
         s->filters = (rsf_filter *)calloc((size_t)s->n_filters, sizeof(rsf_filter));
     }
-    for (uint64_t i = 0; i < req->filter_count; i++) {
-        const ib_rs_filter_spec *fs = &req->filters[i];
+    for (uint64_t i = 0; i < fcount; i++) {
+        const ib_rs_filter_spec *fs =
+            (const ib_rs_filter_spec *)((const uint8_t *)req->filters + (size_t)i * (size_t)fsize);
         int ok = (parent->fmode != FMODE_REFUSE) &&
+                 IB_ELEM_HAS(fsize, ib_rs_filter_spec, values) &&
                  (fs->column < parent->num_cols) &&
-                 filter_supported(&parent->cols[fs->column], fs);
+                 filter_supported(&parent->cols[fs->column], fs, fsize);
         if (!ok) {
-            reply->filter_status[i] = IB_RS_FILTER_REFUSED;
+            if (fstatus) fstatus[i] = IB_RS_FILTER_REFUSED;
             all_exact = 0;
         } else if (parent->fmode == FMODE_MAY_KEEP) {
-            reply->filter_status[i] = IB_RS_FILTER_MAY_KEEP_MORE;
+            if (fstatus) fstatus[i] = IB_RS_FILTER_MAY_KEEP_MORE;
             all_exact = 0;
         } else {
-            reply->filter_status[i] = IB_RS_FILTER_EXACT;
+            if (fstatus) fstatus[i] = IB_RS_FILTER_EXACT;
         }
         if (ok) {
             s->filters[i].op = fs->op;
@@ -1629,30 +1658,34 @@ static int32_t cb_scan(void *table_job, const ib_rs_scan_request *req,
             if (fs->value_count > 0) {
                 s->filters[i].vals = (rsf_fval *)calloc((size_t)fs->value_count, sizeof(rsf_fval));
                 for (uint64_t k = 0; k < fs->value_count; k++) {
-                    s->filters[i].vals[k].kind = fs->values[k].kind;
-                    s->filters[i].vals[k].scale = fs->values[k].scale;
-                    s->filters[i].vals[k].i64 = fs->values[k].i64;
-                    s->filters[i].vals[k].u64 = fs->values[k].u64;
-                    s->filters[i].vals[k].f64 = fs->values[k].f64;
-                    if (fs->values[k].kind == IB_RS_VAL_BYTES && fs->values[k].bytes.size > 0) {
-                        s->filters[i].vals[k].bytes = (uint8_t *)malloc((size_t)fs->values[k].bytes.size);
-                        memcpy(s->filters[i].vals[k].bytes, fs->values[k].bytes.data, (size_t)fs->values[k].bytes.size);
-                        s->filters[i].vals[k].bytes_len = fs->values[k].bytes.size;
+                    const ib_rs_filter_value *fv =
+                        (const ib_rs_filter_value *)((const uint8_t *)fs->values + (size_t)k * (size_t)fs->value_size);
+                    s->filters[i].vals[k].kind = fv->kind;
+                    s->filters[i].vals[k].scale = fv->scale;
+                    s->filters[i].vals[k].i64 = fv->i64;
+                    s->filters[i].vals[k].u64 = fv->u64;
+                    s->filters[i].vals[k].f64 = fv->f64;
+                    if (fv->kind == IB_RS_VAL_BYTES && fv->bytes.size > 0) {
+                        s->filters[i].vals[k].bytes = (uint8_t *)malloc((size_t)fv->bytes.size);
+                        memcpy(s->filters[i].vals[k].bytes, fv->bytes.data, (size_t)fv->bytes.size);
+                        s->filters[i].vals[k].bytes_len = fv->bytes.size;
                     }
                 }
             }
         }
     }
     s->exact_filters = (parent->fmode == FMODE_EXACT);
+    uint8_t req_has_limit = IB_HAS(req, ib_rs_scan_request, has_limit) ? req->has_limit : 0;
+    uint64_t req_limit = IB_HAS(req, ib_rs_scan_request, limit) ? req->limit : 0;
     if (parent->bad == BAD_LIMIT) {
-        if (req->filter_count > 0) reply->filter_status[0] = IB_RS_FILTER_REFUSED;
-        reply->limit_applied = 1; /* intentionally violates contract */
-    } else if (req->has_limit && all_exact) {
-        reply->limit_applied = 1;
+        if (fcount > 0 && fstatus) fstatus[0] = IB_RS_FILTER_REFUSED;
+        if (IB_HAS(reply, ib_rs_scan_reply, limit_applied)) reply->limit_applied = 1; /* intentionally violates contract */
+    } else if (req_has_limit && all_exact) {
+        if (IB_HAS(reply, ib_rs_scan_reply, limit_applied)) reply->limit_applied = 1;
         s->has_limit = 1;
-        s->limit = req->limit;
+        s->limit = req_limit;
     } else {
-        reply->limit_applied = 0;
+        if (IB_HAS(reply, ib_rs_scan_reply, limit_applied)) reply->limit_applied = 0;
     }
 
     s->next_req_id = 1;
@@ -1886,6 +1919,13 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
         else if (parent->mode == MODE_MIXED) want_flat = (bnum % 2 == 1);
     }
 
+    if (!IB_HAS(batch, ib_rs_batch, owner) || !IB_ELEM_HAS(batch->col_size, ib_rs_batch_col, arrow)) {
+        free(temp_sel);
+        if (free_rg_on_release) free(rg_buf);
+        set_err(error, "rsf: ib_rs_batch or ib_rs_batch_col too small");
+        return IB_RS_STEP_ERROR;
+    }
+
     rsf_batch_owner *bo = (rsf_batch_owner *)calloc(1, sizeof(*bo));
     bo->ext = s->hdr.ext;
     bo->rg_buf = free_rg_on_release ? rg_buf : NULL;
@@ -1897,7 +1937,9 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
     batch->release = rsf_release_batch;
     batch->owner = bo;
 
+    uint64_t col_stride = batch->col_size;
     for (uint64_t i = 0; i < s->n_proj; i++) {
+        ib_rs_batch_col *dst_col = (ib_rs_batch_col *)((uint8_t *)batch->cols + (size_t)i * (size_t)col_stride);
         uint32_t col_idx = s->proj[i];
         const rsf_col_def *cd = &parent->cols[col_idx];
         rsf_col_view cv;
@@ -1918,7 +1960,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
                 for (uint32_t k = 0; k < n_sel; k++) temp_sel[k] = slice_start + k;
                 sel = temp_sel;
             }
-            if (!build_flat_col(cd, &cv, n_rows, sel, slice_start, n_sel, all_rows, dict_id, col_bad, bo, &batch->cols[i])) {
+            if (!build_flat_col(cd, &cv, n_rows, sel, slice_start, n_sel, all_rows, dict_id, col_bad, bo, dst_col)) {
                 free(temp_sel);
                 set_err(error, "rsf: failed to build flat column");
                 return IB_RS_STEP_ERROR;
@@ -1929,7 +1971,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
                 for (uint32_t k = 0; k < n_sel; k++) temp_sel[k] = slice_start + k;
                 sel = temp_sel;
             }
-            if (!build_arrow_col(s->hdr.ext, cd, &cv, n_rows, sel, n_sel, col_bad, &batch->cols[i])) {
+            if (!build_arrow_col(s->hdr.ext, cd, &cv, n_rows, sel, n_sel, col_bad, dst_col)) {
                 free(temp_sel);
                 set_err(error, "rsf: failed to build arrow column");
                 return IB_RS_STEP_ERROR;
@@ -1958,9 +2000,14 @@ static int32_t cb_next_read(void *job, ib_rs_read_req *req_out, char *error) {
             pthread_mutex_unlock(&j->mu);
             return 0;
         }
-        *req_out = j->pending_req;
+        if (IB_HAS(req_out, ib_rs_read_req, id)) req_out->id = j->pending_req.id;
+        if (IB_HAS(req_out, ib_rs_read_req, kind)) req_out->kind = j->pending_req.kind;
+        if (IB_HAS(req_out, ib_rs_read_req, reserved)) req_out->reserved = 0;
+        if (IB_HAS(req_out, ib_rs_read_req, url)) req_out->url = j->pending_req.url;
+        if (IB_HAS(req_out, ib_rs_read_req, offset)) req_out->offset = j->pending_req.offset;
+        if (IB_HAS(req_out, ib_rs_read_req, length)) req_out->length = j->pending_req.length;
         j->has_pending_req = 0;
-        j->inflight_id = req_out->id;
+        j->inflight_id = j->pending_req.id;
         pthread_mutex_unlock(&j->mu);
         return 1;
     }
@@ -1981,13 +2028,15 @@ static int32_t cb_next_read(void *job, ib_rs_read_req *req_out, char *error) {
             s->inflight_count++;
             const rsf_group_def *gd = &parent->groups[g];
             const char *u = parent->urls[gd->file_idx];
-            req_out->id = rid;
-            req_out->kind = IB_RS_READ_RANGE;
-            req_out->reserved = 0;
-            req_out->url.data = u;
-            req_out->url.size = strlen(u);
-            req_out->offset = gd->offset;
-            req_out->length = gd->length;
+            if (IB_HAS(req_out, ib_rs_read_req, id)) req_out->id = rid;
+            if (IB_HAS(req_out, ib_rs_read_req, kind)) req_out->kind = IB_RS_READ_RANGE;
+            if (IB_HAS(req_out, ib_rs_read_req, reserved)) req_out->reserved = 0;
+            if (IB_HAS(req_out, ib_rs_read_req, url)) {
+                req_out->url.data = u;
+                req_out->url.size = strlen(u);
+            }
+            if (IB_HAS(req_out, ib_rs_read_req, offset)) req_out->offset = gd->offset;
+            if (IB_HAS(req_out, ib_rs_read_req, length)) req_out->length = gd->length;
             pthread_mutex_unlock(&s->mu);
             return 1;
         }
