@@ -82,7 +82,11 @@ LIMIT 10;
 - Corpus statistics (document frequency and average document length) are computed over the entire table regardless of other filters.
 - Non-matching rows score `0`; `NULL` values return `NULL`.
 - Without an index, `bm25` scans the full text column. With a text index, it reads only the index plus any data files not yet covered by the index.
-- **Top-k pruning**: `ORDER BY score DESC LIMIT k` runs block-max MAXSCORE on a text index, then materializes only the selected rows. Data files not yet covered are scored by reading them. All kinds of deletes are supported; equality deletes add a scan of their key columns. Filters that read the text column fall back to scoring every matching row.
+- **Top-k pruning**: `ORDER BY score DESC LIMIT k` runs block-max MAXSCORE on a text index, then materializes only the selected rows. The score may also be a sum of `bm25` over several indexed columns, each times a constant above 0. Data files not yet covered are scored by reading them. All kinds of deletes are supported; equality deletes add a scan of their key columns.
+  - **Filters**: `hasToken`, `hasAllTokens` and `hasAnyTokens` on the ranked columns, also with `AND`, `OR` and `NOT`, are part of the search in the index. Other filters either run first, so that the index ranks only the rows they leave, or drop rows from a larger choice, whichever should read less. Filters on a text go first only if an index finds their rows, as for `hasPhrase` and most `LIKE` patterns.
+  - **What scores every matching row instead**: rankings of joined or grouped rows, `LIMIT` plus `OFFSET` above 10,000, scores with a negative or variable factor or with other terms, filters on the ranked text that no index answers (such as most regular expressions), and texts that repeat so often that more than 1 in 40 rows score as well as the last one wanted, where `ORDER BY` has more keys or the score has several words.
+  - **Too few matches**: If fewer rows than the limit have one of the words, rows that score 0 fill it up, which takes a scan. `WHERE hasAnyTokens(body, 'disk failure')` spares that; `WHERE score > 0` doesn't.
+  - **What is read**: The lists of rows and counts of each word are read whole from every index part that has the word. Pruning saves computation, not requests. Lists that were read stay in memory, checked and ready, for later queries of the same process.
 
 ### Ranking over several columns
 
@@ -95,7 +99,7 @@ SELECT id, bm25f([title, body], 'disk failure', [3, 1], 'english') AS score FROM
 
 - **Weights**: One constant per column, above 0; the default is 1 each. A weight multiplies the term frequencies and the length of its column.
 - **Statistics**: As in Lucene's `CombinedFieldQuery`, term frequencies and lengths are weighted sums over the columns. The document frequency of a term and the number of documents are those of the column with the highest value.
-- **Compared with a sum**: `3 * bm25(title, q) + bm25(body, q)` also works, but saturates each column separately, so one term in both columns can outweigh two different terms, and a term that is common in `body` counts as rare in `title`.
+- **Compared with a sum**: `3 * bm25(title, q) + bm25(body, q)` is pruned too, but saturates each column separately, so one term in both columns can outweigh two different terms, and a term that is common in `body` counts as rare in `title`.
 - **NULL**: A `NULL` column counts as empty; the score is `NULL` if all columns are.
 - **Indexes**: If each column has a text index with the same stemmer, `ORDER BY score DESC LIMIT k` reads the indexes and the selected rows only. Block-max pruning bounds a term's score over all columns together, more loosely than `bm25` does for one: on 2 million rows and 4 cores, 57 to 63 ms for a rare term and 114 ms for `the quick`, against 38 ms with `bm25`.
 
