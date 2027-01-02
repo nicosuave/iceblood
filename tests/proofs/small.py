@@ -1048,7 +1048,7 @@ def eager(n):
         'first_groups': {'MORE_VALUES': 0.0}, 'some_groups': {'MANY_ROWS': 0.0, 'WORTH_CHOOSING': 0.0, 'FIRST_ROWS': 2.0 * n - 1.0, 'SMALL_SIDES': MANY}, 'first_joined': {'LEAST_SAVED': 0, 'ROOM': 0.0, 'SPARE_KEYS': n},
         'joined_totals': {'TOTAL_ROWS': 0.0}, 'made_texts': {'PAIR_ROWS': 0.0}, 'groups_fused': {'WORTH_FUSING': MANY}, 'set_keys': {'LEADS_BY': 0.0}, 'united_keys': {'FEW_KEYS': MANY},
         'early': {'MANY_EARLY': MANY, 'FEW_LATE': MANY, 'FEWER_ROWS': 0.0}, 'leaders': {'LEADER_ROWS': 0.0, 'LIGHT_LEADERS': 0.0, 'LIGHT_ROWS': 0.0, 'SAMPLED_ROWS': 1, 'WORTH_SAMPLING': 0.0},
-        'readers_first': {'FEW_FIRST': MANY}, 'late_extremes': {'HEAVY_TEXT': 0.0}, 'counted_quantiles': {'COUNTED_ROWS': 0.0}, 'one_scan': {'KEYS_IN_ALL_PAGES': MANY, 'KEPT_FOR_ONE': 0.0},
+        'readers_first': {'FEW_FIRST': MANY}, 'late_extremes': {'HEAVY_TEXT': 0.0}, 'counted_quantiles': {'COUNTED_ROWS': 0.0}, 'one_scan': {'KEYS_IN_ALL_PAGES': MANY, 'KEPT_FOR_ONE': 0.0, 'KEYS_FOR_ONE': MANY},
         'together': {'MUCH_SMALLER': MANY, 'LEAST_WAIT': MANY, 'MANY_GROUPS': 0.0, 'QUICK_TABLE': 0.0 if n == 1 else MANY}, 'twins': {'FEW': MANY}, 'matched': {'WORTH_MATCHING': 0.0, 'FEW_MATCHES': MANY},
         'pairs_first': {'MANY_SETS': 0.0, 'MANY_SETS_BESIDE': 0.0}, 'late_texts': {'MANY_COMPARED': 0.0, 'NEARLY_UNIQUE': 0.0}, 'id_texts': {'MANY_SHORT': 0.0, 'MANY_IDS': 0.0, 'PLAIN_IDS': 0.0},
         'joined_winners': {'DECODED': '1.0e-18'}, 'best': {'LEAST_LEFT': 0.0}, 'text_ends': {'WORTH_CUTTING': MANY}, 'tally': {'TALLY_ROWS': 1}, 'few_rows': {'FEWEST_TOGETHER': 1},

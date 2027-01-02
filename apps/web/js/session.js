@@ -80,14 +80,15 @@ export class Session {
   attend(say, lanes = 1) {
     const host = this.#host
     host.say = say
-    const { __stack_pointer: stack, __blood_rt_tls: thread } = this.#exports
-    if (!host.suspends || !stack || !thread) lanes = 1
+    const { __stack_pointer: stack, __blood_rt_tls: thread, __blood_wasm_latch: latch } = this.#exports
+    if (!host.suspends || !stack || !thread || !latch) lanes = 1
     this.#lanes = Array.from({ length: lanes }, () => ({ handle: 0n, fiber: null, version: -1, busy: 0, last: Promise.resolve() }))
     this.#lanes[0].handle = this.#handle
     this.#lanes[0].fiber = host.main
     if (lanes > 1) {
       host.stack = stack
       host.thread = thread.value
+      host.latch = latch.value
       host.main.top = host.main.sp = stack.value
       this.#exports.web_number(this.#handle, 1, lanes)
       this.#note()

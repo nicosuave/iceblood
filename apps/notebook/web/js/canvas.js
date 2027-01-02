@@ -6,8 +6,9 @@ const MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", mono
 const FACES = { 0: [400, SANS], 1: [500, SANS], 2: [600, SANS], 3: [700, SANS], 4: [400, MONO], 5: [300, SANS], 6: [400, MONO] }
 const NONE = 0xffffffff
 const [QUAD, TRIANGLE, STROKE, ICON, RUN] = [80, 64, 64, 48, 64]
+const POINT = 64 // the unit of font sizes is a 64th of it
 export function checkLayout(api) {
-  for (const [i, size] of [QUAD, TRIANGLE, STROKE, ICON, RUN, 32, 64].entries()) {
+  for (const [i, size] of [QUAD, TRIANGLE, STROKE, ICON, RUN, 32, 64, POINT].entries()) {
     if (api.notebook_stride(i) !== size) throw new Error(`incompatible Blood UI layout at plane ${i}`)
   }
 }
@@ -217,7 +218,7 @@ export class Canvas {
       if (align & 64) clipTo(u32(p + 16))
       else clipBox(p + 16)
       const [x, y, w, h] = four(p)
-      ctx.font = font(d.getUint8(p + 42), d.getUint16(p + 40, true) / 16)
+      ctx.font = font(d.getUint8(p + 42), d.getUint16(p + 40, true) / POINT)
       ctx.textBaseline = 'alphabetic'
       ctx.textAlign = ['left', 'center', 'right'][align & 3] ?? 'left'
       ctx.fillStyle = `rgba(${d.getUint8(p + 44)},${d.getUint8(p + 45)},${d.getUint8(p + 46)},${d.getUint8(p + 47) / 255})`
@@ -228,7 +229,7 @@ export class Canvas {
     const icon = (p) => {
       clipBox(p + 16)
       const [x, y, w, h] = four(p)
-      ctx.font = `${d.getUint16(p + 40, true) / 16}px ${SANS}`
+      ctx.font = `${d.getUint16(p + 40, true) / POINT}px ${SANS}`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
       ctx.fillText(text(p), x + w / 2, y + h / 2)
@@ -288,6 +289,7 @@ export class Canvas {
         return 1n
       },
       blood_ui_measure_text: (_host, at, n, size, face) => this.measure(decoder.decode(new Uint8Array(this.memory(), at, n)), Number(face), size),
+      blood_ui_field_offsets: no, // the package then places the caret with blood_ui_measure_text
       blood_ui_font_metrics: (_host, size, face, at, n) => {
         if (n < 4) return 0n
         this.probe.font = font(Number(face), size)

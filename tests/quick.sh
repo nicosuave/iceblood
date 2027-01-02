@@ -74,6 +74,7 @@ ducklake/writes.py 1 25
 ducklake/writes.py 3 25 --mixed
 ducklake/writers.py 1 10
 ducklake/transactions.py
+ducklake/races.py
 mcp/pipe.py 1 8 2
 pgwire/run.py
 pgwire/differential.py
@@ -114,6 +115,7 @@ sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
 sql-compare/edge_shapes.py 1 3000
 sql-compare/window_keys.py 1 100
+sql-compare/wanted_partitions.py 1 40
 sql-compare/stacked_windows.py 1 40
 sql-compare/laid_windows.py 1 40
 sql-compare/split_windows.py 1 8
@@ -229,6 +231,7 @@ sql-compare/best_groups.py 1 100
 sql-compare/heavy_keys.py 1 12 2200000
 sql-compare/heavy_buckets.py 1 12 2200000
 sql-compare/complete_groups.py 1 100
+sql-compare/nested_complete.py 1 60
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
 sql-compare/shared_groups.py 1 12
@@ -348,6 +351,7 @@ writes/renames.py 1 6
 writes/stopped_drops.py 2
 writes/partition_paths.py --rounds 60
 writes/writes_within.py 1 60
+range-joins/wide_limits.py 3 40
 writes/triggers_random.py 1 20
 writes/union_order.py 8 150
 remote/dead_files.py --rows 300000

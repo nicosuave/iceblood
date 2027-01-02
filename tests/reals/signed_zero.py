@@ -219,6 +219,14 @@ def check_formats_roundtrip(program, root, db):
          [["neg", "-0.0", "2"]]),
         ("SELECT count(*), count(DISTINCT d), count(DISTINCT f) FROM ice_z WHERE d = 0.0",
          [["5", "1", "1"]]),
+        # Both zeros join each other, so a filter that tells them apart holds for one side only.
+        ("SELECT a.id, b.id FROM ice_z a JOIN ice_z b ON a.d = b.d WHERE signbit(a.d) AND a.id = 1 ORDER BY ALL",
+         [["1", "1"], ["1", "2"], ["1", "3"], ["1", "4"], ["1", "5"]]),
+        ("SELECT a.id, b.id FROM ice_z a JOIN ice_z b ON a.f = b.f WHERE 1 / a.f < 0 AND NOT signbit(b.f) ORDER BY ALL",
+         [["1", "3"], ["1", "4"], ["1", "5"], ["2", "3"], ["2", "4"], ["2", "5"]]),
+        ("SELECT a.id, b.id FROM ice_z a LEFT JOIN ice_z b ON a.d = b.d AND b.tag = 'pos' WHERE a.d::VARCHAR = '-0.0' ORDER BY ALL",
+         [["1", "3"], ["1", "4"], ["2", "3"], ["2", "4"], ["5", "3"], ["5", "4"]]),
+        ("SELECT a.id, b.id FROM ice_z a JOIN ice_z b ON a.d = b.d WHERE a.d < 0.0 ORDER BY ALL", [["8", "8"]]),
     ]
     for q, want in ice_checks:
         for extra in (("--workers", "1"), ("--workers", "4")):

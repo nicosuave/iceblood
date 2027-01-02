@@ -15,6 +15,9 @@ priv struct Pipe {
     priv own: bool = false,
     /// Whether this is that run. See [[exec.Pipeline.last]].
     priv last: bool = false,
+    /// Outer grouping levels fused per row group via complete-group completion.
+    priv nested: Vec<exec.NestedLevel> = [],
+    priv nested_key: Option<u64> = .None,
 }
 
 priv enum Draft {
@@ -94,6 +97,8 @@ pub struct Runner {
     priv unseen: Vec<u64> = [],
     /// Tables over which it is decided how a chain of windows runs. See [[narrow_windows]].
     priv settled: Vec<u64> = [],
+    /// First call ids of windows already checked or reduced by [[wanted_partitions]].
+    priv tried_wanted: Vec<u64> = [],
     /// How many tables there were before the turns of the recursion that runs now. The next turn reads those again.
     priv before_turns: u64 = 0,
     /// Whether shared queries that haven't run have tables in them, see [[put_tables]].
@@ -461,7 +466,7 @@ priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: ob
     let rel: Option<scan.Relation> = if p.source is .Scan(d) { .Some(relation(r, d)) } else { .None }
     if !r.begun && r.ahead.len() > 0 { hold_reads(mut r, [p.clone()], pool) }
     let sets: Vec<scan.Members> = p.source.swap_members([])
-    let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(mut r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone(), best: if p.best.len() > 0 { .Some(p.best[0].clone()) } else { .None }, unread: r.unread_now.clone(), given: if end is .Aggregate { .. } || splits_rows(end) { rows_given(mut r, p).to_u64() } else { 0 }, group_out: if n == std.u64.MAX { group_out.clone() } else { .None }, last: p.last }
+    let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(mut r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone(), best: if p.best.len() > 0 { .Some(p.best[0].clone()) } else { .None }, unread: r.unread_now.clone(), given: if end is .Aggregate { .. } || splits_rows(end) { rows_given(mut r, p).to_u64() } else { 0 }, group_out: if n == std.u64.MAX { group_out.clone() } else { .None }, nested: if n == std.u64.MAX { p.nested.clone() } else { [] }, nested_key: if n == std.u64.MAX { p.nested_key } else { .None }, last: p.last }
     let _ = whole.source.swap_members(move sets)
     pool.trace.end(choosing)
     let tried: Result<exec.Ran, exec.Error> = try exec.run(mut r.ctx, mut whole, pool, r.opt, out)
@@ -935,7 +940,9 @@ priv fn keeping(agg: AggInfo, all: Vec<exec.Ex>) -> AggInfo {
         let left: bool = e.args[0].op == .Col
         let c: view exec.Ex = if left { e.args[0] } else { e.args[1] }
         let v: view exec.Ex = if left { e.args[1] } else { e.args[0] }
-        if c.op != .Col || v.op != .Const || c.typ != v.typ || c.typ is .Double | .Text || c.typ.is_bytes() || is_wide(v) { continue }
+        if c.op != .Col || v.op != .Const || !same_keep_type(c.typ, v.typ) || c.typ is .Double | .Single | .Text | .Whole(.U64) | .Vast || c.typ.is_bytes() || is_wide(v) { continue }
+        let wide_c: bool = c.typ == .Whole(.I128) || can_be_wide(c.typ)
+        if wide_c && (v.v == std.i64.MIN || v.v >= std.i64.MAX - 1) { continue }
         for i in 0..out.aggs.len() {
             if out.aggs[i].id != c.v.to_u64() { continue }
             let (lo, hi): (i64, i64) = out.aggs[i].keep ?? (std.i64.MIN, std.i64.MAX)
@@ -1156,14 +1163,7 @@ priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
         .Join { .. } => lower_join(mut r, p, pool)?,
         .Recurse { base, step, ids, step_ids, cycle } => table_pipe(recurse(mut r, base, step, ids, step_ids, cycle, pool)?),
         .Cut { .. } => lower_cut(mut r, p, ks, pool)?,
-        .Window { input, calls } => {
-            // Those run windows that others read, by the same names.
-            let asked: Option<(u64, Vec<u64>)> = std.mem.replace<Option<(u64, Vec<u64>)>>(mut r.asked, .None)
-            if distinct_totals(mut r, p, ks, pool)? is .Some(q) { q.clone() } else if narrow_windows(mut r, p, ks, pool)? is .Some(q) { q.clone() } else {
-                r.asked = move asked
-                windowed(mut r, input, ks, calls, .None, pool)?
-            }
-        }
+        .Window { .. } => lower_window(mut r, p, ks, pool)?,
         .Match { .. } => lower_match(mut r, p, ks, pool)?,
         .Unnest { input, lists, ids, place, keep } => {
             let mine: Vec<u64> = input.outputs()
@@ -1181,6 +1181,20 @@ priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
 
 // The larger of its cases are functions of their own: a chain of queries that each wait for the next has a frame of
 // it for each, which has room for all that is in it.
+
+@cold
+priv fn lower_window(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Window { input, calls } = p else { return Pipe { source: .One, steps: [] } }
+    if wanted_window(mut r, p, ks, pool)? is .Some(q) { return move q }
+    // Those run windows that others read, by the same names.
+    let asked: Option<(u64, Vec<u64>)> = std.mem.replace<Option<(u64, Vec<u64>)>>(mut r.asked, .None)
+    if distinct_totals(mut r, p, ks, pool)? is .Some(q) { return move q }
+    if narrow_windows(mut r, p, ks, pool)? is .Some(q) { return move q }
+    r.asked = move asked
+    windowed(mut r, input, ks, calls, .None, pool)?
+}
 
 @cold
 priv fn lower_join(mut r: Runner, p: Plan, pool: objstore.Pool) -> Pipe
@@ -1340,6 +1354,7 @@ priv fn lower_filter(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let .Filter { input, all } = p else { return Pipe { source: .One, steps: [] } }
+    if wanted_filter(mut r, input, all, ks, pool)? is .Some(out) { return move out }
     if input is .Window { input: below, calls } && r.opt.takes(.Ranks) {
         let (rows, ranks, named) = unnamed(below, calls)
         let near: Vec<Keys> = if named.len() > 0 { keys_through(r, ks, [id for (id, _) in named], [e.clone() for (_, e) in named]) } else { ks.clone() }
@@ -1614,6 +1629,9 @@ priv fn groups_pipe(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
         .Later { table, sums } => Pipe { source: .Table(table), steps: [.Compute { items: sums.items.clone() }] },
         // The first groups of another grouping are none of this one's.
         .Go { input: below, agg: rest, changed, sums } => {
+            if sums is .None && best is .None && leading is .None && r.opt.takes(.CompleteGroups) {
+                if nested_complete(mut r, below, rest, ks, pieces, pool)? is .Some(p) { return move p }
+            }
             let g: Unended = last_step(mut r, below, rest, ks, if changed { .None } else { leading }, .None, pool, true)?
             // Which groups are best may depend on a sum.
             if best is .Some(b) && sums is .None { g.from.best = [b.clone()] }
@@ -1836,12 +1854,13 @@ priv fn only_groups(p: Plan) -> bool {
 priv fn windowed(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.WindowCall>, most: Option<u64>, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    if wanted_windowed(mut r, input, ks, calls, most, pool)? is .Some(out) { return move out }
     let asked: Option<(u64, Vec<u64>)> = std.mem.replace<Option<(u64, Vec<u64>)>>(mut r.asked, .None)
     if most is .None && with_totals(mut r, input, calls, pool)? is .Some(p) { return lower(mut r, p, ks, pool)? }
     // Rows that can be read again needn't be stored to be joined with their totals.
     let totals: bool = most is .None && are_totals(r, ks, calls)
     let again: bool = totals && is_near_scan(input)
-    if again && totals_joined(mut r, input, calls, pool)? is .Some(p) { return lower(mut r, p, ks, pool)? }
+    if again && totals_joined(mut r, input, calls, pool, ks)? is .Some(p) { return lower(mut r, p, ks, pool)? }
     if most is .None { if lined_rows(mut r, input, window_keys_over(input, ks, calls), calls, pool)? is .Some((t, free)) {
         let out: Pipe = with_windows(mut r, t, free, pool)?
         // Who copies all columns finds the places too, though nobody looks at them.

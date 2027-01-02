@@ -432,6 +432,13 @@ def run():
         st_bd, _, bd_body = put_part(srv.port, tx, "bad_d64", 0, bad_d64)
         check("non-midnight Date64 refused 400", st_bd == 400, (st_bd, bd_body))
 
+        # pyarrow leaves '' in the field of a null struct, which is no JSON.
+        typed = pa.struct([json_field])
+        st_nt, _, b_nt = put_part(srv.port, tx, "null_typed", 0, ipc_bytes(pa.table({"s": pa.array([None, {"j": "{}"}], typed)})))
+        check("JSON inside of a null struct isn't checked", st_nt == 200, (st_nt, b_nt))
+        st_bt, _, b_bt = put_part(srv.port, tx, "bad_typed", 0, ipc_bytes(pa.table({"s": pa.array([None, {"j": ""}], typed)})))
+        check("bad JSON in a struct that is there refused 400", st_bt == 400, (st_bt, b_bt))
+
         f16_bytes = ipc_bytes(pa.table({"x": pa.array([1.0], type=pa.float16())}))
         st_f16, _, b_f16 = put_part(srv.port, tx, "unsup1", 0, f16_bytes)
         check("Float16 refused with 501 0A000 naming Float16",

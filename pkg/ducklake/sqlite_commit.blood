@@ -64,6 +64,15 @@ priv fn is_unreserved(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { Bad } 
     true
 }
 
+/// Whether somebody has the lock on `PENDING_BYTE`, which a writer keeps from before its first change of the file until its last. Readers have it for a
+/// moment only. Where the system can't tell, nobody has it.
+priv fn is_being_written(path: str) -> bool needs { std.sys.Fs } {
+    let Ok(fd) = try std.sys.Fs.open(path, .Read) else { return false }
+    let tested: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .RangeTestExclusive { start: PENDING_BYTE, len: 1 })
+    std.sys.Fs.close_quiet(move fd)
+    tested is .Err(e) && e.kind is .WouldBlock | .Denied
+}
+
 /// Takes the lock on `RESERVED_BYTE`, unless somebody else has it or a journal is there. Whoever finds both takes the journal for that of a
 /// writer that lives, and reads the file as it is. So as in SQLite, this first locks the file as a reader: nobody can begin to change it
 /// then, and without a journal it is whole.
@@ -303,17 +312,22 @@ priv fn replace(l: Locked, move bytes: Vec<u8>, pool: objstore.Pool) needs { std
     // SQLite keeps nothing in the page that has the locks.
     if bytes.len() > PENDING_BYTE { fail unsupported("an SQLite catalog of more than 1 GB") }
     if !l.alone { be_alone(l, pool)? }
+    rewrite(l, move bytes)?
+}
+
+/// As [[replace]], for a file that nobody else reads or writes until `l` is closed.
+priv fn rewrite(l: Locked, move bytes: Vec<u8>) needs { std.sys.Fs, objstore.Host } fails { Bad } {
     absorb_log(l)?
     let old: Vec<u8> = std.sys.Fs.read(l.path) catch { _ => fail local_error(l.path) }
     // Whether it has a write-ahead log stays as it was.
-    for i in 18..20u64 { bytes[i] = old[i] }
+    if old.len() >= HEAD_BYTES { for i in 18..20u64 { bytes[i] = old[i] } }
     let random: Vec<u8> = std.sys.Random.bytes(4) catch { _ => fail unsupported("random number generator unavailable") }
     let journal: str = "${l.path}-journal"
     // As in SQLite, whoever can open the file can undo what was written to it. A system without permissions says 0.
     let st: std.sys.Stat = std.sys.Fs.stat_fd(l.fd) catch { _ => fail local_error(l.path) }
     let mode: Option<u32> = if st.mode == 0 { .None } else { .Some(st.mode.to_u32() & 0o777) }
     // The sums in a journal don't find every page that a loss of power kept from the disk, so as in SQLite it counts only once all are there.
-    write_durable(journal, journal_of(old, page_size_of(old), be_u32(random, 0)), .Truncate, mode, JOURNAL_START) catch { _ => fail local_error(journal) }
+    write_durable(journal, journal_of(old, page_size_of(bytes), be_u32(random, 0)), .Truncate, mode, JOURNAL_START) catch { _ => fail local_error(journal) }
     sync_beside(l.path)
     let done: Result<(), std.sys.IoError> = try {
         overwrite(l.fd, bytes)?
@@ -334,7 +348,7 @@ priv fn empty_left(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
         let fd: std.os.Fd = std.sys.Fs.open(name, .ReadWriteNoFollow) catch { e => if e.kind is .NotFound { continue } else { fail e } }
         let done: Result<(), std.sys.IoError> = try {
             // If another session has made the catalog by now, the name may be that of its own journal. The file that is open here isn't.
-            if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+            if (try std.sys.Fs.stat(path)) is .Ok(st) && st.len > 0 { fail std.sys.io(.Exists, path) }
             std.sys.Fs.truncate(fd, 0)?
             std.sys.Fs.sync(fd, .Stable)?
         }
@@ -362,26 +376,39 @@ priv fn drop_empty(path: str) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
+/// Makes the empty file at `path` one of `bytes`, and makes it first if it isn't there. This is a transaction as SQLite has them, so a crash leaves an empty
+/// file, or one with a journal that empties it, and nobody reads it half written.
+priv fn fill_empty(path: str, bytes: [u8]) needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    if (try write_durable(path, [], .CreateNew)) is .Err(e) && !(e.kind is .Exists) { fail local_error(path) }
+    let l = Locked { fd: std.sys.Fs.open(path, .ReadWrite) catch { _ => fail local_error(path) }, path: path.clone(), alone: true }
+    let done: Result<(), Bad> = try {
+        for (start, len) in [(RESERVED_BYTE, 1u64), (PENDING_BYTE, 1), (SHARED_FIRST, SHARED_SIZE)] {
+            if !try_lock(l.fd, .RangeExclusive { start: start, len: len })? { fail made_meanwhile() }
+        }
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(l.fd) catch { _ => fail local_error(path) }
+        // With a journal it is another session's that has crashed since.
+        if st.len > 0 || has_journal(path)? { fail made_meanwhile() }
+        rewrite(l, bytes.to_vec())?
+    }
+    unlock(move l)
+    if move done is .Err(e) { fail e }
+}
+
 /// Makes a new file of `bytes` at `path`, where nobody else may have made one meanwhile.
 priv fn create_sqlite(path: str, bytes: [u8]) needs { std.sys.Fs, objstore.Host } fails { Bad } {
     std.sys.Fs.make_dir_all(folder_of(path)) catch { _ => fail local_error(path) }
     let was_left: bool = empty_left(path) catch { e => if e.kind is .Exists { fail made_meanwhile() } else { fail local_error(e.path) } }
     let temporary: str = "$path.iceblood-tmp-${new_uuid_bad()?}"
+    let is_linked: bool = false
     let done: Result<(), std.sys.IoError> = try {
         write_durable(temporary, bytes, .Truncate)?
-        let linked: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))
-        if linked is .Err(e) {
-            if e.kind is .Exists { fail e.clone() }
-            // The file system may have no links.
-            write_durable(path, bytes, .CreateNew)?
-        }
-        sync_beside(path)
+        is_linked = (try std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))).is_ok()
+        if is_linked { sync_beside(path) }
     }
     std.sys.Fs.remove(temporary) ?? ()
-    if done is .Err(e) {
-        if e.kind is .Exists { fail made_meanwhile() }
-        fail local_error(path)
-    }
+    if done is .Err(_) { fail local_error(path) }
+    // There is a file already, or the file system has no links.
+    if !is_linked { fill_empty(path, bytes)? }
     if was_left { drop_empty(path) }
 }
 

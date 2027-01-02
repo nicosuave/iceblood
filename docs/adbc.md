@@ -3,7 +3,7 @@
 `ATTACH ... (TYPE adbc)` makes the tables of another database available under a catalog name, read-only, through that database's [ADBC](https://arrow.apache.org/adbc/) driver. They can be queried and joined with Iceberg tables and local files.
 
 > [!NOTE]
-> Not in 0.5.0. Until the next release, [build iceblood from source](getting-started.md#build-from-source).
+> Not in 0.5.1. Until the next release, [build iceblood from source](getting-started.md#build-from-source).
 
 ## Quick start
 

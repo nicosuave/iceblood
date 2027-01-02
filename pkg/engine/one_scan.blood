@@ -11,7 +11,8 @@
 ///
 /// The grouping then has all keys and not only those of the joined rows. Where these are few, their keys keep most of the table from
 /// being read the second time, and it stays as it was. It also stays where grouping the keys that no joined row has costs more than
-/// the second scan: where the groups would go to files, and where the last scan of these columns found their pages decompressed.
+/// the second scan: where the groups would go to files, where the last scan of these columns found their pages decompressed, and where
+/// the rows are in no order of the key, so that every worker meets most keys, and the other joins leave few of these.
 namespace engine
 
 /// One row in this many has to have a key that the joins ask for. With that, pages of 20,000 rows nearly all have one.
@@ -19,6 +20,14 @@ priv const KEYS_IN_ALL_PAGES: f64 = 5000.0
 
 /// With this part of the columns' pages decompressed in memory, a second scan is the cheaper one.
 priv const PAGES_IN_MEMORY: f64 = 0.8
+
+/// Without an order of the key, grouping all keys costs as much as the second scan where there are so many for each row that the other
+/// joins leave. TPC-H at SF10 on 4 cores, by the nations that Q21 asks for, grouped and read twice: shuffled, 1 took 2.04 and 1.06 s, 6 took
+/// 2.09 and 1.53 s, all took 2.36 and 2.23 s; with 0.01% of the rows out of order, 0.96 and 0.78, 1.10 and 1.04, 1.12 and 1.47 s.
+priv const KEYS_FOR_ONE: f64 = 20.0
+
+/// So few groups stay in the cache in any order, see `LOCAL_GROUPS` in exec.
+priv const GROUPS_IN_CACHE: f64 = 65536.0
 
 /// What the grouping has of each row of the scan.
 priv struct Itself {
@@ -42,7 +51,7 @@ priv fn in_one_scan(mut r: Runner, reg: Region, agg: AggInfo, pool: objstore.Poo
             let .Some(x) = itself(mut r, reg, g, l) else { continue }
             if !keys_everywhere(mut r, reg, g, l) || is_unpacked(r, reg.parts[l], pool) { continue }
             let .Aggregate { input, .. } = reg.parts[g] else { continue }
-            if !groups_fit(mut r, reg, g, l, x, pool) { continue }
+            if !groups_pay(mut r, reg, g, l, x, pool) { continue }
             let out: Region = reg.clone()
             out.parts[g] = Plan.Filter { input: Plan.Aggregate { input: input.clone(), agg: x.agg.clone() }, all: x.all.clone() }
             out.parts = [out.parts[i].clone() for i in 0..out.parts.len() if i != l]
@@ -168,10 +177,11 @@ priv fn is_unpacked(r: Runner, p: Plan, pool: objstore.Pool) -> bool {
     pool.last_unpacked(t.location, ids) >= PAGES_IN_MEMORY
 }
 
-/// Whether the hash tables of the grouping that `x` makes of part `g` fit in the query's memory. Without a count of distinct keys, those
+/// Whether the grouping that `x` makes of part `g` costs less than the second scan: its hash tables fit in the query's memory, and it
+/// doesn't look up far more keys than the joins ask for. Without a count of distinct keys, those
 /// are taken to be no more than the rows of a table that is joined on them. Where the table is written in the order of the key, most
 /// groups are dropped with the row group that they are in, see [[exec.Prog.complete_by]].
-priv fn groups_fit(mut r: Runner, reg: Region, g: u64, l: u64, x: Itself, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+priv fn groups_pay(mut r: Runner, reg: Region, g: u64, l: u64, x: Itself, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     let (groups, _) = estimate(mut r, reg.parts[g])
     if x.agg.keys.len() == 1 {
         let key: exec.Ex = exec.Ex.col(x.agg.keys[0].0, x.agg.keys[0].1.typ)
@@ -191,10 +201,13 @@ priv fn groups_fit(mut r: Runner, reg: Region, g: u64, l: u64, x: Itself, pool: 
     // Hash tables are half empty.
     let wide: u64 = (1 + x.agg.keys.len() + x.agg.aggs.len()) * 16
     let room: f64 = r.ctx.memory().to_f64() / wide.to_f64()
-    if groups <= room { return true }
-    let kept: f64 = rows_without(mut r, reg, g, l) * KEPT_FOR_ONE
+    let left: f64 = rows_without(mut r, reg, g, l)
+    if groups <= room && (groups <= GROUPS_IN_CACHE || groups <= left * KEYS_FOR_ONE) { return true }
+    // A second scan of files that aren't local costs requests too, so there the grouping stays.
+    if groups <= room { return rows_with_key(r, reg.parts[g], true, pool) != .Some(.None) }
+    let kept: f64 = left * KEPT_FOR_ONE
     if kept > room || !r.opt.takes(.CompleteGroups) { return false }
-    let .Some(n) = rows_with_key(r, reg.parts[g], pool) else { return false }
+    let .Some(.Some(n)) = rows_with_key(r, reg.parts[g], false, pool) else { return false }
     kept + (n * r.ctx.worker_count()).to_f64() * 2.0 <= room
 }
 
@@ -205,8 +218,9 @@ priv const KEPT_FOR_ONE: f64 = 4.0
 /// More files than this aren't looked at to see how they are written.
 priv const MOST_LOOKED_AT: u64 = 128
 
-/// How many rows are in a row group of the table that part `p` groups by one column, if each value of that is in few of them.
-priv fn rows_with_key(r: Runner, p: Plan, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+/// How many rows are in a row group of the table that part `p` groups by one column, if each value of that is in few of them, and
+/// `.Some(.None)` if they aren't. None if that can't be told, and with `local` of files in a store, which aren't looked at then.
+priv fn rows_with_key(r: Runner, p: Plan, local: bool, pool: objstore.Pool) -> Option<Option<u64>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     let .Aggregate { input, agg } = p else { return .None }
     let .Scan { table, ids, fields, filter, extra } = input else { return .None }
     if agg.keys.len() != 1 || agg.keys[0].1.op != .Col || r.stats[table].partly || r.tables[table].held.len() > 0 { return .None }
@@ -219,7 +233,7 @@ priv fn rows_with_key(r: Runner, p: Plan, pool: objstore.Pool) -> Option<u64> ne
     let c: view scan.Column = d.spec.columns[at]
     if c.kind != .Int || c.wide || d.spec.is_made(at) || c.nested.len() > 0 { return .None }
     let files: Vec<tabular.Entry> = scan.files_for(t, d.spec, r.stats[table].files, r.stats[table].scans)
-    if files.len() == 0 || files.len() > MOST_LOOKED_AT { return .None }
+    if files.len() == 0 || files.len() > MOST_LOOKED_AT || local && files.any(|e: tabular.Entry| -> bool { !objstore.is_local(e.url) }) { return .None }
     // What is wrong with a file comes up when it is read.
-    (try scan.rows_together(files, d.spec, at, pool)).ok() ?? .None
+    (try scan.rows_together(files, d.spec, at, pool)).ok()
 }

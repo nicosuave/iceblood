@@ -4,16 +4,21 @@ namespace ducklake
 priv struct DuckTable {
     priv name: str,
     priv columns: Vec<str>,
-    /// All rows indexed by physical row_id; deleted rows have `alive[i] == false`.
+    /// All rows in the order of their row ids; deleted rows have `alive[i] == false`.
     priv rows: Vec<Vec<Cell>>,
     priv alive: Vec<bool>,
+    /// Where row ids don't follow on: a row id and the place in `rows` that has it. Since storage version 2.0 a checkpoint leaves out row
+    /// groups whose rows are all deleted, and the others keep their row ids.
+    priv runs: Vec<(u64, u64)> = [],
+    /// The row id of the next row that is inserted.
+    priv next_id: u64 = 0,
 }
 
 priv struct DuckDb {
     priv tables: Vec<DuckTable>,
 }
 
-/// Opens a DuckDB single-file database image together with its optional `.wal` and `.checkpoint.wal` logs.
+/// Opens a DuckDB single-file database image together with its optional `.wal` and `.wal.checkpoint` logs.
 priv fn open_duckdb(move file_bytes: Vec<u8>, wal: [u8], ckpt_wal: [u8]) -> DuckDb fails { Bad } {
     let f: DuckFile = parse_duck_file(move file_bytes)?
     let metas: Vec<DuckTableMeta> = read_checkpoint_tables(f)?
@@ -21,29 +26,49 @@ priv fn open_duckdb(move file_bytes: Vec<u8>, wal: [u8], ckpt_wal: [u8]) -> Duck
     for m in metas {
         let cols: Vec<str> = [c.name.clone() for c in m.columns if !c.generated]
         let phys_types: Vec<DuckType> = [c.typ.clone() for c in m.columns if !c.generated]
-        let (rows, alive) = read_checkpoint_table_rows(f, m, phys_types) catch {
+        let t = DuckTable { name: m.name.clone(), columns: move cols, rows: [], alive: [] }
+        read_checkpoint_table_rows(f, m, phys_types, mut t) catch {
             Bad.Corrupt { what } => fail corrupt("DuckDB table ${m.name}: $what")
             Bad.Unsupported { what } => fail unsupported("DuckDB table ${m.name}: $what")
             e => fail e
         }
-        tables.push(DuckTable { name: m.name.clone(), columns: move cols, rows: move rows, alive: move alive })
+        tables.push(move t)
     }
-    if wal.len() > 0 { replay_duck_wal(f, wal, mut tables)? }
-    if ckpt_wal.len() > 0 { replay_duck_wal(f, ckpt_wal, mut tables)? }
+    // As in DuckDB, a `.wal.checkpoint` counts only beside a log that ends in a checkpoint. Otherwise it is left from a crash, and what it says
+    // is in `.wal` too. It also is if the file was renamed to `.wal` after it was read.
+    if replay_duck_wal(f, wal, mut tables)? && !wal.starts_with(ckpt_wal) { let _ = replay_duck_wal(f, ckpt_wal, mut tables)? }
     DuckDb { tables: move tables }
 }
 
-priv fn read_checkpoint_table_rows(f: DuckFile, m: DuckTableMeta, phys_types: Vec<DuckType>) -> (Vec<Vec<Cell>>, Vec<bool>) fails { Bad } {
-    if m.table_pointer.block_pointer == DUCK_INVALID_PTR {
-        return ([], [])
+/// Says that the rows appended to `t` from now on have the row ids from `id` on.
+priv fn start_run(mut t: DuckTable, id: u64) fails { Bad } {
+    if id < t.next_id { fail corrupt("DuckDB row ids go back from ${t.next_id} to $id") }
+    if id > t.next_id || t.runs.len() == 0 { t.runs.push((id, t.rows.len())) }
+    t.next_id = id
+}
+
+/// The place in `t.rows` of the row with this id.
+priv fn place_of_row(t: DuckTable, id: i64) -> Option<u64> {
+    if id < 0 || id.to_u64() >= t.next_id { return .None }
+    let (low, high): (u64, u64) = (0, t.runs.len())
+    while low < high {
+        let mid: u64 = (low + high) / 2
+        if t.runs[mid].0 <= id.to_u64() { low = mid + 1 } else { high = mid }
     }
-    let stream: Vec<u8> = duck_meta_chain(f, m.table_pointer)?
-    let d: DuckDeser = duck_deser(f, move stream)
+    if low == 0 { return .None }
+    let (first, at): (u64, u64) = t.runs[low - 1]
+    let end: u64 = if low < t.runs.len() { t.runs[low].1 } else { t.rows.len() }
+    let place: u64 = at + (id.to_u64() - first)
+    if place < end { .Some(place) } else { .None }
+}
+
+/// Appends the rows of a table that the last checkpoint wrote to `t`.
+priv fn read_checkpoint_table_rows(f: DuckFile, m: DuckTableMeta, phys_types: Vec<DuckType>, mut t: DuckTable) fails { Bad } {
+    if m.table_pointer.block_pointer == DUCK_INVALID_PTR { return }
+    let d: DuckDeser = duck_meta_stream(f, m.table_pointer)
     skip_table_statistics(mut d, m.columns)?
     duck_take(f, d.taken)?
     let rg_count: u64 = dd_u64(mut d)?
-    let rows: Vec<Vec<Cell>> = []
-    let alive: Vec<bool> = []
     for _ in 0..rg_count {
         let rg: DuckRowGroupPtr = read_duck_row_group_ptr(mut d)?
         let gcount: u64 = rg.tuple_count
@@ -52,8 +77,7 @@ priv fn read_checkpoint_table_rows(f: DuckFile, m: DuckTableMeta, phys_types: Ve
         // Decode row-group delete vector if any delete_pointers are present (RowVersionManager::Deserialize).
         let del_mask: Vec<bool> = [false for _ in 0..gcount]
         if rg.delete_pointers.len() > 0 && rg.delete_pointers[0].block_pointer != DUCK_INVALID_PTR {
-            let dstream: Vec<u8> = duck_meta_chain(f, rg.delete_pointers[0])?
-            let dd: DuckDeser = duck_deser(f, move dstream)
+            let dd: DuckDeser = duck_meta_stream(f, rg.delete_pointers[0])
             let vec_size: u64 = f.vector_size
             let chunk_count: u64 = dd_u64(mut dd)?
             for _ in 0..chunk_count {
@@ -105,17 +129,18 @@ priv fn read_checkpoint_table_rows(f: DuckFile, m: DuckTableMeta, phys_types: Ve
                 col_cells.push([.Null for _ in 0..gcount])
                 continue
             }
-            let cstream: Vec<u8> = duck_meta_chain(f, rg.data_pointers[ci])?
-            let cd: DuckDeser = duck_deser(f, move cstream)
+            let cd: DuckDeser = duck_meta_stream(f, rg.data_pointers[ci])
             let pcol: DuckPersistCol = read_duck_persist_col(mut cd, phys_types[ci])?
             col_cells.push(decode_duck_column(f, pcol, gcount)?)
         }
+        start_run(mut t, rg.row_start)?
         for r in 0..gcount {
-            rows.push([col_cells[c][r].clone() for c in 0..col_cells.len()])
-            alive.push(!del_mask[r])
+            t.rows.push([col_cells[c][r].clone() for c in 0..col_cells.len()])
+            t.alive.push(!del_mask[r])
         }
+        t.next_id += gcount
     }
-    (move rows, move alive)
+    start_run(mut t, std.num.max(t.next_id, m.next_row_id))?
 }
 
 priv fn has_duckdb_table(db: DuckDb, name: str) -> bool {

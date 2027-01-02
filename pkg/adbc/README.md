@@ -139,7 +139,9 @@ cur.adbc_ingest("events", table_or_reader, mode="create")   # or append, replace
 - **Columns** are matched by name. A new table has the closest types: fields that aren't nullable become `NOT NULL`, dictionaries are decoded, seconds and
   milliseconds become microseconds, half floats `FLOAT`, and decimals with a negative scale `NUMERIC(p, 0)`.
 - **Transactions**: all rows are one transaction, or part of the connection's if autocommit is off. A failure or a cancel leaves nothing behind.
-- **Memory**: rows are gathered up to an eighth of the memory limit, 16 to 512 MiB, and each such portion is written as an `INSERT`.
+- **Memory**: rows are gathered up to an eighth of the memory limit, 16 to 512 MiB, and each such portion is written as an `INSERT`. The texts of a
+  dictionary column count once for each batch, however many rows have them. Dictionaries inside of lists and structs are decoded, a part of the
+  batch at a time.
 - **Refused**: maps, unions, durations and decimals of 256 bits.
 
 With `uri`, the rows are uploaded to the server, or go into a temporary table or an attached catalog of the session. With a process of its own, there is no bulk ingestion.
@@ -166,6 +168,11 @@ In the client's process:
   `forkserver`.
 - The library's threads outlive its connections, so it stays loaded until the process ends, also where a driver manager
   unloads it.
+- Don't attach a DuckLake catalog in an SQLite or DuckDB file while another library in the process, such as `sqlite3` or `duckdb` in Python, has that
+  file open. On Linux and macOS, a process loses its POSIX locks on a file when it closes any descriptor of it, and the engine closes one after
+  each read. Another process can then write to the file during the other library's transaction, or open a DuckDB file that is in use, and
+  [damage it](https://www.sqlite.org/howtocorrupt.html#_posix_advisory_locks_canceled_by_a_separate_thread_doing_close_). With
+  `adbc.iceblood.process`, or a server, the engine's descriptors are another process's and the locks stay.
 - The engine leaves the process's signal handlers, environment and limits as they are. Where the limit on open files is
   low (256 on macOS), many connections may need a higher one.
 

@@ -64,13 +64,15 @@ for _ in range(N):
     saved += scans < more; back += scans < more and again == more; some += len(want) > 0
     if got == want == other == warm: ok += 1
     else: bad += 1; print('BAD', q, '\n  ', str(got)[:300], '\n  ', str(want)[:300], '\n  ', str(other)[:300], '\n  ', str(warm)[:300], flush=True)
-# The groups of all keys don't fit in this memory. In the order of the key they needn't, so only then is a scan saved.
-for t, less in ('many', True), ('many-mixed', False):
+# The groups of all keys don't fit in 8 MB. In the order of the key they needn't, so only then is a scan saved. With more memory, grouping
+# all keys in no order costs more than the second scan for the few rows that the join leaves.
+c.execute(f"copy (select i sk, 'n' || i n, 'm' || i m from range(40) t(i)) to '{D}/forty.parquet'")
+for t, less, memory in ('many', True, '8'), ('many-mixed', False, '8'), ('many', True, '2000'), ('many-mixed', False, '2000'):
     t = f"'{D}/{t}.parquet'"
-    q = f"""select sk, count(*) from {t} l1, '{D}/s.parquet' where l1.s = sk and g = 0 and n = 'n3' and l1.a > l1.b and exists (select * from {t} l2 where l2.k = l1.k and l2.s <> l1.s)
+    q = f"""select sk, count(*) from {t} l1, '{D}/forty.parquet' where l1.s = sk and n = 'n3' and m = 'm3' and l1.a > l1.b and exists (select * from {t} l2 where l2.k = l1.k and l2.s <> l1.s)
         and not exists (select * from {t} l3 where l3.k = l1.k and l3.s <> l1.s and l3.a > l3.b) group by sk"""
     want = sorted([str(v) for v in x] for x in c.execute(q).fetchall())
-    (got, scans), (other, more) = ours(q, '--memory', '8', '--workers', '2'), ours(q, '--memory', '8', '--workers', '2', '--without', 'one-scan')
+    (got, scans), (other, more) = ours(q, '--memory', memory, '--workers', '2'), ours(q, '--memory', memory, '--workers', '2', '--without', 'one-scan')
     if got == want == other and (scans < more) == less: ok += 1
     else: bad += 1; print('BAD', q, scans, more, str(got)[:300], str(want)[:300], str(other)[:300], flush=True)
 print(seed, 'ok', ok, 'bad', bad, 'with a scan less', saved, 'and with it again', back, 'with rows', some)
