@@ -180,7 +180,8 @@ struct ArrowArray {
 #define IB_RS_STEP_WAIT  3 /* waiting on pending next_read I/O or peer workers */
 #define IB_RS_STEP_DONE  4 /* open finished, or this worker has no more rows */
 
-/* Read kinds on ib_rs_read_req.kind. */
+/* Read kinds on ib_rs_read_req.kind.
+   IB_RS_READ_SIZE delivers the file length as an 8-byte little-endian uint64_t in data[0..8). */
 #define IB_RS_READ_RANGE  1
 #define IB_RS_READ_SUFFIX 2
 #define IB_RS_READ_SIZE   3
@@ -294,6 +295,13 @@ typedef struct {
     ib_string url; /* Library-owned; must stay live through return of next_read. Host copies before returning. */
     uint64_t offset;
     uint64_t length;
+    /* Optional library-owned destination buffer (NULL keeps host-owned read_done buffer).
+       When non-NULL, the buffer must remain live until read_done() is called for this id.
+       The host writes at most into_size bytes, never writes past into_size regardless of
+       what a server or file returns, and passes `into` back as read_done's `data` pointer.
+       If the payload exceeds into_size, the host delivers IB_RS_IO_ERROR with size == 0. */
+    void *into;
+    uint64_t into_size;
 } ib_rs_read_req;
 
 typedef struct {
@@ -459,9 +467,14 @@ typedef struct {
     int32_t (*next_read)(void *job, ib_rs_read_req *req_out, char *error);
 
     /* Delivers completion of read `id` with status IB_RS_IO_*.
+       Called EXACTLY ONCE for every read pulled via next_read() (returning 1), including
+       after cancel() and on errors (e.g. IB_RS_IO_CANCELLED / IB_RS_IO_ERROR), and always
+       strictly before close().
        Thread/overlap: may be called from a DIFFERENT worker thread than the one that called next_read,
        and may overlap step_scan / next_read / cancel on other workers.
-       Ownership: data[0..size) is borrowed for the duration of read_done() only. */
+       Ownership: when req.into != NULL, data == req.into and size <= req.into_size (the library
+       regains ownership on entry to read_done). When req.into == NULL, data[0..size) is host-owned
+       and borrowed for the duration of read_done() only. */
     void (*read_done)(void *job, uint64_t id, const uint8_t *data, uint64_t size, int32_t status);
 
     /* Requests early termination of an open or scan job. Idempotent.

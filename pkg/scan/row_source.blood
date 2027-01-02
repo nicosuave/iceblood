@@ -56,48 +56,155 @@ priv fn check_row_read_url(url: str, opened_remote: bool, reach: tabular.Reach) 
     }
 }
 
-/// Executes a local filesystem read request synchronously and returns `(bytes, io_status)`.
-priv fn read_local_req(req: rowsource.ReadReq) -> (Vec<u8>, i32) needs { std.sys.Fs, objstore.Files } {
-    let path: str = objstore.local_path(req.url).clone()
+/// One cached open local file held for the duration of a worker's scan or open job.
+priv struct LocalFdEntry {
+    priv path: str,
+    priv fd: std.os.Fd,
+    priv size: u64,
+}
+
+/// Per-worker local I/O cache: keeps local files open across reads (avoiding stat+open+close
+/// per read) and reuses one scratch buffer when `req.into == 0` or direct `pread` is unavailable.
+priv struct LocalIoState {
+    priv fds: Vec<LocalFdEntry> = [],
+    priv buf: Vec<u8> = [],
+}
+
+priv const MAX_OPEN_LOCAL_FDS: u64 = 64
+
+priv fn close_local_io(move state: LocalIoState) needs { std.sys.Fs } {
+    let LocalIoState { fds, .. } = move state
+    for e in move fds {
+        let LocalFdEntry { fd, .. } = move e
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn get_or_open_local(mut state: LocalIoState, path: str) -> Result<u64, i32> needs { std.sys.Fs } {
+    for i in 0..state.fds.len() {
+        if state.fds[i].path == path { return .Ok(i) }
+    }
     let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         e => {
-            if e.kind is .NotFound { return ([], rowsource.IO_NOT_FOUND) }
-            return ([], rowsource.IO_ERROR)
+            if e.kind is .NotFound { return .Err(rowsource.IO_NOT_FOUND) }
+            return .Err(rowsource.IO_ERROR)
         }
     }
-    let size: u64 = st.len
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch {
+        e => {
+            if e.kind is .NotFound { return .Err(rowsource.IO_NOT_FOUND) }
+            return .Err(rowsource.IO_ERROR)
+        }
+    }
+    if state.fds.len() >= MAX_OPEN_LOCAL_FDS {
+        match move (try state.fds.swap_remove(0)) {
+            .Ok(old) => {
+                let LocalFdEntry { fd: old_fd, .. } = move old
+                std.sys.Fs.close_quiet(move old_fd)
+            }
+            .Err(_) => {}
+        }
+    }
+    let idx: u64 = state.fds.len()
+    state.fds.push(LocalFdEntry { path: path.clone(), fd: move fd, size: st.len })
+    .Ok(idx)
+}
+
+/// Executes a local filesystem read request synchronously using the worker's cached open fd
+/// and delivers the completion via `read_done_direct` (zero-copy `pread` into `req.into`)
+/// or `read_done_into` (using one reused per-worker buffer, never allocating per read).
+priv fn complete_local_req(
+    source: rowsource.SourceId,
+    job: u64,
+    req: rowsource.ReadReq,
+    mut state: LocalIoState,
+) needs { std.sys.Fs, objstore.Host } {
+    let path: str = objstore.local_path(req.url).clone()
+    let idx: u64 = match get_or_open_local(mut state, path) {
+        .Ok(i) => i,
+        .Err(st) => {
+            rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], st)
+            return
+        }
+    }
+    let size: u64 = state.fds[idx].size
     if req.kind == .Size {
-        let out: Vec<u8> = [((size >> (i * 8)) & 255).to_u8() for i in 0..8]
-        return (move out, rowsource.IO_OK)
+        let out: [u8; 8] = [
+            (size & 255).to_u8(),
+            ((size >> 8) & 255).to_u8(),
+            ((size >> 16) & 255).to_u8(),
+            ((size >> 24) & 255).to_u8(),
+            ((size >> 32) & 255).to_u8(),
+            ((size >> 40) & 255).to_u8(),
+            ((size >> 48) & 255).to_u8(),
+            ((size >> 56) & 255).to_u8(),
+        ]
+        rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, out, rowsource.IO_OK)
+        return
     }
     let (from, want): (u64, u64) = match req.kind {
         .Range => {
-            if req.length == 0 { return ([], rowsource.IO_OK) }
-            if req.offset >= size { return ([], rowsource.IO_EOF) }
+            if req.length == 0 {
+                rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_OK)
+                return
+            }
+            if req.offset >= size {
+                rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_EOF)
+                return
+            }
             (req.offset, std.num.min(req.length, size - req.offset))
         }
         .Suffix => {
-            if req.length == 0 || size == 0 { return ([], rowsource.IO_OK) }
+            if req.length == 0 || size == 0 {
+                rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_OK)
+                return
+            }
             let n: u64 = std.num.min(req.length, size)
             (size - n, n)
         }
         .Whole => {
-            if size == 0 { return ([], rowsource.IO_OK) }
+            if size == 0 {
+                rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_OK)
+                return
+            }
             (0, size)
         }
         .Size => (0, 0),
     }
-    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch {
-        e => {
-            if e.kind is .NotFound { return ([], rowsource.IO_NOT_FOUND) }
-            return ([], rowsource.IO_ERROR)
+    if req.into != 0 && want > req.into_size {
+        rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_ERROR)
+        return
+    }
+    if req.into != 0 && objstore.Files.is_real_fd() {
+        let raw_fd: i32 = state.fds[idx].fd.borrow().raw_fd()
+        if rowsource.Runtime.read_fd_into(source, job, raw_fd, from, req.into, want) is .Some(got) {
+            let st: i32 = if got == 0 && want > 0 { rowsource.IO_EOF } else { rowsource.IO_OK }
+            rowsource.Runtime.read_done_direct(source, job, req.id, req.into, got, st)
+            return
         }
     }
-    let buf: Vec<u8> = Vec.filled<u8>(want, 0)
-    let ok: bool = objstore.read_whole(fd, from, mut buf)
-    let closed: bool = (try std.sys.Fs.close(move fd)) is .Ok(_)
-    if !ok || !closed { return ([], rowsource.IO_ERROR) }
-    (move buf, rowsource.IO_OK)
+    if state.buf.len() < want {
+        state.buf = Vec.filled<u8>(want, 0)
+    }
+    let ok: bool = objstore.read_whole(state.fds[idx].fd, from, mut state.buf[0..want])
+    if !ok {
+        rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_ERROR)
+        return
+    }
+    rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, state.buf[0..want], rowsource.IO_OK)
+}
+
+/// Completes every still-in-flight remote read with `IO_CANCELLED` so the host satisfies the
+/// exact-once `read_done` contract strictly before `close()`.
+priv fn cancel_pending_reads(
+    source: rowsource.SourceId,
+    job: u64,
+    mut pending: Vec<PendingRead>,
+) needs { objstore.Host } {
+    for p in pending {
+        rowsource.Runtime.read_done_into(source, job, p.req.id, p.req.into, p.req.into_size, [], rowsource.IO_CANCELLED)
+    }
+    pending.clear()
 }
 
 /// Tracking state for one in-flight remote read on a worker's `objstore.Loop`.
@@ -124,7 +231,7 @@ priv fn submit_remote_req(
     let res: Result<(), objstore.StoreError> = match req.kind {
         .Range => {
             if req.length == 0 {
-                rowsource.Runtime.read_done(source, job, req.id, [], rowsource.IO_OK)
+                rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_OK)
                 return false
             }
             let plan = objstore.ReadPlan { offs: [req.offset], lens: [req.length], ats: [0], total: req.length, waste: 0 }
@@ -132,7 +239,7 @@ priv fn submit_remote_req(
         }
         .Suffix => {
             if req.length == 0 {
-                rowsource.Runtime.read_done(source, job, req.id, [], rowsource.IO_OK)
+                rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_OK)
                 return false
             }
             if is_azure_url(req.url) {
@@ -151,7 +258,7 @@ priv fn submit_remote_req(
             true
         }
         .Err(_) => {
-            rowsource.Runtime.read_done(source, job, req.id, [], rowsource.IO_ERROR)
+            rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_ERROR)
             false
         }
     }
@@ -181,7 +288,7 @@ priv fn finish_remote_fetched(
             let total: u64 = std.bytes.load_u64_le(fetched.bytes, 0)
             let want: u64 = std.num.min(p.req.length, total)
             if want == 0 {
-                rowsource.Runtime.read_done(source, job, p.req.id, [], rowsource.IO_OK)
+                rowsource.Runtime.read_done_into(source, job, p.req.id, p.req.into, p.req.into_size, [], rowsource.IO_OK)
                 return true
             }
             let from: u64 = total - want
@@ -196,7 +303,7 @@ priv fn finish_remote_fetched(
             }
         }
         let st: i32 = if fetched.status == 404 { rowsource.IO_NOT_FOUND } else { rowsource.IO_ERROR }
-        rowsource.Runtime.read_done(source, job, p.req.id, [], st)
+        rowsource.Runtime.read_done_into(source, job, p.req.id, p.req.into, p.req.into_size, [], st)
         return true
     }
     if p.req.kind == .Suffix && (fetched.status == 400 || fetched.status == 416 || fetched.status == 501) {
@@ -210,12 +317,12 @@ priv fn finish_remote_fetched(
     if fetched.status == 0 {
         if p.req.kind == .Suffix {
             if fetched.bytes.len() < 8 {
-                rowsource.Runtime.read_done(source, job, p.req.id, [], rowsource.IO_ERROR)
+                rowsource.Runtime.read_done_into(source, job, p.req.id, p.req.into, p.req.into_size, [], rowsource.IO_ERROR)
             } else {
-                rowsource.Runtime.read_done(source, job, p.req.id, fetched.bytes[8..fetched.bytes.len()], rowsource.IO_OK)
+                rowsource.Runtime.read_done_into(source, job, p.req.id, p.req.into, p.req.into_size, fetched.bytes[8..fetched.bytes.len()], rowsource.IO_OK)
             }
         } else {
-            rowsource.Runtime.read_done(source, job, p.req.id, fetched.bytes, rowsource.IO_OK)
+            rowsource.Runtime.read_done_into(source, job, p.req.id, p.req.into, p.req.into_size, fetched.bytes, rowsource.IO_OK)
         }
         return true
     }
@@ -224,7 +331,7 @@ priv fn finish_remote_fetched(
         416 => rowsource.IO_EOF,
         _ => if fetched.status == objstore.FAULT_STOPPED { rowsource.IO_CANCELLED } else { rowsource.IO_ERROR },
     }
-    rowsource.Runtime.read_done(source, job, p.req.id, [], io_status)
+    rowsource.Runtime.read_done_into(source, job, p.req.id, p.req.into, p.req.into_size, [], io_status)
     true
 }
 
@@ -237,6 +344,7 @@ priv fn drain_row_reads(
     job: u64,
     opened_remote: bool,
     reach: tabular.Reach,
+    mut local_io: LocalIoState,
     mut io: objstore.Loop,
     mut next_loop_id: u64,
     mut pending: Vec<PendingRead>,
@@ -248,12 +356,11 @@ priv fn drain_row_reads(
         let req_opt: Option<rowsource.ReadReq> = rowsource.Runtime.next_read(source, job) catch { e => fail row_source_scan_error(name, e) }
         let .Some(req) = req_opt else { break }
         check_row_read_url(req.url, opened_remote, reach) catch { e => {
-            rowsource.Runtime.read_done(source, job, req.id, [], rowsource.IO_ERROR)
+            rowsource.Runtime.read_done_into(source, job, req.id, req.into, req.into_size, [], rowsource.IO_ERROR)
             fail e
         } }
         if objstore.is_local(req.url) {
-            let (bytes, status) = read_local_req(req)
-            rowsource.Runtime.read_done(source, job, req.id, bytes, status)
+            complete_local_req(source, job, req, mut local_io)
             completed += 1
         } else {
             if submit_remote_req(source, job, req, mut io, mut next_loop_id, mut pending) {
@@ -301,6 +408,8 @@ priv fn drive_open_job(
     pool: objstore.Pool,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     pool.with<Result<(), ScanError>>(0, |mut io: objstore.Loop| -> Result<(), ScanError> {
+        let local_io: LocalIoState = LocalIoState {}
+        defer close_local_io(move local_io)
         let pending: Vec<PendingRead> = []
         let next_loop_id: u64 = 1
         let max_inflight: u64 = 16
@@ -312,7 +421,7 @@ priv fn drive_open_job(
                     .Done => break,
                     .More => {
                         let (del_rem, _) = poll_pending_remote(source, job, mut io, mut next_loop_id, mut pending)?
-                        let (done_now, _) = drain_row_reads(name, source, job, opened_remote, reach, mut io, mut next_loop_id, mut pending, max_inflight)?
+                        let (done_now, _) = drain_row_reads(name, source, job, opened_remote, reach, mut local_io, mut io, mut next_loop_id, mut pending, max_inflight)?
                         if del_rem == 0 && done_now == 0 && pending.len() > 0 {
                             // Poll briefly when a source returns More while waiting on remote I/O so it does not spin.
                             let got: Option<objstore.Fetched> = io.next_within(1_000_000) catch { e => fail .Store { error: e.clone() } }
@@ -323,7 +432,7 @@ priv fn drive_open_job(
                     }
                     .Wait => {
                         let (del_rem, _) = poll_pending_remote(source, job, mut io, mut next_loop_id, mut pending)?
-                        let (done_local, _) = drain_row_reads(name, source, job, opened_remote, reach, mut io, mut next_loop_id, mut pending, max_inflight)?
+                        let (done_local, _) = drain_row_reads(name, source, job, opened_remote, reach, mut local_io, mut io, mut next_loop_id, mut pending, max_inflight)?
                         if del_rem > 0 || done_local > 0 { continue }
                         if pending.len() == 0 {
                             fail .Table { url: "read_$name", error: .Corrupt { what: "row source open job returned Wait with no pending reads" } }
@@ -339,8 +448,10 @@ priv fn drive_open_job(
         if res is .Err(_) {
             rowsource.Runtime.cancel(source, job)
             io.reset()
+            cancel_pending_reads(source, job, mut pending)
         } else if pending.len() > 0 {
             io.reset()
+            cancel_pending_reads(source, job, mut pending)
         }
         res
     })?
@@ -629,6 +740,8 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
         let dict_caches: Vec<FlatDictCache> = [FlatDictCache {} for _ in indexed_spec.columns]
         let nested_buf: Vec<u8> = []
         pool.with<()>(k, |mut io: objstore.Loop| {
+            let local_io: LocalIoState = LocalIoState {}
+            defer close_local_io(move local_io)
             let pending: Vec<PendingRead> = []
             let next_loop_id: u64 = 1
             let idle_waits: u64 = 0
@@ -689,7 +802,7 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
                                 }
                             }
                         }
-                        let drained_r: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut io, mut next_loop_id, mut pending, max_inflight)
+                        let drained_r: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut local_io, mut io, mut next_loop_id, mut pending, max_inflight)
                         match drained_r {
                             .Ok((done_now, queued)) => {
                                 if queued > 0 { let _ = wait.inflight.fetch_add(queued, .AcqRel) }
@@ -741,7 +854,7 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
                                 }
                             }
                         }
-                        let drained_r: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut io, mut next_loop_id, mut pending, max_inflight)
+                        let drained_r: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut local_io, mut io, mut next_loop_id, mut pending, max_inflight)
                         match drained_r {
                             .Ok((done_now, queued)) => {
                                 if queued > 0 { let _ = wait.inflight.fetch_add(queued, .AcqRel) }
@@ -778,7 +891,7 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
                                 }
                             }
                         }
-                        let drained: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut io, mut next_loop_id, mut pending, max_inflight)
+                        let drained: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut local_io, mut io, mut next_loop_id, mut pending, max_inflight)
                         match drained {
                             .Ok((done_now, queued)) => {
                                 if queued > 0 { let _ = wait.inflight.fetch_add(queued, .AcqRel) }
@@ -825,7 +938,7 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
                                 }
                             }
                         }
-                        let drained: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut io, mut next_loop_id, mut pending, max_inflight)
+                        let drained: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut local_io, mut io, mut next_loop_id, mut pending, max_inflight)
                         match drained {
                             .Ok((done_now, queued)) => {
                                 if queued > 0 { let _ = wait.inflight.fetch_add(queued, .AcqRel) }
@@ -861,7 +974,7 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
                             if wait.epoch.load(.Acquire) == ep && !is_row_stopped(wait) && !pool.stopped() {
                                 if now_asleep == nw && wait.inflight.load(.Acquire) == 0 {
                                     // Re-check next_read once before reporting a Wait deadlock.
-                                    let extra: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut io, mut next_loop_id, mut pending, max_inflight)
+                                    let extra: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut local_io, mut io, mut next_loop_id, mut pending, max_inflight)
                                     match extra {
                                         .Ok((d2, q2)) => {
                                             if q2 > 0 {
@@ -900,6 +1013,7 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
                 let _ = wait.inflight.fetch_sub(pending.len(), .AcqRel)
             }
             io.reset()
+            cancel_pending_reads(row.source, scan_job, mut pending)
             io.tend(false)
             wake_row_workers(wait)
         })

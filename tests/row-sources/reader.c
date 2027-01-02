@@ -18,7 +18,7 @@
 
 _Static_assert(sizeof(ib_rs_host) == 32, "ib_rs_host size");
 _Static_assert(sizeof(ib_rs_estimate) == 40, "ib_rs_estimate size");
-_Static_assert(sizeof(ib_rs_read_req) == 56, "ib_rs_read_req size");
+_Static_assert(sizeof(ib_rs_read_req) == 72, "ib_rs_read_req size");
 _Static_assert(sizeof(ib_rs_filter_value) == 48, "ib_rs_filter_value size");
 _Static_assert(sizeof(ib_rs_filter_spec) == 32, "ib_rs_filter_spec size");
 _Static_assert(sizeof(ib_rs_scan_request) == 80, "ib_rs_scan_request size");
@@ -98,7 +98,10 @@ enum {
     BAD_VIEW_INDEX = 18,
     BAD_VIEW_OFFSET = 19,
     BAD_VIEW_NEG_LEN = 20,
-    BAD_UNKNOWN_DICT_REF = 21
+    BAD_UNKNOWN_DICT_REF = 21,
+    BAD_SMALL_INTO = 22,
+    BAD_SHORT_READ = 23,
+    BAD_CANCEL_INFLIGHT = 24
 };
 
 /* ---- Global lifecycle and release counters ---- */
@@ -111,6 +114,12 @@ typedef struct {
     atomic_int_fast64_t schema_releases;
     atomic_int_fast64_t array_releases;
     atomic_int_fast64_t batch_releases;
+    atomic_int_fast64_t reads_pulled;
+    atomic_int_fast64_t reads_done;
+    atomic_int_fast64_t live_read_bufs;
+    atomic_int_fast64_t bad_into_ptrs;
+    atomic_int_fast64_t into_overflow;
+    atomic_int_fast64_t cancelled_reads;
     atomic_uint_fast64_t workers_mask;
     int parallel;
     int quiet;
@@ -210,6 +219,7 @@ typedef struct {
     int mode;
     int fmode;
     int bad;
+    int use_into; /* 1 = supply req_out->into/into_size (default), 0 = NULL */
     uint32_t batch_rows;
 
     /* Open state machine */
@@ -221,6 +231,8 @@ typedef struct {
     int has_pending_req;
     ib_rs_read_req pending_req;
     uint64_t inflight_id;
+    uint8_t *inflight_into;
+    uint64_t inflight_into_size;
     uint64_t next_req_id;
     char io_err[IB_ERROR_SIZE];
     int has_io_err;
@@ -266,6 +278,8 @@ typedef struct {
     uint64_t req_id;
     uint8_t *buf;
     uint64_t buf_len;
+    uint8_t *into_buf;
+    uint64_t into_size;
 } rsf_rg_slot;
 
 typedef struct {
@@ -1603,6 +1617,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
     int mode = MODE_AUTO;
     int fmode = FMODE_EXACT;
     int bad = BAD_NONE;
+    int use_into = 1;
     uint32_t batch_rows = 0; /* 0 = whole row group; > 0 slices each row group into batch_rows chunks */
 
     for (uint64_t i = 0; i < opt_count; i++) {
@@ -1639,7 +1654,14 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
             else if (opt_eq(options[i].value, "bad_view_offset")) bad = BAD_VIEW_OFFSET;
             else if (opt_eq(options[i].value, "bad_view_neg_len")) bad = BAD_VIEW_NEG_LEN;
             else if (opt_eq(options[i].value, "unknown_dict_ref")) bad = BAD_UNKNOWN_DICT_REF;
+            else if (opt_eq(options[i].value, "small_into")) bad = BAD_SMALL_INTO;
+            else if (opt_eq(options[i].value, "short_read")) bad = BAD_SHORT_READ;
+            else if (opt_eq(options[i].value, "cancel_inflight")) bad = BAD_CANCEL_INFLIGHT;
             else { set_err(error, "rsf: unknown bad switch"); return 0; }
+        } else if (opt_eq(options[i].key, "read_into")) {
+            if (opt_eq(options[i].value, "into")) use_into = 1;
+            else if (opt_eq(options[i].value, "null")) use_into = 0;
+            else { set_err(error, "rsf: unknown read_into"); return 0; }
         } else if (opt_eq(options[i].key, "batch_rows")) {
             char *tmp = dup_str(options[i].value.data, (size_t)options[i].value.size);
             unsigned long v = tmp ? strtoul(tmp, NULL, 10) : 0;
@@ -1670,6 +1692,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
     j->mode = mode;
     j->fmode = fmode;
     j->bad = bad;
+    j->use_into = use_into;
     j->batch_rows = batch_rows;
     j->next_req_id = 1;
     atomic_fetch_add(&ext->live_jobs, 1);
@@ -1720,6 +1743,7 @@ static int32_t cb_step_open(void *job, char *error) {
     r.url.size = strlen(u);
     if (j->stage == 0) {
         r.kind = IB_RS_READ_SIZE;
+        r.length = 8;
         j->stage = 1;
     } else if (j->stage == 2) {
         r.kind = IB_RS_READ_SUFFIX;
@@ -1728,8 +1752,14 @@ static int32_t cb_step_open(void *job, char *error) {
     } else if (j->stage == 4) {
         uint64_t fsz = j->file_sizes[j->cur_file];
         r.kind = IB_RS_READ_RANGE;
-        r.offset = fsz - 16u - j->cur_footer_len;
-        r.length = j->cur_footer_len;
+        if (j->bad == BAD_SHORT_READ) {
+            /* Request a range extending past EOF so host delivers a short read. */
+            r.offset = fsz - 8u;
+            r.length = 64u;
+        } else {
+            r.offset = fsz - 16u - j->cur_footer_len;
+            r.length = j->cur_footer_len;
+        }
         j->stage = 5;
     }
     j->pending_req = r;
@@ -1983,6 +2013,11 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
             }
         }
 
+        if (parent->bad == BAD_CANCEL_INFLIGHT && s->inflight_count > 0) {
+            pthread_mutex_unlock(&s->mu);
+            set_err(error, "rsf: injected error while reads in flight");
+            return IB_RS_STEP_ERROR;
+        }
         /* Pick first READY row group */
         for (uint64_t g = 0; g < parent->num_groups; g++) {
             if (s->slots[g].state == RG_READY) {
@@ -2196,6 +2231,26 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
     return IB_RS_STEP_ROWS;
 }
 
+static uint8_t *alloc_guarded_into(rsf_ext_state *ext, uint64_t n) {
+    uint8_t *p = (uint8_t *)malloc((size_t)n + 8u);
+    if (!p) return NULL;
+    memset(p + n, 0xA5, 8u);
+    atomic_fetch_add(&ext->live_read_bufs, 1);
+    return p;
+}
+
+static void check_and_release_into(rsf_ext_state *ext, uint8_t *p, uint64_t n, int do_free) {
+    if (!p) return;
+    for (size_t i = 0; i < 8u; i++) {
+        if (p[n + i] != 0xA5) {
+            atomic_fetch_add(&ext->into_overflow, 1);
+            break;
+        }
+    }
+    atomic_fetch_sub(&ext->live_read_bufs, 1);
+    if (do_free) free(p);
+}
+
 static int32_t cb_next_read(void *job, ib_rs_read_req *req_out, char *error) {
     rsf_job_hdr *hdr = (rsf_job_hdr *)job;
     if (!hdr->is_scan) {
@@ -2210,14 +2265,33 @@ static int32_t cb_next_read(void *job, ib_rs_read_req *req_out, char *error) {
             pthread_mutex_unlock(&j->mu);
             return 0;
         }
+        uint8_t *into = NULL;
+        uint64_t into_sz = 0;
+        if (j->use_into && IB_HAS(req_out, ib_rs_read_req, into_size)) {
+            into_sz = j->pending_req.length;
+            if (j->bad == BAD_SMALL_INTO && j->stage == 3 && into_sz > 4) {
+                into_sz = 4; /* intentionally smaller than 16-byte trailer */
+            }
+            into = alloc_guarded_into(j->hdr.ext, into_sz);
+            if (!into) {
+                pthread_mutex_unlock(&j->mu);
+                set_err(error, "rsf: oom allocating open into buffer");
+                return -1;
+            }
+        }
         if (IB_HAS(req_out, ib_rs_read_req, id)) req_out->id = j->pending_req.id;
         if (IB_HAS(req_out, ib_rs_read_req, kind)) req_out->kind = j->pending_req.kind;
         if (IB_HAS(req_out, ib_rs_read_req, reserved)) req_out->reserved = 0;
         if (IB_HAS(req_out, ib_rs_read_req, url)) req_out->url = j->pending_req.url;
         if (IB_HAS(req_out, ib_rs_read_req, offset)) req_out->offset = j->pending_req.offset;
         if (IB_HAS(req_out, ib_rs_read_req, length)) req_out->length = j->pending_req.length;
+        if (IB_HAS(req_out, ib_rs_read_req, into)) req_out->into = into;
+        if (IB_HAS(req_out, ib_rs_read_req, into_size)) req_out->into_size = into_sz;
         j->has_pending_req = 0;
         j->inflight_id = j->pending_req.id;
+        j->inflight_into = into;
+        j->inflight_into_size = into_sz;
+        atomic_fetch_add(&j->hdr.ext->reads_pulled, 1);
         pthread_mutex_unlock(&j->mu);
         return 1;
     }
@@ -2231,13 +2305,29 @@ static int32_t cb_next_read(void *job, ib_rs_read_req *req_out, char *error) {
     }
     for (uint64_t g = 0; g < parent->num_groups; g++) {
         if (s->slots[g].state == RG_QUEUED) {
+            const rsf_group_def *gd = &parent->groups[g];
+            const char *u = parent->urls[gd->file_idx];
+            uint8_t *into = NULL;
+            uint64_t into_sz = 0;
+            if (parent->use_into && IB_HAS(req_out, ib_rs_read_req, into_size)) {
+                into_sz = gd->length;
+                if (parent->bad == BAD_SMALL_INTO && into_sz > 4) {
+                    into_sz = 4; /* intentionally smaller than row group */
+                }
+                into = alloc_guarded_into(s->hdr.ext, into_sz);
+                if (!into) {
+                    pthread_mutex_unlock(&s->mu);
+                    set_err(error, "rsf: oom allocating scan into buffer");
+                    return -1;
+                }
+            }
             uint64_t rid = s->next_req_id++;
             s->slots[g].state = RG_INFLIGHT;
             s->slots[g].req_id = rid;
+            s->slots[g].into_buf = into;
+            s->slots[g].into_size = into_sz;
             s->id_to_group[rid] = g;
             s->inflight_count++;
-            const rsf_group_def *gd = &parent->groups[g];
-            const char *u = parent->urls[gd->file_idx];
             if (IB_HAS(req_out, ib_rs_read_req, id)) req_out->id = rid;
             if (IB_HAS(req_out, ib_rs_read_req, kind)) req_out->kind = IB_RS_READ_RANGE;
             if (IB_HAS(req_out, ib_rs_read_req, reserved)) req_out->reserved = 0;
@@ -2247,6 +2337,9 @@ static int32_t cb_next_read(void *job, ib_rs_read_req *req_out, char *error) {
             }
             if (IB_HAS(req_out, ib_rs_read_req, offset)) req_out->offset = gd->offset;
             if (IB_HAS(req_out, ib_rs_read_req, length)) req_out->length = gd->length;
+            if (IB_HAS(req_out, ib_rs_read_req, into)) req_out->into = into;
+            if (IB_HAS(req_out, ib_rs_read_req, into_size)) req_out->into_size = into_sz;
+            atomic_fetch_add(&s->hdr.ext->reads_pulled, 1);
             pthread_mutex_unlock(&s->mu);
             return 1;
         }
@@ -2257,10 +2350,25 @@ static int32_t cb_next_read(void *job, ib_rs_read_req *req_out, char *error) {
 
 static void cb_read_done(void *job, uint64_t id, const uint8_t *data, uint64_t size, int32_t status) {
     rsf_job_hdr *hdr = (rsf_job_hdr *)job;
+    atomic_fetch_add(&hdr->ext->reads_done, 1);
+    if (status == IB_RS_IO_CANCELLED) {
+        atomic_fetch_add(&hdr->ext->cancelled_reads, 1);
+    }
     if (!hdr->is_scan) {
         rsf_open_job *j = (rsf_open_job *)job;
         pthread_mutex_lock(&j->mu);
-        if (j->inflight_id == id) j->inflight_id = 0;
+        uint8_t *owned_into = NULL;
+        uint64_t owned_sz = 0;
+        if (j->inflight_id == id) {
+            j->inflight_id = 0;
+            owned_into = j->inflight_into;
+            owned_sz = j->inflight_into_size;
+            j->inflight_into = NULL;
+            j->inflight_into_size = 0;
+        }
+        if (owned_into && data != owned_into) {
+            atomic_fetch_add(&j->hdr.ext->bad_into_ptrs, 1);
+        }
         if (status != IB_RS_IO_OK) {
             j->has_io_err = 1;
             snprintf(j->io_err, sizeof(j->io_err), "rsf: open read failed (status %d)", status);
@@ -2295,7 +2403,10 @@ static void cb_read_done(void *job, uint64_t id, const uint8_t *data, uint64_t s
                 }
             }
         } else if (j->stage == 5) {
-            if (!parse_footer(j, (uint32_t)j->cur_file, data, (size_t)size)) {
+            if (j->bad == BAD_SHORT_READ) {
+                j->has_io_err = 1;
+                snprintf(j->io_err, sizeof(j->io_err), "rsf: short read delivered %llu bytes", (unsigned long long)size);
+            } else if (!parse_footer(j, (uint32_t)j->cur_file, data, (size_t)size)) {
                 j->has_io_err = 1;
                 set_err(j->io_err, "rsf: failed to parse footer");
             } else {
@@ -2303,6 +2414,7 @@ static void cb_read_done(void *job, uint64_t id, const uint8_t *data, uint64_t s
                 j->stage = (j->cur_file >= j->url_count) ? 6 : 0;
             }
         }
+        check_and_release_into(j->hdr.ext, owned_into, owned_sz, 1);
         pthread_mutex_unlock(&j->mu);
         return;
     }
@@ -2310,14 +2422,37 @@ static void cb_read_done(void *job, uint64_t id, const uint8_t *data, uint64_t s
     rsf_scan_job *s = (rsf_scan_job *)job;
     pthread_mutex_lock(&s->mu);
     if (s->inflight_count > 0) s->inflight_count--;
+    uint8_t *owned_into = NULL;
+    uint64_t owned_sz = 0;
+    uint64_t g = UINT64_MAX;
+    if (id < s->parent->num_groups + 2u) {
+        g = s->id_to_group[id];
+        if (g < s->parent->num_groups && s->slots[g].state == RG_INFLIGHT && s->slots[g].req_id == id) {
+            owned_into = s->slots[g].into_buf;
+            owned_sz = s->slots[g].into_size;
+            s->slots[g].into_buf = NULL;
+            s->slots[g].into_size = 0;
+        } else {
+            g = UINT64_MAX;
+        }
+    }
+    if (owned_into && data != owned_into) {
+        atomic_fetch_add(&s->hdr.ext->bad_into_ptrs, 1);
+    }
     if (status != IB_RS_IO_OK) {
+        check_and_release_into(s->hdr.ext, owned_into, owned_sz, 1);
         if (!s->cancelled) {
             s->has_io_err = 1;
             snprintf(s->io_err, sizeof(s->io_err), "rsf: scan read failed (status %d)", status);
         }
-    } else if (id < s->parent->num_groups + 2u) {
-        uint64_t g = s->id_to_group[id];
-        if (g < s->parent->num_groups && s->slots[g].state == RG_INFLIGHT && s->slots[g].req_id == id) {
+    } else if (g != UINT64_MAX) {
+        if (owned_into) {
+            /* Zero-copy handoff: move caller-allocated `into` buffer directly to RG_READY! */
+            check_and_release_into(s->hdr.ext, owned_into, owned_sz, 0);
+            s->slots[g].buf = owned_into;
+            s->slots[g].buf_len = size;
+            s->slots[g].state = RG_READY;
+        } else {
             uint8_t *copy = (uint8_t *)malloc(size ? (size_t)size : 1u);
             if (!copy) {
                 s->has_io_err = 1;
@@ -2329,6 +2464,8 @@ static void cb_read_done(void *job, uint64_t id, const uint8_t *data, uint64_t s
                 s->slots[g].state = RG_READY;
             }
         }
+    } else {
+        check_and_release_into(s->hdr.ext, owned_into, owned_sz, 1);
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -2404,7 +2541,7 @@ static void ext_close(void *user) {
     rsf_instance *inst = (rsf_instance *)user;
     if (!inst) return;
     if (!inst->state.quiet) {
-        fprintf(stderr, "rsf close: %lld live jobs, %lld live schemas, %lld live arrays, %lld live batches, %lld double_closes, workers_mask=%llu, releases(schema=%lld array=%lld batch=%lld)\n",
+        fprintf(stderr, "rsf close: %lld live jobs, %lld live schemas, %lld live arrays, %lld live batches, %lld double_closes, workers_mask=%llu, releases(schema=%lld array=%lld batch=%lld), reads(pulled=%lld done=%lld live_bufs=%lld bad_into=%lld overflow=%lld cancelled=%lld)\n",
                 (long long)atomic_load(&inst->state.live_jobs),
                 (long long)atomic_load(&inst->state.live_schemas),
                 (long long)atomic_load(&inst->state.live_arrays),
@@ -2413,7 +2550,13 @@ static void ext_close(void *user) {
                 (unsigned long long)atomic_load(&inst->state.workers_mask),
                 (long long)atomic_load(&inst->state.schema_releases),
                 (long long)atomic_load(&inst->state.array_releases),
-                (long long)atomic_load(&inst->state.batch_releases));
+                (long long)atomic_load(&inst->state.batch_releases),
+                (long long)atomic_load(&inst->state.reads_pulled),
+                (long long)atomic_load(&inst->state.reads_done),
+                (long long)atomic_load(&inst->state.live_read_bufs),
+                (long long)atomic_load(&inst->state.bad_into_ptrs),
+                (long long)atomic_load(&inst->state.into_overflow),
+                (long long)atomic_load(&inst->state.cancelled_reads));
     }
     free(inst);
 }
