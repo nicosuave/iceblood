@@ -251,7 +251,8 @@ struct ArrowArray {
 #define IB_RS_COL_UINT32      12 /* values: uint32_t[n_rows] */
 #define IB_RS_COL_UINT64      13 /* values: uint64_t[n_rows] */
 #define IB_RS_COL_FLOAT32     14 /* values: float[n_rows] */
-#define IB_RS_COL_STRING_VIEW 15 /* values: 16-byte Arrow string views + data_buffers */
+#define IB_RS_COL_STRING_VIEW      15 /* values: 16-byte Arrow string views + data_buffers */
+#define IB_RS_COL_DICT_STRING_VIEW 16 /* codes[n_rows] + values[dict_len] 16-byte views + data_buffers */
 
 /* Struct versioning:
    The host allocates ib_rs_host, ib_rs_estimate, ib_rs_read_req,
@@ -383,7 +384,17 @@ typedef struct {
        Views with length <= 12 store bytes inline at bytes [4..4 + length). Views with
        length > 12 reference data_buffers[buffer_index][offset..offset + length) with
        0 <= buffer_index < n_data_buffers, offset >= 0, and
-       (uint64_t)offset + (uint64_t)length <= data_buffer_lens[buffer_index]. */
+       (uint64_t)offset + (uint64_t)length <= data_buffer_lens[buffer_index].
+       IB_RS_COL_DICT_STRING_VIEW: codes has codes_len (>= n_rows) uint32_t indices < dict_len.
+       When values != NULL, values points to values_len (== dict_len) 16-byte Arrow string
+       views backed by data_buffers/data_buffer_lens/n_data_buffers with the same bounds rules;
+       if dict_id != 0 the host caches this dictionary on the calling worker for this column
+       (with dict_id == 0 nothing is retained after the batch).
+       When values == NULL and dict_id != 0, the host reuses the dictionary that THIS SAME
+       WORKER most recently sent for THIS COLUMN under the same dict_id (whether originally
+       sent as IB_RS_COL_DICT_STRING or IB_RS_COL_DICT_STRING_VIEW); referencing any other
+       dict_id or omitting values with dict_id == 0 fails the query. Codes are bounds-checked
+       in every batch. */
     const void *const *data_buffers;
     const uint64_t *data_buffer_lens;
     uint64_t n_data_buffers;
