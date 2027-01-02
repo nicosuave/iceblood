@@ -444,7 +444,7 @@ flowchart LR
 - **No copy-on-write DML or equality-delete writes**: `UPDATE`, `DELETE`, and `MERGE` are always merge-on-read with positional deletes; `write.delete.mode`, `write.update.mode`, and `write.merge.mode` have no effect on regular DML (incremental materialized view refresh honors `write.delete.mode` / `write.update.mode = 'copy-on-write'`).
 - **WebAssembly**: The [browser build](webassembly.md) is single-threaded and read-only.
 
-Unsupported SQL and file-format features are listed in the [README](../README.md#current-limitations).
+Unsupported SQL and file-format features are listed in [Current limitations](limitations.md).
 
 ## Package map
 

@@ -3,8 +3,10 @@
 `iceblood serve --pg-listen ADDRESS` also answers in PostgreSQL's wire protocol (3.0 and 3.2), so that `psql`, drivers and tools for PostgreSQL can query Iceberg tables. The SQL stays iceblood's.
 
 ```sh
-ICEBLOOD_TOKEN=secret iceblood serve --pg-listen 127.0.0.1:5432
-PGPASSWORD=secret psql -h 127.0.0.1 -U me iceblood
+ICEBLOOD_TOKEN=secret iceblood serve --allow-writes --pg-listen 127.0.0.1:5432
+export PGPASSWORD=secret
+psql -h 127.0.0.1 -U me iceblood -c "SELECT count(*) FROM shop.orders"
+psql -h 127.0.0.1 -U me iceblood -c "\copy shop.orders FROM 'orders.csv' WITH (FORMAT csv, HEADER)"
 ```
 
 The port is closed by default. HTTP stays on `--listen`, with the same tables, limits and queue.

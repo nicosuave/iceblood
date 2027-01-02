@@ -8,37 +8,37 @@ As of December 31, 2026, iceblood is the fastest Iceberg engine in [ClickBench](
 
 ### Local Parquet: TPC-H SF100
 
-<!-- results of README.md -->
+<!-- results of docs/benchmarks/README.md -->
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/local-parquet.md) · [TPC-H SF10](../../docs/benchmarks/tpch-sf10-local.md)
 
 ### Local Parquet: ClickBench
 
-<!-- results of README.md -->
+<!-- results of docs/benchmarks/README.md -->
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
 ### Iceberg in R2: TPC-H SF10
 
-<!-- results of README.md -->
+<!-- results of docs/benchmarks/README.md -->
 
 [Link, settings, per-query times](../../docs/benchmarks/tpch-sf10.md)
 
 ### Iceberg in R2: TPC-DS SF10
 
-<!-- results of README.md -->
+<!-- results of docs/benchmarks/README.md -->
 
 [Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
 
 ### Iceberg in R2: TPC-H SF100
 
-<!-- results of README.md -->
+<!-- results of docs/benchmarks/README.md -->
 
 [Link, settings, per-query times](../../docs/benchmarks/tpch-sf100.md)
 
 ### Iceberg in R2: TPC-DS SF100
 
-<!-- results of README.md -->
+<!-- results of docs/benchmarks/README.md -->
 
 [Link, settings, per-query times](../../docs/benchmarks/tpcds-sf100.md)
 
@@ -299,4 +299,4 @@ Iceberg tables are exchanged with other engines: Spark, Trino and PyIceberg read
 - **Operators that can't spill**: non-equi joins, `list()` without `GROUP BY`, and some window functions over whole partitions.
 - **Writes**: always merge-on-read. No copy-on-write, no equality deletes.
 
-[All limitations](../../README.md#current-limitations)
+[All limitations](../../docs/limitations.md)

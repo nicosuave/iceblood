@@ -9,7 +9,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `pin.py LAKE_DIR` | Pins the lake's files in the page cache, to exclude store disk I/O |
 | `fallback.py DIR` | Rewrites Parquet files to force dictionary fallback; used by `bench make --rewriter` for the `fallback` layout |
 | `rank.py RESULT.md` | Ranks the queries of a `bench run` by latency ratio per baseline |
-| `summary.py [RESULT.md..]` | Geometric mean times per engine from a page's per-query results: the tables of the README and `docs/benchmarks` |
+| `summary.py [RESULT.md..]` | Geometric mean times per engine from a page's per-query results: the tables of `docs/benchmarks/README.md` and the reports |
 | `laptop.py [--short] SAMPLES.csv` | Totals, speedups, spread between rounds and per-query times of the laptop reports, from every timed run |
 | `remote.py RUNS.csv [LEFT_OUT_ENGINE..]` | The tables of the reports on R2, from the record of every run in `r2/` |
 | `builds.py LAKE QUERIES NAME=BINARY..` | Wall and CPU time of each query with several builds of iceblood on local Parquet files, to find plans that became worse, and where the last build is behind the fastest. `tests/rewrites/data.py` makes tables for it |

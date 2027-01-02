@@ -1,4 +1,4 @@
-"""summary.py PAGE...: the tables of geometric mean times in README.md and docs/benchmarks, from a page's per-query results.
+"""summary.py PAGE...: the tables of geometric mean times in docs/benchmarks/README.md and the reports, from a page's per-query results.
 Times are compared over the queries that all engines of a table answer. Without a page: tpch-sf10.md and tpcds-sf10.md."""
 import math, os, re, sys
 

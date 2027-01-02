@@ -163,7 +163,7 @@ As for [ClickBench](clickbench.md#method): three rounds with a different engine 
 - **Data cache**: iceblood and Pivot keep decompressed pages in memory between queries. So does Lakeserve, but it makes no difference here. The other engines read the files again from the OS page cache.
 - **Join tables**: iceblood runs with `--without join-cache`. By default it keeps the hash tables of joins over Iceberg tables between queries, which Quixote's suite doesn't allow.
 - **Pivot**: our macOS build of its 0.1.2, without profile-guided optimization, because its authors release it for Linux only. See [ClickBench](clickbench.md#method).
-- **Quixote**: its SQL row is built from source; the second one is the package its authors publish on PyPI, 2% faster here by the total. The README shows the first.
+- **Quixote**: its SQL row is built from source; the second one is the package its authors publish on PyPI, 2% faster here by the total. The [summary](README.md) shows the first.
 - **Lakeserve** is a server too, asked over a local connection. By default it keeps query results, the hash tables of joins, and which blocks of a file a filter matched nowhere. All three are off (`lakeserve.reuse.enabled=false`, `parquet.condition_cache_size_limit=0`), because Quixote's suite allows no engine to keep results or parts of them.
 - **Hand-written plans**: Quixote and Polars run query plans written by hand for TPC-H, which skips SQL parsing and optimization. The other rows start from SQL text.
 
