@@ -223,6 +223,39 @@ try:
     S.rollback(turn); same(rows)
     print('conflict: 40001, and DDL is refused')
 
+    if not MYSQL:
+        # Rows that go by others of the table conflict with the deletes of those, wherever they are. DuckDB refuses every insert into a table
+        # from which others deleted, also those that go by nothing.
+        new = "when not matched then insert values (s.k, 'mine')"
+        looks = (
+            f'merge into lake.seen t using (values (5), (50)) s(k) on t.k = s.k {new}',
+            f"merge into lake.seen t using (values (2), (50)) s(k) on t.k = s.k when matched then update set v = 'mine' {new}",
+            "insert into lake.seen select k + 100, v from lake.seen",
+            "insert into lake.seen select k + 100, v from LAKE.Main.SEEN",
+            "insert into lake.seen select 70, 'mine' where (select count(*) from lake.seen) = 6",
+            "with w as (from lake.seen) insert into lake.seen select k + 100, v from w",
+            "insert into lake.seen select k + 100, v from lake.all_seen",
+            "update lake.seen set v = (select max(k)::varchar from lake.seen) where k = 2",
+            "delete from lake.seen where k < (select count(*) - 4 from lake.seen)",
+        )
+        beside = ("insert into lake.seen values (70, 'mine')", "insert into lake.seen select id, note from lake.orders", "update lake.seen set v = 'mine' where k = 2", "delete from lake.seen where k = 2")
+        for inline in (0, 10):
+            for mine, theirs in [(m, t) for m in looks + beside for t in ('delete from seen where k = 5', 'delete from seen where k > 3', "update seen set v = 'theirs' where k = 5")]:
+                # DuckDB adds the row that it updates, which UPDATE and DELETE don't go beside. In the catalog itself it keeps the row's id, which
+                # isn't told from the old row yet.
+                if theirs[0] == 'u' and (inline or mine in beside[2:]): continue
+                duck('drop view if exists all_seen'); duck('drop table if exists seen'); duck('create table seen (k int, v varchar)'); duck('create view all_seen as from seen')
+                for q in ("insert into seen select i, 'old' from range(1, 4) r(i)", "insert into seen select i, 'old' from range(4, 7) r(i)"): duck(q, inline)
+                turn = S.begin(mine); duck(theirs, inline); now = duck('from seen order by all')
+                said = S.commit(turn); after = duck('from seen order by all')
+                assert said == ('40001' if mine in looks else None) and (after == now) == (mine in looks), (inline, mine, theirs, said, after)
+            # A statement that changed nothing went by the rows as well. Rows that others add don't matter to INSERT, as in DuckDB.
+            turn = S.begin(f'merge into lake.seen t using (values (1)) s(k) on t.k = s.k {new}', "insert into lake.seen values (71, 'mine')")
+            duck('delete from seen where k = 1', inline); assert S.commit(turn) == '40001', duck('from seen')
+            turn = S.begin(looks[2]); duck("insert into seen values (9, 'theirs')", inline); assert S.commit(turn) is None
+            assert '9,theirs' in duck('from seen') and '109,theirs' not in duck('from seen')
+        print('rows that go by rows which others delete conflict')
+
     if FILE:
         # Another connection that keeps the file locked delays COMMIT, and doesn't fail it.
         turn = S.begin(*change)
