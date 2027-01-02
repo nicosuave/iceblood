@@ -30,6 +30,10 @@ pub struct RowScanPlan {
     pub require_exact: Vec<bool>,
     pub limit: Option<u64> = .None,
     pub limit_applied: bool = false,
+    pub order_keys: Vec<rowsource.OrderKey> = [],
+    pub order_key_names: Vec<str> = [],
+    pub order_limit: Option<u64> = .None,
+    pub order_flags: u64 = 0,
     pub has_residual_filter: bool = false,
 }
 
@@ -584,10 +588,113 @@ priv fn extract_one_row_filter(
     .None
 }
 
-/// Negotiates filter and unordered LIMIT pushdown for every row-source `Plan.Scan` in `s`.
-/// Gives EVERY `Plan.Scan` of a row source a unique table index (whether or not anything is pushed),
-/// records a `RowScanPlan` keyed by table index alone, removes exact-confirmed filters, prunes
-/// unused `extra` columns, and sets `s.row_negotiated = true`.
+/// Ordered LIMIT hint propagated from `Plan.Sort` through pure projections to `Plan.Scan`.
+priv struct OrderHint {
+    priv keys: Vec<exec.SortKey>,
+    priv limit: u64,
+    priv is_prefix: bool,
+}
+
+/// Computes `n + offset` for LIMIT/top-N pushdown, returning `.None` for `LIMIT 0`,
+/// `u64` overflow, or internal sentinel limits (`>= SENTINEL_LIMIT`).
+priv fn checked_top_limit(n: u64, offset: u64) -> Option<u64> {
+    if n == 0 || n > std.u64.MAX - offset { return .None }
+    let total: u64 = n + offset
+    if total >= SENTINEL_LIMIT { return .None }
+    .Some(total)
+}
+
+/// Whether a column of engine type `typ` and Arrow type `dt` has an exact documented sort
+/// order eligible for ordered LIMIT pushdown. Excludes collated text, nested types, null,
+/// and non-row-source internal types.
+priv fn is_order_eligible_col(typ: exec.Type, dt: arrow.DataType) -> bool {
+    let base: arrow.DataType = match dt {
+        .Dictionary { value_type, .. } => value_type.view().to_owned(),
+        other => other.clone(),
+    }
+    if base is .Null | .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Map { .. } | .Struct { .. } {
+        return false
+    }
+    match typ {
+        .Bool | .Int | .Whole(_) | .Single | .Double | .Date | .Time | .TimeNs
+            | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs
+            | .Decimal { .. } | .Text | .Blob | .Interval => true,
+        _ => false,
+    }
+}
+
+/// Remaps an `OrderHint` through a pure `Plan.Project`, keeping a leading prefix of direct
+/// column references (and `sortable()`'s `SpanOp.Total` wrapper for `Interval` columns).
+priv fn project_order_hint(oh: OrderHint, items: [(u64, exec.Ex)], columns: [ColumnInfo]) -> Option<OrderHint> {
+    let mapped: Vec<exec.SortKey> = []
+    let is_prefix: bool = oh.is_prefix
+    for k in oh.keys {
+        let found: Option<exec.SortKey> = .None
+        for (id, e) in items {
+            if id != k.id { continue }
+            if e.op == .Col {
+                let src: u64 = e.v.to_u64()
+                if src < columns.len() && k.id < columns.len() && columns[src].typ == columns[k.id].typ && !(columns[src].typ is .Collated(_) | .Nested(_) | .Null) {
+                    found = .Some(exec.SortKey { id: src, descending: k.descending, nulls_first: k.nulls_first })
+                }
+            } else if e.op == .Call(.Spans(.Total)) && e.args.len() == 1 && e.args[0].op == .Col {
+                let src: u64 = e.args[0].v.to_u64()
+                if src < columns.len() && columns[src].typ == .Interval && e.args[0].typ == .Interval {
+                    found = .Some(exec.SortKey { id: src, descending: k.descending, nulls_first: k.nulls_first })
+                }
+            }
+            break
+        }
+        match found {
+            .Some(mk) => mapped.push(move mk),
+            .None => {
+                is_prefix = true
+                break
+            }
+        }
+    }
+    if mapped.len() == 0 { return .None }
+    .Some(OrderHint { keys: move mapped, limit: oh.limit, is_prefix: is_prefix })
+}
+
+/// Resolves an `OrderHint` against a `Plan.Scan`'s schema fields, returning
+/// `(order_keys, column_names, order_limit, order_flags)` or `.None` if no leading key fits.
+priv fn resolve_order_hint(
+    oh: OrderHint,
+    rs: RowSourceTable,
+    ids: [u64],
+    fields: [u64],
+    extra: [(u64, u64)],
+    columns: [ColumnInfo],
+) -> Option<(Vec<rowsource.OrderKey>, Vec<str>, u64, u64)> {
+    let out_keys: Vec<rowsource.OrderKey> = []
+    let out_names: Vec<str> = []
+    let is_prefix: bool = oh.is_prefix
+    for k in oh.keys {
+        if k.id >= columns.len() {
+            is_prefix = true
+            break
+        }
+        let .Some(f) = field_for_col(ids, fields, extra, k.id) else {
+            is_prefix = true
+            break
+        }
+        if f >= rs.schema.len() || !is_order_eligible_col(columns[k.id].typ, rs.schema[f].data_type) {
+            is_prefix = true
+            break
+        }
+        out_keys.push(rowsource.OrderKey { column: f.to_u32(), descending: k.descending, nulls_first: k.nulls_first })
+        out_names.push(rs.schema[f].name.clone())
+    }
+    if out_keys.len() == 0 { return .None }
+    let flags: u64 = if is_prefix { rowsource.ORDER_FLAG_PREFIX } else { 0 }
+    .Some((move out_keys, move out_names, oh.limit, flags))
+}
+
+/// Negotiates filter, unordered LIMIT, and ordered LIMIT (top-N) pushdown for every row-source
+/// `Plan.Scan` in `s`. Gives EVERY `Plan.Scan` of a row source a unique table index (whether or
+/// not anything is pushed), records a `RowScanPlan` keyed by table index alone, removes
+/// exact-confirmed filters, prunes unused `extra` columns, and sets `s.row_negotiated = true`.
 priv fn negotiate_row_sources(
     mut s: Statement,
     mut tables: Vec<TableInfo>,
@@ -597,12 +704,12 @@ priv fn negotiate_row_sources(
     if !tables.any(|t: TableInfo| -> bool { t.row_source is .Some(_) }) { return }
     let plans: Vec<RowScanPlan> = []
     let claimed: Vec<bool> = [false for _ in tables]
-    s.plan = negotiate_plan(s.plan, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+    s.plan = negotiate_plan(s.plan, .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
     for i in 0..s.shared.len() {
-        s.shared[i] = negotiate_plan(s.shared[i], .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+        s.shared[i] = negotiate_plan(s.shared[i], .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
     }
     for i in 0..s.params.len() {
-        s.params[i].plan = negotiate_plan(s.params[i].plan, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+        s.params[i].plan = negotiate_plan(s.params[i].plan, .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
     }
     s.row_plans = move plans
     s.row_negotiated = true
@@ -611,6 +718,7 @@ priv fn negotiate_row_sources(
 priv fn negotiate_plan(
     p: Plan,
     limit_hint: Option<u64>,
+    order_hint: Option<OrderHint>,
     above_filtered: bool,
     mut tables: Vec<TableInfo>,
     mut claimed: Vec<bool>,
@@ -621,16 +729,36 @@ priv fn negotiate_plan(
 ) -> Plan needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
     match p {
         .Sort { input, keys, limit, offset } => {
-            let next_lim: Option<u64> = if keys.len() == 0 && limit is .Some(n) { .Some(std.u64.saturating_add(n, offset)) } else { .None }
-            let next_in: Plan = negotiate_plan(input, next_lim, false, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            let (next_lim, next_ord): (Option<u64>, Option<OrderHint>) = match limit {
+                .Some(n) => match checked_top_limit(n, offset) {
+                    .Some(total) => if keys.len() == 0 {
+                        (.Some(total), .None)
+                    } else {
+                        (.None, .Some(OrderHint { keys: keys.clone(), limit: total, is_prefix: false }))
+                    },
+                    .None => (.None, .None),
+                },
+                .None => (.None, .None),
+            }
+            let next_in: Plan = negotiate_plan(input, next_lim, next_ord, false, mut tables, mut claimed, columns, pool, opt, mut plans)?
             .Sort { input: move next_in, keys: keys.clone(), limit: limit, offset: offset }
         }
         .Project { input, items } => {
-            let next_in: Plan = negotiate_plan(input, limit_hint, above_filtered, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            let has_seq: bool = items.any(|x: (u64, exec.Ex)| -> bool { x.1.counts() })
+            let next_lim: Option<u64> = if has_seq { .None } else { limit_hint }
+            let next_ord: Option<OrderHint> = if has_seq {
+                .None
+            } else {
+                match order_hint {
+                    .Some(oh) => project_order_hint(oh, items, columns),
+                    .None => .None,
+                }
+            }
+            let next_in: Plan = negotiate_plan(input, next_lim, next_ord, above_filtered, mut tables, mut claimed, columns, pool, opt, mut plans)?
             .Project { input: move next_in, items: items.clone() }
         }
         .Filter { input, all } => {
-            let next_in: Plan = negotiate_plan(input, .None, true, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            let next_in: Plan = negotiate_plan(input, .None, .None, true, mut tables, mut claimed, columns, pool, opt, mut plans)?
             .Filter { input: move next_in, all: all.clone() }
         }
         .Scan { table, ids, fields, filter, extra } => {
@@ -648,6 +776,7 @@ priv fn negotiate_plan(
             }
             let can_filters: bool = (rs.source.abilities & rowsource.ABILITY_FILTERS) != 0
             let can_limit: bool = (rs.source.abilities & rowsource.ABILITY_LIMIT) != 0
+            let can_order: bool = (rs.source.abilities & rowsource.ABILITY_ORDER_LIMIT) != 0
             let extracted: Vec<ExtractedFilter> = []
             if can_filters {
                 for i in 0..filter.len() {
@@ -658,6 +787,18 @@ priv fn negotiate_plan(
             }
             let all_offered_exact_eligible: bool = extracted.len() == filter.len() && extracted.all(|x: ExtractedFilter| -> bool { x.exact_eligible })
             let push_limit: Option<u64> = if can_limit && !above_filtered && all_offered_exact_eligible { limit_hint } else { .None }
+            let (push_order_keys, push_order_names, push_order_limit, push_order_flags): (Vec<rowsource.OrderKey>, Vec<str>, Option<u64>, u64) =
+                if can_order && !above_filtered && all_offered_exact_eligible && push_limit is .None {
+                    match order_hint {
+                        .Some(oh) => match resolve_order_hint(oh, rs, ids, fields, extra, columns) {
+                            .Some((ks, ns, lim, fl)) => (move ks, move ns, .Some(lim), fl),
+                            .None => ([], [], .None, 0),
+                        },
+                        .None => ([], [], .None, 0),
+                    }
+                } else {
+                    ([], [], .None, 0)
+                }
             if extracted.len() == 0 && push_limit is .None {
                 plans.push(RowScanPlan {
                     table: use_table,
@@ -667,6 +808,10 @@ priv fn negotiate_plan(
                     require_exact: [],
                     limit: .None,
                     limit_applied: false,
+                    order_keys: move push_order_keys,
+                    order_key_names: move push_order_names,
+                    order_limit: push_order_limit,
+                    order_flags: push_order_flags,
                     has_residual_filter: filter.len() > 0,
                 })
                 return .Scan { table: use_table, ids: ids.clone(), fields: fields.clone(), filter: filter.clone(), extra: extra.clone() }
@@ -684,6 +829,9 @@ priv fn negotiate_plan(
                 batch_rows: rowsource.DEFAULT_BATCH_ROWS,
                 limit: push_limit,
                 want_flat: (rs.source.abilities & rowsource.ABILITY_FLAT_BATCH) != 0,
+                order_keys: push_order_keys.clone(),
+                order_limit: push_order_limit,
+                order_flags: push_order_flags,
             }
             let reply: rowsource.ScanReply = match rs.open_job {
                 .Some(tj) => scan.probe_row_scan_on(rs.name, rs.source, tj, probe_req) catch { e => fail file_error(e) },
@@ -714,6 +862,7 @@ priv fn negotiate_plan(
             for e in residual { e.columns(mut needed_extra) }
             let kept_extra: Vec<(u64, u64)> = [(id, f) for (id, f) in extra if needed_extra.contains(id)]
             let final_limit: Option<u64> = if push_limit is .Some(lim) && all_confirmed_exact && residual.len() == 0 { .Some(lim) } else { .None }
+            let keep_order: bool = push_order_limit is .Some(_) && all_confirmed_exact && residual.len() == 0
             let filter_labels: Vec<str> = [x.label.clone() for x in extracted]
             plans.push(RowScanPlan {
                 table: use_table,
@@ -723,6 +872,10 @@ priv fn negotiate_plan(
                 require_exact: move require_exact,
                 limit: final_limit,
                 limit_applied: reply.limit_applied && final_limit is .Some(_),
+                order_keys: if keep_order { move push_order_keys } else { [] },
+                order_key_names: if keep_order { move push_order_names } else { [] },
+                order_limit: if keep_order { push_order_limit } else { .None },
+                order_flags: if keep_order { push_order_flags } else { 0 },
                 has_residual_filter: residual.len() > 0,
             })
             .Scan { table: use_table, ids: ids.clone(), fields: fields.clone(), filter: move residual, extra: move kept_extra }
@@ -730,7 +883,7 @@ priv fn negotiate_plan(
         _ => {
             let children: Vec<Plan> = []
             for inp in p.inputs() {
-                children.push(negotiate_plan(inp, .None, false, mut tables, mut claimed, columns, pool, opt, mut plans)?)
+                children.push(negotiate_plan(inp, .None, .None, false, mut tables, mut claimed, columns, pool, opt, mut plans)?)
             }
             p.over(move children)
         }
@@ -757,6 +910,7 @@ priv fn describe_row_source_scan(rs: RowSourceTable, table: u64, ids: Vec<u64>, 
     }
     let pushed_parts: Vec<str> = []
     let lim_str: str = ""
+    let ord_str: str = ""
     if find_row_scan_plan(row_plans, table) is .Some(rp) {
         for i in 0..rp.filter_statuses.len() {
             match rp.filter_statuses[i] {
@@ -766,10 +920,22 @@ priv fn describe_row_source_scan(rs: RowSourceTable, table: u64, ids: Vec<u64>, 
             }
         }
         if rp.limit is .Some(n) && rp.limit_applied { lim_str = " limit=$n" }
+        if rp.order_keys.len() > 0 && rp.order_limit is .Some(n) {
+            let ks: Vec<str> = []
+            for i in 0..rp.order_keys.len() {
+                let k: rowsource.OrderKey = rp.order_keys[i]
+                let nm: str = if i < rp.order_key_names.len() { rp.order_key_names[i].clone() } else { "col${k.column}" }
+                let dir: str = if k.descending { "DESC" } else { "ASC" }
+                let nulls: str = if k.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }
+                ks.push("$nm $dir $nulls")
+            }
+            let tag: str = if (rp.order_flags & rowsource.ORDER_FLAG_PREFIX) != 0 { "order_prefix" } else { "order" }
+            ord_str = " $tag=[${std.text.join(ks, ", ")}] top=$n"
+        }
     }
     let pushed_str: str = if pushed_parts.len() > 0 { " pushed=[${std.text.join(pushed_parts, ", ")}]" } else { "" }
     let tail: str = if filter.len() > 0 { " where ${describe_all(filter)}" } else { "" }
-    "scan read_${rs.name} [${std.text.join(cols, ", ")}]$pushed_str$lim_str$tail"
+    "scan read_${rs.name} [${std.text.join(cols, ", ")}]$pushed_str$lim_str$ord_str$tail"
 }
 
 /// Lowers a `Plan.Scan` over a `RowSourceTable` into a `Pipe` backed by `scan.Relation.Rows`,
@@ -810,13 +976,15 @@ priv fn lower_row_source_scan(
             nested: t.fields[f].nested.clone(),
         })
     }
-    let (pushed_filters, req_exact, pushed_limit): (Vec<rowsource.FilterSpec>, Vec<bool>, Option<u64>) = match find_row_scan_plan(r.row_plans, table) {
-        .Some(rp) => (rp.offered_filters, rp.require_exact, rp.limit),
+    let (pushed_filters, req_exact, pushed_limit, pushed_order_keys, pushed_order_limit, pushed_order_flags): (
+        Vec<rowsource.FilterSpec>, Vec<bool>, Option<u64>, Vec<rowsource.OrderKey>, Option<u64>, u64,
+    ) = match find_row_scan_plan(r.row_plans, table) {
+        .Some(rp) => (rp.offered_filters, rp.require_exact, rp.limit, rp.order_keys, rp.order_limit, rp.order_flags),
         .None => {
             if r.row_negotiated {
                 fail wrong("internal error: row-source scan on table $table (read_${rs.name}) has no negotiated plan")
             }
-            ([], [], .None)
+            ([], [], .None, [], .None, 0)
         }
     }
     let d = ScanDraft {
@@ -840,6 +1008,7 @@ priv fn lower_row_source_scan(
     let has_spec_filters: bool = d.spec.members.len() > 0 || d.spec.ranges.len() > 0
     let has_residual: bool = filter.len() > 0 || has_spec_filters
     let final_limit: Option<u64> = if has_residual { .None } else { pushed_limit }
+    let keep_order: bool = !has_residual && pushed_order_keys.len() > 0 && pushed_order_limit is .Some(_)
     let opened_remote: bool = rs.urls.any(|u: str| -> bool { !objstore.is_local(u) })
     let row_scan = scan.RowScan {
         name: rs.name.clone(),
@@ -851,6 +1020,9 @@ priv fn lower_row_source_scan(
         filters: move pushed_filters,
         require_exact: move req_exact,
         limit: final_limit,
+        order_keys: if keep_order { move pushed_order_keys } else { [] },
+        order_limit: if keep_order { pushed_order_limit } else { .None },
+        order_flags: if keep_order { pushed_order_flags } else { 0 },
         has_residual_filter: has_residual,
         reach: t.reach.clone(),
         opened_remote: opened_remote,
