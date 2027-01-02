@@ -122,3 +122,188 @@ test "levels of a page of many entries are checked" {
     bitset_reset(mut bits, 600_000, false)?
     assert (try open_runs(src, page, 600_000, 1, 3, mut bits)) is .Err(_)
 }
+
+test "row cursor reuses level and entry buffers across pages and RowRoom respects budget" {
+    // Build a two-page list<i64> column where a row straddles the page boundary, plus a clean-boundary page.
+    let schema: Vec<SchemaElement> = [schema_group("root", .Required, 1, .None), schema_group("l", .Optional, 1, .None), schema_group("list", .Repeated, 1, .None), schema_leaf("element", .Optional, .Int64, .None, .None)]
+    let m: FileMetaData = make_metadata(schema)?
+    let want: Vec<(u32, u32, i64)> = []
+    let p1: PageMaker = PageMaker.new(3, 1)
+    let p2: PageMaker = PageMaker.new(3, 1)
+    // Page 1: 500 complete rows + the first 3 elements of row 500.
+    for row in 0..500 {
+        for j in 0..3 {
+            let r: u32 = if j == 0 { 0 } else { 1 }
+            let v: i64 = (row * 10 + j).to_i64()
+            p1.reps.push(r)
+            p1.defs.push(3)
+            p1.there += 1
+            for b in 0..8 { p1.plain.push(((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+            want.push((r, 3, v))
+        }
+    }
+    for j in 0..3 {
+        let r: u32 = if j == 0 { 0 } else { 1 }
+        let v: i64 = (5000 + j).to_i64()
+        p1.reps.push(r)
+        p1.defs.push(3)
+        p1.there += 1
+        for b in 0..8 { p1.plain.push(((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+        want.push((r, 3, v))
+    }
+    p1.rows = 501
+    // Page 2: remaining 2 elements of row 500 (rep=1), followed by 500 more complete rows.
+    for j in 3..5 {
+        let v: i64 = (5000 + j).to_i64()
+        p2.reps.push(1)
+        p2.defs.push(3)
+        p2.there += 1
+        for b in 0..8 { p2.plain.push(((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+        want.push((1, 3, v))
+    }
+    for row in 501..1001 {
+        for j in 0..3 {
+            let r: u32 = if j == 0 { 0 } else { 1 }
+            let v: i64 = (row * 10 + j).to_i64()
+            p2.reps.push(r)
+            p2.defs.push(3)
+            p2.there += 1
+            for b in 0..8 { p2.plain.push(((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+            want.push((r, 3, v))
+        }
+    }
+    p2.rows = 500
+    let file: Vec<u8> = []
+    file.push_bytes("PAR1")
+    p1.write(mut file)?
+    p2.write(mut file)?
+    let g: RowGroup = make_group(m, 1001)
+    if g.columns[0].meta_data is .Some(given) {
+        let cm: ColumnMetaData = given.clone()
+        cm.num_values = (p1.entries() + p2.entries()).to_i64()
+        cm.data_page_offset = 4
+        cm.total_compressed_size = (file.len() - 4).to_i64()
+        g.columns[0].meta_data = .Some(move cm)
+    }
+    m.row_groups = [move g]
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    let src = Source { bytes: file, kept: none }
+    let names: StrTable = StrTable.new()
+    // First pass: decode both pages and capture RowRoom within budget.
+    let c1: RowCursor = RowCursor.new(cursor_open(file, leveled_spec(m, 0, 0)?, 4, file.len() - 4)?, 1001, .Numbers)
+    let got1: Vec<(u32, u32, i64)> = []
+    let left: u64 = 1001
+    while left > 0 {
+        let step: u64 = std.num.min(left, 128)
+        c1.read(src, step, mut names)?
+        for i in c1.at..c1.end { got1.push((c1.reps[i], c1.defs[i], c1.words[i])) }
+        left -= step
+    }
+    assert got1 == want
+    let cap_words: u64 = c1.words.cap()
+    assert cap_words >= 1500
+    let budget: u64 = 1 << 20
+    let room: RowRoom = c1.take_room(mut budget)
+    assert room.bytes() > 0 && room.bytes() <= (1 << 20)
+    // Second pass: reuse RowRoom in a fresh RowCursor and verify capacity is retained and values match.
+    let c2: RowCursor = RowCursor.new_with(cursor_open(file, leveled_spec(m, 0, 0)?, 4, file.len() - 4)?, 1001, .Numbers, move room)
+    assert c2.words.cap() == cap_words
+    let got2: Vec<(u32, u32, i64)> = []
+    left = 1001
+    while left > 0 {
+        let step: u64 = std.num.min(left, 200)
+        c2.read(src, step, mut names)?
+        for i in c2.at..c2.end { got2.push((c2.reps[i], c2.defs[i], c2.words[i])) }
+        left -= step
+    }
+    assert got2 == want
+    // Zero budget releases all buffers.
+    let zero: u64 = 0
+    let empty: RowRoom = c2.take_room(mut zero)
+    assert empty.bytes() == 0
+}
+
+test "row cursor clears swapped scratch level vectors across normal pages after a larger page" {
+    // Page 1 has 100 entries (leaving non-zero repeat_codes/level_codes if not swapped cleanly),
+    // followed by Page 2 with 400 entries and Page 3 with 100 entries, checking exact alignment.
+    let schema: Vec<SchemaElement> = [schema_group("root", .Required, 1, .None), schema_group("l", .Optional, 1, .None), schema_group("list", .Repeated, 1, .None), schema_leaf("element", .Optional, .Int64, .None, .None)]
+    let m: FileMetaData = make_metadata(schema)?
+    let want: Vec<(u32, u32, i64)> = []
+    let p1: PageMaker = PageMaker.new(3, 1)
+    let p2: PageMaker = PageMaker.new(3, 1)
+    let p3: PageMaker = PageMaker.new(3, 1)
+    // Page 1: 1 row of 100 elements (exceeds the 64-element stack stash if straddling, here ends mid-row).
+    for j in 0..80 {
+        let r: u32 = if j == 0 { 0 } else { 1 }
+        let v: i64 = j.to_i64()
+        p1.reps.push(r)
+        p1.defs.push(3)
+        p1.there += 1
+        for b in 0..8 { p1.plain.push(((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+        want.push((r, 3, v))
+    }
+    p1.rows = 1
+    // Page 2: finishes row 0 with 20 elements, plus 100 complete 2-element rows.
+    for j in 80..100 {
+        let v: i64 = j.to_i64()
+        p2.reps.push(1)
+        p2.defs.push(3)
+        p2.there += 1
+        for b in 0..8 { p2.plain.push(((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+        want.push((1, 3, v))
+    }
+    for row in 1..101 {
+        for j in 0..2 {
+            let r: u32 = if j == 0 { 0 } else { 1 }
+            let v: i64 = (row * 1000 + j).to_i64()
+            p2.reps.push(r)
+            p2.defs.push(3)
+            p2.there += 1
+            for b in 0..8 { p2.plain.push(((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+            want.push((r, 3, v))
+        }
+    }
+    p2.rows = 100
+    // Page 3: 50 complete 2-element rows after `repeat_codes`/`level_codes` had non-zero length from Page 2.
+    for row in 101..151 {
+        for j in 0..2 {
+            let r: u32 = if j == 0 { 0 } else { 1 }
+            let v: i64 = (row * 1000 + j).to_i64()
+            p3.reps.push(r)
+            p3.defs.push(3)
+            p3.there += 1
+            for b in 0..8 { p3.plain.push(((v.to_u64() >> (b * 8)) & 255).to_u8()) }
+            want.push((r, 3, v))
+        }
+    }
+    p3.rows = 50
+    let file: Vec<u8> = []
+    file.push_bytes("PAR1")
+    p1.write(mut file)?
+    p2.write(mut file)?
+    p3.write(mut file)?
+    let g: RowGroup = make_group(m, 151)
+    if g.columns[0].meta_data is .Some(given) {
+        let cm: ColumnMetaData = given.clone()
+        cm.num_values = (p1.entries() + p2.entries() + p3.entries()).to_i64()
+        cm.data_page_offset = 4
+        cm.total_compressed_size = (file.len() - 4).to_i64()
+        g.columns[0].meta_data = .Some(move cm)
+    }
+    m.row_groups = [move g]
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    let src = Source { bytes: file, kept: none }
+    let names: StrTable = StrTable.new()
+    let c: RowCursor = RowCursor.new(cursor_open(file, leveled_spec(m, 0, 0)?, 4, file.len() - 4)?, 151, .Numbers)
+    let got: Vec<(u32, u32, i64)> = []
+    let left: u64 = 151
+    while left > 0 {
+        let step: u64 = std.num.min(left, 32)
+        c.read(src, step, mut names)?
+        for i in c.at..c.end { got.push((c.reps[i], c.defs[i], c.words[i])) }
+        left -= step
+    }
+    assert got == want
+}
