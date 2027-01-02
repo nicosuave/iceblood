@@ -78,11 +78,12 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | Page | Description |
 |---|---|
 | [Architecture](architecture.md) | Engine design with source links: metadata, adaptive planning, scan scheduling, execution, memory, commits, the server, and the package map |
+| [Current limitations](limitations.md) | Maturity, cloud services, SQL, access control, memory, file formats, and platforms |
 | [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
 | [Pipe protocol](pipe.md) | `iceblood pipe`: sessions over standard input and output, for language bindings |
 | [Native extensions](extensions.md) | Loading trusted native shared-library extensions: scalar, aggregate, table functions, custom types, and external file-format row sources |
 | [Writing a table source](table-sources.md) | Adding a table format: the contract for `ATTACH`, schema, file lists, statistics, and deletion vectors, with a reference implementation |
-| [Benchmarks](benchmarks/README.md) | TPC-H, TPC-DS, layout, concurrent stream, and event query reports |
+| [Benchmarks](benchmarks/README.md) | Results and reports: TPC-H and TPC-DS on Iceberg in R2, TPC-H and ClickBench on local Parquet |
 | [Benchmark methodology](benchmarks/methodology.md) | Engine versions, machines, settings and commands of every benchmark, and what favors iceblood |
 
 <!-- the site ends here -->

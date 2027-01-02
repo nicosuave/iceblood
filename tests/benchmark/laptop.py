@@ -1,5 +1,5 @@
 """laptop.py [--short] SAMPLES.csv..: the tables of the laptop reports in docs/benchmarks, as Markdown, from every timed run
-(engine,version,round,query,run,ms). --short prints only the README's table: no counts, and one row where an engine has two builds or settings.
+(engine,version,round,query,run,ms). --short prints only the table for docs/benchmarks/README.md: no counts, and one row where an engine has two builds or settings.
 A query's time is the median over the rounds of each round's median; speedups are geometric means of the other engine's time divided by iceblood's."""
 import csv, statistics, sys
 from collections import defaultdict
