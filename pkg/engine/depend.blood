@@ -66,8 +66,18 @@ priv fn sunk(p: Plan, mut all: Vec<exec.Ex>) -> Plan {
 priv fn flatten(mut b: Binder, left: Plan, right: Plan, join: JoinInfo) -> Plan fails { exec.Error } {
     let j: JoinInfo = join.clone()
     j.depend = false
+    if j.kind == .Inner && j.on.len() == 0 && right is .Project { input: .One, items } {
+        // The volatile left operand of a quantified comparison belongs to the outer row.
+        let all: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in left.outputs()]
+        all.append_cloned(items)
+        return Plan.Project { input: left.clone(), items: move all }
+    }
     let outer: Vec<u64> = right.outer_columns()
     if outer.len() == 0 { return Plan.Join { left: left.clone(), right: independent(mut b, right)?, join: move j } }
+    if right is .Apply { input: .One, scan, .. } && (j.kind is .Inner | .Left) && !j.single && !j.stands() {
+        // The pipeline itself keeps the outer row through every batch of this cursor.
+        return Plan.Apply { input: left.clone(), scan: scan.clone(), on: [e.clone() for e in j.on if !e.is_true()], keep: j.kind == .Left }
+    }
     if reads_last(mut b, left, right, j)? is .Some(p) { return p.clone() }
     let ids: Vec<u64> = left.outputs()
     let whole: Plan = left.clone()
@@ -250,7 +260,7 @@ priv fn given(mut b: Binder, p: Plan, g: Given) -> (Plan, Vec<u64>) fails { exec
     let below: Vec<Plan> = []
     let d: Vec<u64> = []
     match p {
-        .Filter { input, .. } | .Project { input, .. } | .Unnest { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } => {
+        .Filter { input, .. } | .Project { input, .. } | .Unnest { input, .. } | .Apply { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } => {
             let (q, at) = given(mut b, input, g)?
             below.push(move q)
             d = move at
@@ -284,7 +294,9 @@ priv fn given(mut b: Binder, p: Plan, g: Given) -> (Plan, Vec<u64>) fails { exec
         }
         .Cut { input, keys, limit, offset, percent } => (cut_each(mut b, input, keys, limit, offset, percent, d)?, move d),
         .Sort { input, keys, limit, offset } => {
+            if limit == .Some(0) { return (no_rows(input), move d) }
             if limit is .None && offset == 0 { return (input.clone(), move d) }
+            if keys.len() == 0 && cursor_slice(input, g.query, limit, offset) is .Some(sliced) { return (sliced.clone(), move d) }
             // So many rows of each.
             let n: u64 = new_column(mut b, "", .Int)
             let call = exec.WindowCall { id: n, kind: .RowNumber, args: [], partition: d.clone(), order: keys.clone(), from: .Start, to: .End }
@@ -379,6 +391,25 @@ priv fn given_groups(mut b: Binder, input: Plan, agg: AggInfo, d: Vec<u64>, g: G
     }
     for i in 0..d.len() { a.keys.push((keys[i], col(b, d[i]))) }
     if agg.keys.len() > 0 { return (Plan.Aggregate { input: input.clone(), agg: move a }, move keys) }
+    if agg.aggs.any(|x: exec.Agg| -> bool { x.kind is .Extension(_) }) {
+        // Keep a group for every outer key. The row added by the left join
+        // belongs to no aggregate, even one that accepts nulls.
+        let all: Vec<u64> = copies(mut b, d)
+        let source: Plan = Plan.Shared { query: g.query, ids: all.clone(), from: g.from.clone() }
+        let marker: u64 = new_column(mut b, "", .Bool)
+        let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in input.outputs()]
+        items.push((marker, exec.Ex.truth(true)))
+        let marked: Plan = Plan.Project { input: input.clone(), items: move items }
+        let on: Vec<exec.Ex> = [same(b, all[i], d[i]) for i in 0..d.len()]
+        let joined: Plan = Plan.Join { left: move source, right: move marked, join: JoinInfo { kind: .Left, on: move on } }
+        for i in 0..keys.len() { a.keys[i].1 = col(b, all[i]) }
+        for item in mut a.aggs {
+            let mask = exec.Ex.col(marker, .Bool)
+            if item.filter.len() == 0 { item.filter = [move mask] }
+            else { item.filter = [exec.Ex { op: .Case, typ: .Bool, args: [move mask, exec.Ex.all(item.filter.clone()), exec.Ex.truth(false)] }] }
+        }
+        return (Plan.Aggregate { input: move joined, agg: move a }, move keys)
+    }
     // Without keys there is a row even for values that nothing was found for.
     let items: Vec<(u64, exec.Ex)> = []
     for i in 0..a.aggs.len() {
@@ -460,6 +491,11 @@ priv fn mapped_here(p: Plan, from: Vec<exec.Ex>, ids: Vec<u64>) -> Plan {
     match p {
         .Filter { input, all } => Plan.Filter { input: input.clone(), all: [regroup(e, from, ids) for e in all] },
         .Project { input, items } => Plan.Project { input: input.clone(), items: [(id, regroup(e, from, ids)) for (id, e) in items] },
+        .Apply { input, scan, on, keep } => {
+            let x: exec.ExtensionScan = scan.clone()
+            x.args = [regroup(e, from, ids) for e in scan.args]
+            Plan.Apply { input: input.clone(), scan: move x, on: [regroup(e, from, ids) for e in on], keep: keep }
+        }
         .Unnest { input, lists, ids: made, place, keep } => Plan.Unnest { input: input.clone(), lists: [regroup(e, from, ids) for e in lists], ids: made.clone(), place: place, keep: keep },
         .Join { left, right, join } => {
             let j: JoinInfo = join.clone()
@@ -486,4 +522,22 @@ priv fn mapped_here(p: Plan, from: Vec<exec.Ex>, ids: Vec<u64>) -> Plan {
         }
         _ => p.clone(),
     }
+}
+
+/// A plain LIMIT can count the matches of one cursor, including a WHERE directly
+/// on it. The enclosing join's ON condition still applies after the slice.
+priv fn cursor_slice(p: Plan, query: u64, limit: Option<u64>, offset: u64) -> Option<Plan> {
+    if p is .Project { input, .. } { return .Some(p.over([cursor_slice(input, query, limit, offset)?])) }
+    let predicates: Vec<exec.Ex> = []
+    let source: Plan = if p is .Filter { input, all } {
+        predicates = all.clone()
+        input.clone()
+    } else { p.clone() }
+    let .Apply { input, scan, on, keep } = source else { return .None }
+    if keep || on.len() > 0 || scan.limit is .Some(_) || scan.offset != 0 { return .None }
+    if !(input is .Shared { query: q, .. } && q == query) { return .None }
+    let x: exec.ExtensionScan = scan.clone()
+    x.limit = limit
+    x.offset = offset
+    .Some(.Apply { input: input.clone(), scan: move x, on: move predicates, keep: false })
 }

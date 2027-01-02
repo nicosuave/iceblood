@@ -24,6 +24,7 @@ Tables are found through Iceberg REST catalogs. Attach yours once, in ~/.icebloo
 Then `orders` is prod.sales.orders, and any other table is `namespace.table` or `catalog.namespace.table`. In double quotes a name can also be a path
 or an s3://, gs://, abfss://, az:// or http(s):// URL, of a table's directory or of Parquet files.
 
+  --extension PATH[=CONFIG]  load a trusted local native extension (repeatable)
   --namespace NAME   the namespace of names without one, instead of what USE says
   --init PATH        run this file first instead of ~/.iceblood/init.sql, as the variable ICEBLOOD_INIT does
   --no-init          run neither
@@ -68,6 +69,7 @@ the catalog. The README lists them.
 
 priv struct Args {
     priv words: Vec<str>,
+    priv extensions: Vec<str> = [],
     priv file: str,
     priv start: engine.Start,
     priv opt: scan.ScanOptions,
@@ -97,6 +99,7 @@ priv struct BadArg { msg: str }
 priv struct Options {
     @cli.Command(positional: true, allow_hyphen_values: true) pub words: Vec<str>,
     @cli.Command(last_wins: true) pub file: str = "",
+    @cli.Command(long: "extension") pub extensions: Vec<str>,
     @cli.Command(last_wins: true, long: "namespace") pub space: str = "",
     @cli.Command(last_wins: true) pub folder: str = "",
     @cli.Command(last_wins: true) pub init: str = "",
@@ -155,7 +158,7 @@ priv fn parse(xs: Vec<str>) -> Args needs { std.os.Libc, objstore.Machine, std.s
         .Some(shell.mode_called(name) ?? fail BadArg { msg: "--mode needs one of ${std.text.join(shell.mode_names(), ", ")}" })
     } else { .None }
     let a = Args {
-        words: move o.words, file: move o.file, opt: opt, mode: mode,
+        words: move o.words, extensions: move o.extensions, file: move o.file, opt: opt, mode: mode,
         start: engine.Start { space: move o.space, folder: move o.folder, init: move o.init, bare: o.no_init, safe: o.safe_mode },
         memory: if o.memory is .Some(n) { .Some(std.u64.saturating_mul(n, 1_000_000)) } else { .None },
         cache: if o.cache_memory is .Some(n) { .Some(std.u64.saturating_mul(n, 1_000_000)) } else { .None },
@@ -224,7 +227,11 @@ pub fn main() -> u8 {
             }
             if given.len() > 0 && given[0] == "login" { return server.login_command(given[1..given.len()].to_vec()) }
             if given.len() > 0 && given[0] == "auth" { return server.auth_command(given[1..given.len()].to_vec()) }
-            if !serves { return run_traced(given) }
+            if !serves {
+                return provide { std.Unsafe } {
+                    provide { extension.Loader, extension.CallApi } { run_traced(given) }
+                }
+            }
             let rest: Vec<str> = given[1..given.len()].to_vec()
             // A command's layer, though a server has no limit: with another one, all of the engine would be compiled a second time.
             provide { std.tasks.Tasks = Tasks.Narrow(std.u64.MAX) } {
@@ -242,22 +249,40 @@ pub layer Tasks.Narrow(most: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
 
 /// Does what `words` ask for, and says what went wrong. Statements are traced by `out`.
 priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u8
-    needs { std.sys.Tty, std.sys.Signals, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    needs { extension.Loader, extension.CallApi, std.Unsafe, std.sys.Tty, std.sys.Signals, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
 {
     try {
         let a: Args = parse(words)?
         let first: str = if a.words.len() > 0 { a.words[0].clone() } else { "" }
-        provide { std.tasks.Tasks = Tasks.Narrow(a.opt.workers) } {
-            match first {
-                "tables" => list(a)?,
-                "fetch" => fetch(a)?,
-                "pipe" => answer_pipe(a, out)?,
-                "notebook" => if a.engine { answer_window(a, out)? } else { open_window(a, words)? },
-                "" if a.file.len() == 0 => run_shell(a, out, stops)?,
-                _ => run_sql(a, out, stops)?,
-            }
+        if a.extensions.len() == 0 { return execute_local(a, first, words, out, stops)? }
+        if a.start.safe { fail BadArg { msg: "--safe-mode disables --extension" } }
+        if first is "notebook" | "tables" | "fetch" | "serve" | "mcp" | "login" | "auth" | "adbc-child" { fail BadArg { msg: "--extension requires local SQL, the shell or pipe" } }
+        // Parked callbacks still occupy carriers. Reserve the caller, memory
+        // governor, signal and trace tasks, and pipe reader and cancellation.
+        let own: u64 = 2 + (if stops.watched { 1 } else { 0 }) + (if out is .Some(_) { 1 } else { 0 })
+        if first == "pipe" { own += 2 } else if stops.watched || stops.shell { own += 1 }
+        let carriers: u64 = std.tasks.Tasks.carrier_limit()
+        if carriers <= own { fail BadArg { msg: "too few worker threads for --extension" } }
+        // Leave two shares for scan and execution workers, as in server.engine_threads.
+        let room: u64 = std.num.max((carriers - own) / 3, 1)
+        let workers: u64 = std.num.min(a.opt.workers, std.num.min(std.tasks.Tasks.width(), room))
+        let queue = std.sync.Channel.new<extension.Request>(workers)
+        defer extension.release(move queue)
+        let modules: Vec<extension.Module> = []
+        defer close_extensions(a, modules)
+        register_extensions(mut a, mut modules, queue, workers)?
+        let n: u64 = if a.start.extensions.any(|f: extension.Function| -> bool { f.flags & 8 != 0 }) { workers } else { 1 }
+        let serial: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        defer { let _ = serial.into_inner() }
+        scope {
+            let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..n { crew.push_linear(fork { extension.serve(queue, serial) }) }
+            defer { crew.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| { t.join_ok() }) }
+            defer queue.close()
+            execute_local(a, first, words, out, stops)?
         }
     } catch {
+        extension.Error.Message { what } => { complain(what); 1 }
         cli.Usage { code, kind, message, .. } => {
             if code == 0 {
                 let page: str = match kind {
@@ -288,6 +313,22 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u
         std.Malformed { .. } => { complain("the query isn't UTF-8 text"); 1 }
         // After a signal its files are removed while it runs, and that isn't what went wrong.
         e => { if stops.code.load(.Acquire) == 0 { complain(engine.reason(e)) }; 1 }
+    }
+}
+
+priv fn execute_local(a: Args, first: str, words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u8
+    needs { std.sys.Tty, std.sys.Signals, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { BadArg, engine.Error, objstore.StoreError, std.sys.IoError, std.Malformed }
+{
+    provide { std.tasks.Tasks = Tasks.Narrow(a.opt.workers) } {
+        match first {
+            "tables" => list(a)?,
+            "fetch" => fetch(a)?,
+            "pipe" => answer_pipe(a, out)?,
+            "notebook" => if a.engine { answer_window(a, out)? } else { open_window(a, words)? },
+            "" if a.file.len() == 0 => run_shell(a, out, stops)?,
+            _ => run_sql(a, out, stops)?,
+        }
     }
 }
 

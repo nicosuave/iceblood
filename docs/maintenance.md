@@ -104,7 +104,7 @@ CALL system.remove_orphan_files(table => 'sales.orders');
 > [!WARNING]
 > Files that are newer than 24 hours can belong to a running statement, so `older_than` must lie further back. Don't store anything else under a table's location: this procedure deletes every file there that the table's metadata doesn't name.
 
-In a [SQL catalog](storage.md#iceberg-sql-catalogs-postgresql) the procedure fails if the metadata of another table or view of the database is in the table's directory. PyIceberg and Spark put tables there when a name is used again after a rename, and so did iceblood up to 0.5.0 if two sessions created the same name at once. `CREATE TABLE ... AS SELECT` from one of the two gives its rows a directory of their own. Files of tables that were dropped count as orphans.
+In a [SQL catalog](storage.md#iceberg-sql-catalogs-postgresql) the procedure fails if the metadata of another table or view of the database is in the table's directory. PyIceberg and Spark put tables there when a name is used again after a rename, and so did iceblood up to 0.5.1 if two sessions created the same name at once. `CREATE TABLE ... AS SELECT` from one of the two gives its rows a directory of their own. Files of tables that were dropped count as orphans.
 
 ## Rolling back
 

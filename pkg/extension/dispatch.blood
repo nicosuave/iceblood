@@ -1,0 +1,383 @@
+/// The interpreter has no FFI authority. Only the local command can create a
+/// connection to a native worker. Bound plans carry a checked handle, never
+/// an executable pointer. Commands and replies travel once per batch.
+namespace extension
+
+@derive(Copy)
+priv enum Work {
+    Scalar
+    Start
+    Update
+    Partial
+    Combine
+    Finish
+    Destroy
+    Open
+    Next(u64)
+}
+
+priv enum Value {
+    Started(u64)
+    Batch(Column)
+    Rows((Vec<Column>, u64))
+    Done
+}
+
+/// A worker can have unlimited memory. Still bound cumulative copies of
+/// aliased strings, allowing a full 512 MiB value plus its frame and slots.
+priv const MAX_BATCH_BYTES: u64 = 1024 * 1024 * 1024
+
+/// Parallel slices draw from the same batch allowance. Reserving before
+/// memcpy lets one slice use another's spare room without overcommitting.
+priv linear struct BatchRoom {
+    most: u64,
+    shared: Option<std.sync.Shared<std.sync.Mutex<u64>>> = .None,
+}
+
+priv fn drop_room(move room: BatchRoom) {
+    let BatchRoom { most, shared } = move room
+    if move shared is .Some(s) { s.release_mutex() }
+}
+
+pub linear struct Request {
+    room: BatchRoom,
+    work: Work,
+    parallel: bool,
+    address: u64,
+    state: u64,
+    other: u64,
+    args: Vec<Column>,
+    count: u64,
+    reply: std.sync.Sink<Result<Value, Error>>,
+}
+
+priv linear struct Target {
+    send: std.sync.Sink<Request>,
+    address: u64,
+    args: Vec<u64>,
+    shapes: std.sync.Shared<Vec<Shape>>,
+    result: u64,
+    flags: u64,
+    workers: u64,
+}
+
+priv fn discard_request(move r: Request) {
+    let Request { room, work, parallel, address, state, other, args, count, reply } = move r
+    drop_room(move room)
+    reply.close()
+    reply.release()
+}
+
+pub fn release(move calls: std.sync.Channel<Request>) {
+    calls.close_drain(|move r: Request| { discard_request(move r) })
+}
+
+priv fn drop_target(move t: Target) {
+    let Target { send, address, args, shapes, result, flags, workers } = move t
+    shapes.release()
+    send.release()
+}
+
+pub fn bind(calls: std.sync.Channel<Request>, f: Function, workers: u64) -> Function fails { Error } {
+    let t = Target {
+        send: calls.sink(), address: f.address, args: f.args.clone(), result: f.result, flags: f.flags,
+        shapes: std.sync.Shared.new<Vec<Shape>>(f.shapes.clone()), workers: if f.flags & 8 == 0 { 1 } else { workers },
+    }
+    let h: u64 = match std.hot.try_box_new_shared<Target>(move t) {
+        .Ok(key) => key,
+        .Err(t) => {
+            drop_target(move t)
+            fail .Message { what: "too many native functions" }
+        },
+    }
+    let bound = f.clone()
+    bound.address = h
+    move bound
+}
+
+/// Called after the last query and before closing the libraries.
+pub fn unbind(f: Function) { drop_target(std.hot.box_into_inner<Target>(f.address)) }
+
+/// A lease lasts only long enough to read metadata or share a sender. Never
+/// wait for the worker while holding one, even if the callback fails.
+priv fn target<T: ?Discard>(key: u64, read: |Target| -> T) -> T {
+    let tag = std.hot.box_key<Target>()
+    loop {
+        match std.hot.try_box_lease<Target>(key, tag) {
+            .Claimed(pair) => {
+                let (lease, t) = move pair
+                let x: T = read(t)
+                std.hot.box_restore(move lease, move t)
+                return move x
+            },
+            .Busy => continue,
+            .Invalid => { assert false },
+        }
+    }
+}
+
+pub fn arg_kind(address: u64, index: u64) -> u64 { target<u64>(address, |t: Target| -> u64 { t.args[index] }) }
+pub fn flags(address: u64) -> u64 { target<u64>(address, |t: Target| -> u64 { t.flags }) }
+pub fn result_kind(address: u64) -> u64 { target<u64>(address, |t: Target| -> u64 { t.result }) }
+
+/// A reply has its own slot. No worker waits for a caller to finish submitting
+/// the rest of a batch or for a different callback to finish.
+priv linear struct Pending {
+    reply: std.sync.Channel<Result<Value, Error>>,
+}
+
+priv fn submit(work: Work, key: u64, state: u64, other: u64, move args: Vec<Column>, count: u64, move room: BatchRoom) -> Pending {
+    let (send, address, parallel) = target<(std.sync.Sink<Request>, u64, bool)>(key, |t: Target| -> (std.sync.Sink<Request>, u64, bool) { (t.send.share(), t.address, t.workers > 1) })
+    defer send.release()
+    let reply = std.sync.Channel.new<Result<Value, Error>>(1)
+    let request = Request { room: move room, work, parallel, address, state, other, args: move args, count, reply: reply.sink() }
+    match send.send(move request) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => discard_request(move item),
+    }
+    Pending { reply: move reply }
+}
+
+priv fn receive(p: Pending) -> Value fails { Error } {
+    let answer = p.reply.recv() catch { std.sync.ChannelClosed => fail .Message { what: "extension worker stopped" } }
+    match move answer {
+        .Ok(v) => move v,
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn release_reply(move p: Pending) {
+    let Pending { reply } = move p
+    reply.release()
+}
+
+/// Check owned bytes on both sides of a call. Native owners have already
+/// been released when we inspect the result. Borrow no dispatch lease while
+/// walking a potentially large column.
+priv fn check_packed(key: u64, mut c: Column, count: u64, source: str, scratch: u64) fails { Error } {
+    if c.kind < NESTED { return }
+    let shapes = target<std.sync.Shared<Vec<Shape>>>(key, |t: Target| -> std.sync.Shared<Vec<Shape>> { t.shapes.share() })
+    defer shapes.release()
+    let ok: Result<bool, Error> = shapes.with(|types: Vec<Shape>| -> Result<bool, Error> {
+        if c.kind - NESTED >= types.len() || c.valid.len() != count || c.texts.len() != count || c.bits.len() != 0 || c.high.len() != 0 { return .Ok(false) }
+        for i in 0..count {
+            if c.valid[i] == 0 { continue }
+            let size: u64 = c.texts[i].len()
+            if c.valid[i] != 1 || size > MAX_VALUE_BYTES { return .Ok(false) }
+            match (try valid_packed_with_limit(types, c.kind, mut c.texts[i].slice_mut(0, size), scratch)) {
+                .Ok(true) => {},
+                other => return other.clone(),
+            }
+        }
+        .Ok(true)
+    })
+    match move ok {
+        .Ok(true) => {},
+        .Ok(false) => fail .Message { what: "invalid nested extension $source" },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn check_output(key: u64, mut c: Column, count: u64, most: u64) fails { Error } {
+    if c.kind < NESTED { return }
+    // All slices have released their native buffers. Only the copied output
+    // and its row slots still share room with map validation.
+    let left: u64 = most
+    output_room(mut left, count * 25, false)?
+    for bytes in c.texts { output_room(mut left, bytes.len(), false)? }
+    check_packed(key, mut c, count, "result", left)?
+}
+
+priv fn send_call(work: Work, key: u64, state: u64, other: u64, args: Vec<Column>, count: u64, most: u64 = 0) -> Value fails { Error } {
+    let owned = args.clone()
+    for c in mut owned { check_packed(key, mut c, count, "argument", most)? }
+    let p = submit(work, key, state, other, move owned, count, BatchRoom { most })
+    defer release_reply(move p)
+    receive(p)?
+}
+
+/// Keep small vectors intact. A large vector can occupy several workers even
+/// if the query has a single input partition.
+priv fn pieces(address: u64, count: u64) -> u64 {
+    if count < 512 { return 1 }
+    std.num.min(count / 256, target<u64>(address, |t: Target| -> u64 { t.workers }))
+}
+
+priv fn section<T: Clone>(xs: Vec<T>, from: u64, to: u64) -> Vec<T> {
+    if xs.len() == 0 { [] } else { [x.clone() for x in xs[from..to]] }
+}
+
+priv fn portion(c: Column, from: u64, to: u64) -> Column {
+    Column {
+        kind: c.kind, valid: section(c.valid, from, to), bits: section(c.bits, from, to),
+        high: section(c.high, from, to), texts: section(c.texts, from, to),
+    }
+}
+
+/// On update only the first worker touches the caller's state. Each other
+/// worker initializes a private state and transfers ownership on success.
+priv fn split(work: Work, key: u64, state: u64, args: Vec<Column>, count: u64, n: u64, most: u64) -> Vec<Pending> fails { Error } {
+    // The native worker can check only the slice it receives. Reject extra
+    // rows and short columns before slicing or invoking any callback.
+    for c in args {
+        let strings: bool = string_slot(c.kind)
+        if c.valid.len() != count || c.bits.len() != (if strings { 0 } else { count })
+            || c.texts.len() != (if strings { count } else { 0 })
+            || c.high.len() != (if wide_slot(c.kind) { count } else { 0 }) {
+            fail .Message { what: "extension argument type or length mismatch" }
+        }
+    }
+    // A bad argument in the last slice must not strand an initialized partial.
+    let batches: Vec<Vec<Column>> = []
+    let from: u64 = 0
+    for i in 0..n {
+        let to: u64 = from + (count - from) / (n - i)
+        let cols: Vec<Column> = [portion(c, from, to) for c in args]
+        for c in mut cols { check_packed(key, mut c, to - from, "argument", most)? }
+        batches.push(move cols)
+        from = to
+    }
+    let shared = std.sync.Shared.new_mutex<u64>(most)
+    defer shared.release_mutex()
+    let pending = Vec.new_linear<Pending>()
+    from = 0
+    for i in 0..n {
+        let to: u64 = from + (count - from) / (n - i)
+        let partial: bool = i > 0 && work is .Update
+        pending.push_linear(submit(if partial { .Partial } else { work }, key, if partial { 0 } else { state }, 0, std.mem.take(mut batches[i]), to - from, BatchRoom { most, shared: .Some(shared.share()) }))
+        from = to
+    }
+    move pending
+}
+
+pub fn scalar(address: u64, args: Vec<Column>, count: u64, available: u64) -> Column fails { Error } {
+    let most: u64 = std.num.min(available, MAX_BATCH_BYTES)
+    let n: u64 = pieces(address, count)
+    if n == 1 {
+        let .Batch(c) = send_call(.Scalar, address, 0, 0, args, count, most)? else { fail .Message { what: "missing scalar result" } }
+        check_output(address, mut c, count, most)?
+        return move c
+    }
+    let pending = split(.Scalar, address, 0, args, count, n, most)?
+    defer { pending.drain_with(|move p: Pending| { release_reply(move p) }) }
+    let out = Column { kind: result_kind(address) }
+    let error: Option<Error> = .None
+    for i in 0..n {
+        let value: Value = receive(pending[i]) catch { e => {
+            if error is .None { error = .Some(move e) }
+            continue
+        } }
+        if move value is .Batch(c) {
+            out.valid.append_move(move c.valid)
+            out.bits.append_move(move c.bits)
+            out.high.append_move(move c.high)
+            out.texts.append_move(move c.texts)
+        }
+    }
+    if move error is .Some(e) { fail move e }
+    check_output(address, mut out, count, most)?
+    move out
+}
+
+pub fn start(address: u64) -> u64 fails { Error } {
+    let .Started(s) = send_call(.Start, address, 0, 0, [], 0)? else { fail .Message { what: "missing aggregate state" } }
+    s
+}
+
+pub fn update(address: u64, state: u64, args: Vec<Column>, count: u64, most: u64) fails { Error } {
+    let n: u64 = pieces(address, count)
+    if n == 1 {
+        let _ = send_call(.Update, address, state, 0, args, count, most)?
+        return
+    }
+    let pending = split(.Update, address, state, args, count, n, most)?
+    defer { pending.drain_with(|move p: Pending| { release_reply(move p) }) }
+    // Receive every reply, even after failure. Merge from left to right and
+    // destroy every initialized partial, including those we couldn't use.
+    let error: Option<Error> = .None
+    for i in 0..n {
+        let value: Value = receive(pending[i]) catch { e => {
+            if error is .None { error = .Some(move e) }
+            continue
+        } }
+        if value is .Started(other) {
+            defer destroy(address, other)
+            if error is .None {
+                combine(address, state, other) catch { e => { error = .Some(move e) } }
+            }
+        }
+    }
+    if move error is .Some(e) { fail move e }
+}
+
+pub fn combine(address: u64, state: u64, other: u64) fails { Error } {
+    let _ = send_call(.Combine, address, state, other, [], 0)?
+}
+
+pub fn finish(address: u64, state: u64, available: u64) -> Column fails { Error } {
+    let most: u64 = std.num.min(available, MAX_BATCH_BYTES)
+    let .Batch(c) = send_call(.Finish, address, state, 0, [], 0, most)? else { fail .Message { what: "missing aggregate result" } }
+    check_output(address, mut c, 1, most)?
+    move c
+}
+
+pub fn open_table(address: u64, args: Vec<Column>, most: u64) -> u64 fails { Error } {
+    let .Started(s) = send_call(.Open, address, 0, 0, args, 1, most)? else { fail .Message { what: "missing table state" } }
+    s
+}
+
+pub fn next_table(address: u64, state: u64, capacity: u64, most: u64) -> Vec<Column> fails { Error } {
+    let .Rows((cols, scratch)) = send_call(.Next(most), address, state, 0, [], capacity)? else { fail .Message { what: "missing table result" } }
+    for c in mut cols {
+        let n: u64 = c.valid.len()
+        check_packed(address, mut c, n, "result", scratch)?
+    }
+    move cols
+}
+
+/// Destruction runs while unwinding an earlier failure. It has no result slot.
+pub fn destroy(address: u64, state: u64) {
+    let _ = send_call(.Destroy, address, state, 0, [], 0) catch { Error.Message { .. } => return }
+}
+
+priv fn execute(work: Work, address: u64, state: u64, other: u64, args: Vec<Column>, count: u64, room: BatchRoom) -> Value needs { CallApi, std.Unsafe } fails { Error } {
+    match work {
+        .Scalar => .Batch(raw_scalar(address, args, count, room)?),
+        .Start => .Started(raw_start(address)?),
+        .Update => {
+            raw_update(address, state, args, count)?
+            .Done
+        },
+        .Partial => {
+            let partial: u64 = raw_start(address)?
+            errdefer raw_destroy(address, partial)
+            raw_update(address, partial, args, count)?
+            .Started(partial)
+        },
+        .Combine => {
+            raw_combine(address, state, other)?
+            .Done
+        },
+        .Finish => .Batch(raw_finish(address, state, room)?),
+        .Open => .Started(raw_open_table(address, args)?),
+        .Next(most) => .Rows(raw_next_table(address, state, count, most)?),
+        .Destroy => {
+            if at<NativeFunction>(address).read().kind == 3 { raw_table_destroy(address, state) }
+            else { raw_destroy(address, state) }
+            .Done
+        },
+    }
+}
+
+/// All legacy callbacks share a single lock, including their output copies
+/// and release hooks. Never hold it while waiting on a channel.
+pub fn serve(calls: std.sync.Channel<Request>, serial: std.sync.Mutex<()>) needs { CallApi, std.Unsafe } {
+    while (try calls.recv()).ok() is .Some(item) {
+        let Request { room, work, parallel, address, state, other, args, count, reply } = move item
+        defer drop_room(move room)
+        let result: Result<Value, Error> = if parallel { try execute(work, address, state, other, args, count, room) }
+        else { serial.with(|mut _: ()| -> Result<Value, Error> { try execute(work, address, state, other, args, count, room) }) }
+        let _ = reply.send(move result)
+        reply.release()
+    }
+}
