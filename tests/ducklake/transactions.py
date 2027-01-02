@@ -164,7 +164,8 @@ try:
         assert S.commit(turn) is None
         q = 'select id, note from orders where id >= 300 order by id'
         assert duck(q) == ice(q) == ['301,z', '302,in'], (duck(q), ice(q))
-        for theirs in ('delete from orders where id = 302', "insert into orders values (303, 'in')", 'delete from orders where id = 205'):
+        # DuckDB's UPDATE of a row in the catalog keeps its row id.
+        for theirs in ("update orders set note = 'theirs' where id = 302", 'delete from orders where id = 302', "insert into orders values (303, 'in')", 'delete from orders where id = 205'):
             for mine in ("update lake.orders set note = 'mine' where id in (302, 206)",):
                 before = files(); turn = S.begin('update lake.imports set last_batch = 77', mine)
                 duck(theirs, 10); now = duck('select id, note from orders order by id'); others = files()
