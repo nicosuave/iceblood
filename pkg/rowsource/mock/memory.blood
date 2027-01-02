@@ -39,6 +39,10 @@ pub struct MemStats {
     pub rows_emitted: u64 = 0,
     /// Bitmask of `worker` IDs (`1 << (worker & 63)`) observed in `step_scan`.
     pub workers_mask: u64 = 0,
+    /// Number of scans that received a non-empty ordered LIMIT pushdown request.
+    pub order_pushes: u64 = 0,
+    /// Last `order_limit` received in a `scan` request.
+    pub last_order_limit: u64 = 0,
 }
 
 /// Returns the 10-column Arrow schema for `IBR1` files.
@@ -283,6 +287,10 @@ priv struct MemOptions {
     priv prefetch_on_more: bool = false,
     /// Optional override for `Estimate.estimated_rows` returned by `describe()` (tests planner costing).
     priv fake_est_rows: Option<u64> = .None,
+    /// Ordered LIMIT pruning mode: `"scan_wide"` (default), `"per_worker"`, `"ignore"`, `"unsorted"`.
+    priv order_mode: str = "scan_wide",
+    /// If true, illegally sets `limit_applied = true` on ordered LIMIT scans (misbehaviour test).
+    priv bad_order_limit: bool = false,
 }
 
 priv fn parse_mem_u64(s: str, def: u64) -> u64 {
@@ -323,6 +331,8 @@ priv fn parse_mem_options(options: [(str, str)]) -> MemOptions {
             "arrow_dict_size" => { o.arrow_dict_size = parse_mem_u64(v, 0) }
             "prefetch_on_more" => { o.prefetch_on_more = flag }
             "fake_est_rows" => { o.fake_est_rows = .Some(parse_mem_u64(v, 0)) }
+            "order_mode" => { o.order_mode = low_v }
+            "bad_order_limit" => { o.bad_order_limit = flag }
             _ => {}
         }
     }
@@ -463,6 +473,10 @@ priv struct ScanJob {
     priv req: rowsource.ScanRequest,
     priv active_filters: Vec<rowsource.FilterSpec>,
     priv apply_limit: Option<u64>,
+    priv apply_order_keys: Vec<rowsource.OrderKey> = [],
+    priv apply_order_limit: Option<u64> = .None,
+    priv apply_order_prefix: bool = false,
+    priv order_prepared: bool = false,
     /// File-loading state (runs before rows are partitioned across workers).
     priv load_done: bool = false,
     priv load_file: u64 = 0,
@@ -507,7 +521,7 @@ priv fn lease_mem_provider(handle: u64) -> Option<(std.hot.BoxLease<MemProvider>
 }
 
 /// Default full capability bitmask for `register_memory_source`.
-pub const ABILITY_ALL: u64 = rowsource.ABILITY_FILTERS | rowsource.ABILITY_LIMIT | rowsource.ABILITY_FLAT_BATCH | rowsource.ABILITY_MULTI_WORKER
+pub const ABILITY_ALL: u64 = rowsource.ABILITY_FILTERS | rowsource.ABILITY_LIMIT | rowsource.ABILITY_FLAT_BATCH | rowsource.ABILITY_ORDER_LIMIT | rowsource.ABILITY_MULTI_WORKER
 
 /// Registers a pure-Blood in-process mock row source backed by `std.hot` and returns its `rowsource.SourceInfo`.
 pub fn register_memory_source(
@@ -704,6 +718,103 @@ priv fn row_matches_all(row: MemRow, filters: [rowsource.FilterSpec]) -> bool {
         if !row_matches_filter(row, f) { return false }
     }
     true
+}
+
+/// Compares two `MemRow`s by `keys` using Iceblood's exact order semantics (NaN > +Inf,
+/// NaN == NaN, -0.0 == +0.0, unsigned UInt64, signed Decimal128, byte-order text, NULL order).
+priv fn cmp_mem_row_order(a: MemRow, b: MemRow, keys: [rowsource.OrderKey]) -> i32 {
+    for k in keys {
+        let an: bool = row_col_is_null(a, k.column)
+        let bn: bool = row_col_is_null(b, k.column)
+        if an || bn {
+            if an && bn { continue }
+            return if an == k.nulls_first { -1 } else { 1 }
+        }
+        let raw: i32 = match k.column {
+            0 => {
+                let x: i64 = a.id ?? 0
+                let y: i64 = b.id ?? 0
+                if x < y { -1 } else if x > y { 1 } else { 0 }
+            }
+            1 => cmp_f64_order(a.val ?? 0.0, b.val ?? 0.0),
+            2 => cmp_bytes(std.bytes.of_str(a.name ?? ""), std.bytes.of_str(b.name ?? "")),
+            3 => cmp_bytes(std.bytes.of_str(a.tag ?? ""), std.bytes.of_str(b.tag ?? "")),
+            4 => {
+                let x: i32 = a.day ?? 0
+                let y: i32 = b.day ?? 0
+                if x < y { -1 } else if x > y { 1 } else { 0 }
+            }
+            5 => {
+                let (ah, al): (i64, u64) = a.price ?? (0, 0)
+                let (bh, bl): (i64, u64) = b.price ?? (0, 0)
+                cmp_i128(ah, al, bh, bl)
+            }
+            7 => {
+                let x: u32 = a.u32_col ?? 0
+                let y: u32 = b.u32_col ?? 0
+                if x < y { -1 } else if x > y { 1 } else { 0 }
+            }
+            8 => {
+                let x: u64 = a.u64_col ?? 0
+                let y: u64 = b.u64_col ?? 0
+                if x < y { -1 } else if x > y { 1 } else { 0 }
+            }
+            _ => 0,
+        }
+        if raw != 0 {
+            return if k.descending { -raw } else { raw }
+        }
+    }
+    0
+}
+
+priv fn top_n_slice(rows: [MemRow], keys: [rowsource.OrderKey], lim: u64, is_prefix: bool, scramble: bool) -> Vec<MemRow> {
+    if rows.len() == 0 || lim == 0 { return [] }
+    let idxs: Vec<u64> = [i for i in 0..rows.len()]
+    idxs.sort_by(|i: u64, j: u64| -> std.Ordering {
+        let c: i32 = cmp_mem_row_order(rows[i], rows[j], keys)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+    })
+    let keep: u64 = std.num.min(lim, idxs.len())
+    if is_prefix && keep < idxs.len() {
+        let last_idx: u64 = idxs[keep - 1]
+        while keep < idxs.len() && cmp_mem_row_order(rows[idxs[keep]], rows[last_idx], keys) == 0 {
+            keep += 1
+        }
+    }
+    let out: Vec<MemRow> = Vec.with_capacity<MemRow>(keep)
+    if scramble {
+        // Deliberately emit in reverse order to prove host re-sorts.
+        for k in 0..keep {
+            out.push(rows[idxs[keep - 1 - k]].clone())
+        }
+    } else {
+        for k in 0..keep {
+            out.push(rows[idxs[k]].clone())
+        }
+    }
+    move out
+}
+
+/// Applies ordered LIMIT pruning to filtered rows according to `mode` (`scan_wide`, `per_worker`, `unsorted`).
+priv fn prune_mem_ordered(rows: [MemRow], filters: [rowsource.FilterSpec], keys: [rowsource.OrderKey], lim: u64, is_prefix: bool, mode: str, nw: u64) -> Vec<MemRow> {
+    let matched: Vec<MemRow> = []
+    for r in rows {
+        if row_matches_all(r, filters) { matched.push(r.clone()) }
+    }
+    if mode == "per_worker" && nw > 1 {
+        let out: Vec<MemRow> = []
+        for w in 0..nw {
+            let part: Vec<MemRow> = []
+            for i in 0..matched.len() {
+                if (i % nw) == w { part.push(matched[i].clone()) }
+            }
+            let kept: Vec<MemRow> = top_n_slice(part, keys, lim, is_prefix, true)
+            for r in move kept { out.push(move r) }
+        }
+        return move out
+    }
+    top_n_slice(matched, keys, lim, is_prefix, mode == "unsorted" || mode == "scan_wide")
 }
 
 // ---- Batch construction (Arrow and flat) ----
@@ -1092,6 +1203,7 @@ pub fn mem_scan(source: rowsource.SourceId, table_job: u64, req: rowsource.ScanR
             let sizes: Vec<u64> = p.opens[idx].sizes.clone()
             let can_filter: bool = (p.abilities & rowsource.ABILITY_FILTERS) != 0
             let can_limit: bool = (p.abilities & rowsource.ABILITY_LIMIT) != 0
+            let can_order: bool = (p.abilities & rowsource.ABILITY_ORDER_LIMIT) != 0
 
             let statuses: Vec<rowsource.FilterStatus> = []
             let active: Vec<rowsource.FilterSpec> = []
@@ -1113,14 +1225,21 @@ pub fn mem_scan(source: rowsource.SourceId, table_job: u64, req: rowsource.ScanR
                     active.push(f.clone())
                 }
             }
-            let limit_applied: bool = if opts.bad_limit {
+            let has_order_req: bool = req.order_keys.len() > 0 && req.order_limit is .Some(_)
+            if has_order_req {
+                p.stats.order_pushes += 1
+                p.stats.last_order_limit = req.order_limit ?? 0
+            }
+            let limit_applied: bool = if opts.bad_limit || (opts.bad_order_limit && has_order_req) {
                 true
-            } else if opts.ignore_limit || !can_limit {
+            } else if opts.ignore_limit || !can_limit || has_order_req {
                 false
             } else {
                 req.limit is .Some(_) && all_exact
             }
             let apply_limit: Option<u64> = if limit_applied { req.limit } else { .None }
+            let known_order_flags: bool = (req.order_flags & (std.u64.MAX ^ rowsource.ORDER_FLAG_PREFIX)) == 0
+            let do_order: bool = has_order_req && can_order && all_exact && known_order_flags && opts.order_mode != "ignore"
             let jid: u64 = p.next_job_id
             p.next_job_id += 1
             p.stats.scans += 1
@@ -1132,6 +1251,9 @@ pub fn mem_scan(source: rowsource.SourceId, table_job: u64, req: rowsource.ScanR
                 req: req.clone(),
                 active_filters: move active,
                 apply_limit: apply_limit,
+                apply_order_keys: if do_order { req.order_keys.clone() } else { [] },
+                apply_order_limit: if do_order { req.order_limit } else { .None },
+                apply_order_prefix: do_order && (req.order_flags & rowsource.ORDER_FLAG_PREFIX) != 0,
             })
             .Ok((jid, rowsource.ScanReply { limit_applied: limit_applied, filter_status: move statuses }))
         }
@@ -1244,6 +1366,21 @@ pub fn mem_step_scan(source: rowsource.SourceId, job: u64, worker: u32, expected
                     } else { .Ok(.Wait) }
                 } else if p.scans[idx].load_file >= p.scans[idx].urls.len() {
                     p.scans[idx].load_done = true
+                    if !p.scans[idx].order_prepared && p.scans[idx].apply_order_keys.len() > 0 && p.scans[idx].apply_order_limit is .Some(olim) {
+                        p.scans[idx].order_prepared = true
+                        let nw: u64 = std.num.max(p.scans[idx].req.max_workers.to_u64(), 1)
+                        let pruned: Vec<MemRow> = prune_mem_ordered(
+                            p.scans[idx].rows,
+                            p.scans[idx].active_filters,
+                            p.scans[idx].apply_order_keys,
+                            olim,
+                            p.scans[idx].apply_order_prefix,
+                            p.scans[idx].opts.order_mode,
+                            nw,
+                        )
+                        p.scans[idx].rows = move pruned
+                        p.scans[idx].active_filters = []
+                    }
                     .Ok(.More)
                 } else {
                     let fidx: u64 = p.scans[idx].load_file

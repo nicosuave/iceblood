@@ -778,3 +778,129 @@ test "row_source estimated_rows reaches EXPLAIN ANALYZE and planner without answ
     }
     }
 }
+
+test "row_source ordered LIMIT pushdown plans, pruning modes, ties, and guards" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+    provide { rowsource.Runtime = rowsource_mock.MemRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+
+        let rows: Vec<rowsource_mock.MemRow> = row_source_test_rows(320)
+        // Add explicit tie rows + NaN / -0.0 / NULLs / UInt64 extremes for ordering edge cases.
+        for k in 0..8 {
+            rows.push(rowsource_mock.MemRow {
+                id: .Some(1000 + k.to_i64()),
+                val: .Some(if k % 3 == 0 { 0.0 / 0.0 } else if k % 3 == 1 { -0.0 } else { 0.0 }),
+                name: .Some("tie_row_$k"),
+                tag: .Some("alpha"),
+                day: .Some(19_000),
+                price: .Some((0, 500)),
+                u32_col: .Some(7),
+                u64_col: .Some(if k % 2 == 0 { std.u64.MAX } else { 0 }),
+            })
+        }
+        let ibr_path: str = "$d/topn.ibr1"
+        pool.put(ibr_path, rowsource_mock.encode_ibr1(rows))?
+
+        let lake: Lake = Lake.folder(d)
+        let src: rowsource.SourceInfo = rowsource_mock.register_memory_source("memtopn")
+        defer rowsource_mock.unregister_memory_source(src.id)
+        lake.register_row_source(src)?
+
+        // Materialize identical reference Parquet table.
+        let pq_path: str = "$d/topn_ref.parquet"
+        let _ = execute("copy (select * from read_memtopn('$ibr_path', mode := 'arrow')) to '$pq_path' (format parquet)", [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+
+        // 1. Positive EXPLAIN shapes: direct ORDER BY LIMIT, OFFSET, non-projected ORDER BY key, exact filter, prefix pushdown.
+        let ex1: str = explain_lake_sql("select id, name from read_memtopn('$ibr_path') order by id desc nulls first limit 5 offset 3", mut lake, pool, 4)?
+        assert ex1.contains("order=[id DESC NULLS FIRST] top=8")
+
+        let ex_nonproj: str = explain_lake_sql("select name from read_memtopn('$ibr_path') where tag = 'alpha' order by id asc nulls last limit 4", mut lake, pool, 4)?
+        assert ex_nonproj.contains("order=[id ASC NULLS LAST] top=4")
+        assert ex_nonproj.contains("(exact)")
+
+        let ex_prefix: str = explain_lake_sql("select id, tag from read_memtopn('$ibr_path') order by tag asc, id + 1 desc limit 6", mut lake, pool, 4)?
+        assert ex_prefix.contains("order_prefix=[tag ASC NULLS LAST] top=6")
+
+        // 2. Negative EXPLAIN shapes: MUST NOT push order.
+        let neg_sqls: Vec<str> = [
+            "select id from read_memtopn('$ibr_path', never_exact := 'true') where tag = 'alpha' order by id limit 5",
+            "select id from read_memtopn('$ibr_path', refuse_filters := 'true') where tag = 'alpha' order by id limit 5",
+            "select id from read_memtopn('$ibr_path') where val > 1.0 order by id limit 5",
+            "select distinct tag from read_memtopn('$ibr_path') order by tag limit 3",
+            "select tag, count(*) from read_memtopn('$ibr_path') group by tag order by tag limit 3",
+            "select a.id from read_memtopn('$ibr_path') a join read_memtopn('$ibr_path') b on a.id = b.id order by a.id limit 5",
+            "select id from read_memtopn('$ibr_path') where id in (select id from read_memtopn('$ibr_path') where tag = 'beta') order by id limit 5",
+            "select id from read_memtopn('$ibr_path') union all select id from read_memtopn('$ibr_path') order by id limit 5",
+            "select id, row_number() over (order by id) as rn from read_memtopn('$ibr_path') order by id limit 5",
+            "select id from read_memtopn('$ibr_path') qualify rank() over (order by tag) <= 5",
+            "select id from read_memtopn('$ibr_path') order by id limit 0",
+            "select id from read_memtopn('$ibr_path') order by id limit 10 percent",
+            "select id from read_memtopn('$ibr_path') order by id limit 10 offset 9223372036854775800",
+            "select id from read_memtopn('$ibr_path') order by id + 1 limit 5",
+            "select tag from read_memtopn('$ibr_path') order by tag collate nocase limit 5",
+            "select id from read_memtopn('$ibr_path') using sample 20 percent (bernoulli, 42) order by id limit 5",
+        ]
+        for q in neg_sqls {
+            let ex: str = explain_lake_sql(q, mut lake, pool, 4) catch { e => {
+                std.sys.Stdio.eprintln("NEG EXPLAIN ERR: [$q] => $e")
+                fail e
+            } }
+            assert !ex.contains("order=[") && !ex.contains("order_prefix=[")
+        }
+
+        // 3. Execution correctness across scan_wide, per_worker, unsorted, and ignore modes (1 and 4 workers).
+        let queries: Vec<str> = [
+            "select id, name from TBL order by id desc nulls first limit 7 offset 2",
+            "select id, val from TBL order by val desc nulls first, id asc limit 12 offset 1",
+            "select id, val from TBL order by val asc nulls last, id asc limit 12",
+            "select id, u64_col from TBL order by u64_col desc nulls last, id asc limit 10",
+            "select id, price from TBL order by price asc nulls first, id asc limit 9 offset 3",
+            "select name from TBL where tag = 'alpha' order by day desc, id asc limit 8",
+            "select id, tag from TBL order by tag asc nulls last, id % 17 asc, id asc limit 10 offset 2",
+            "select id, tag from TBL order by tag desc, day + 5 asc, id asc limit 6",
+            "select id from TBL order by id limit 0",
+            "select id from TBL order by id limit 5 percent",
+            "select distinct tag from TBL order by tag desc limit 3",
+            "select id from TBL qualify rank() over (order by tag) <= 5 order by id",
+        ]
+        for mode in ["scan_wide", "per_worker", "unsorted", "ignore"] {
+            for w in [1u64, 4u64] {
+                let st_before: rowsource_mock.MemStats = rowsource_mock.memory_source_stats(src.id)
+                for q in queries {
+                    let pq_q: str = q.replace("TBL", "read_parquet('$pq_path')")
+                    let rs_q: str = q.replace("TBL", "read_memtopn('$ibr_path', mode := 'flat', order_mode := '$mode')")
+                    let want: Vec<str> = exec_lake_sql(pq_q, mut lake, pool, 2) catch { e => {
+                        std.sys.Stdio.eprintln("PQ ERR: [$pq_q] => $e")
+                        fail e
+                    } }
+                    let got: Vec<str> = exec_lake_sql(rs_q, mut lake, pool, w) catch { e => {
+                        std.sys.Stdio.eprintln("RS ERR ($mode w=$w): [$rs_q] => $e")
+                        fail e
+                    } }
+                    assert got == want
+                }
+                let st_after: rowsource_mock.MemStats = rowsource_mock.memory_source_stats(src.id)
+                assert st_after.order_pushes > st_before.order_pushes
+                if mode == "scan_wide" {
+                    // Confirm real pruning happened (emitted far fewer rows than full table * queries).
+                    let emitted: u64 = st_after.rows_emitted - st_before.rows_emitted
+                    assert emitted < 328 * queries.len()
+                }
+            }
+        }
+
+        // 4. Misbehaving source setting limit_applied = 1 on ordered LIMIT fails cleanly.
+        let bad_res: Result<Vec<str>, Error> = try exec_lake_sql(
+            "select id from read_memtopn('$ibr_path', bad_order_limit := 'true') order by id limit 5",
+            mut lake,
+            pool,
+            2,
+        )
+        assert bad_res is .Err(_)
+    }
+    }
+}
