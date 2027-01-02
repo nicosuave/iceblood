@@ -853,6 +853,7 @@ def main():
             for mode_opt in (
                 "mode := 'arrow'",
                 "mode := 'flat', batch_rows := '17'",
+                "mode := 'flat', batch_rows := '17', dict_id := 'zero'",
                 "mode := 'views', batch_rows := '17'",
                 "mode := 'mixed', batch_rows := '17', seed := '99'",
                 "mode := 'flat', read_into := 'null'",
@@ -882,6 +883,36 @@ def main():
                 f"expected 'scan files  320  320' in EXPLAIN ANALYZE:\n{p_exp.stdout}"
             )
 
+            # High-cardinality strings (> 2 MiB COPIED_TEXTS) trigger drop_outgrown mid-scan;
+            # verify reused worker-local dict (offsets == NULL) AND dict_id == 0 both survive cleanly.
+            drop_rsf = tmp / "drop_dict.rsf1"
+            drop_schema = [
+                ("id", T_INT64, 0, 0, True),
+                ("big", T_UTF8, 0, 0, True),
+                ("tag", T_DICT_UTF8, 0, 0, True),
+            ]
+            drop_n = 12000
+            drop_tags = [f"dict_entry_{k:03d}_payload_string" for k in range(32)]
+            drop_cols = [
+                list(range(drop_n)),
+                [f"row_{i:06d}_" + ("x" * 240) for i in range(drop_n)],
+                [drop_tags[i % 32] for i in range(drop_n)],
+            ]
+            write_rsf1(drop_rsf, drop_schema, [drop_cols])
+            for dopt in ("mode := 'flat', batch_rows := '2000'", "mode := 'flat', batch_rows := '2000', dict_id := 'zero'"):
+                p_drop = run_cli(
+                    binary,
+                    f"select count(*), sum(length(big)), count(distinct tag), min(tag), max(tag) from read_rsf('{drop_rsf}', {dopt})",
+                    extensions=(str(so_path),),
+                    workers=1,
+                    memory=16,
+                    env_extra=env_extra,
+                    valgrind=args.valgrind,
+                )
+                exp_len = drop_n * (len("row_000000_") + 240)
+                exp_line = f"{drop_n},{exp_len},32,{drop_tags[0]},{drop_tags[-1]}"
+                assert exp_line in p_drop.stdout, f"drop_outgrown dict mismatch ({dopt}): want {exp_line}, got:\n{p_drop.stdout}"
+
             # 3. Misbehaviour switches (EVERY one must fail cleanly AND satisfy all release + read invariants!)
             misbehaviours = [
                 ("id", "arrow", "wrong_count", "length", None, None),
@@ -889,6 +920,7 @@ def main():
                 ("name", "flat", "bad_offsets_flat", "non-monotonic offsets", None, None),
                 ("name", "arrow", "bad_offsets_arrow", "non-monotonic offsets", None, None),
                 ("tag", "flat", "bad_dict_code_flat", "dict_len", None, None),
+                ("tag", "flat", "bad_dict_offsets_flat", "non-monotonic dict_offsets", None, None),
                 ("tag", "arrow", "bad_dict_code_arrow", "DictIndexOutOfBounds", None, None),
                 ("id", "arrow", "no_buffers", "buffers", None, None),
                 ("id", "arrow", "wait_open", "Wait with no pending reads", None, None),

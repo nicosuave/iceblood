@@ -731,32 +731,42 @@ priv fn prepare_flat_col(
             let dict_len: u64 = offsets_len - 1
             let already_loaded: bool = dict_id != 0 && dict_cache.dict_id == dict_id && dict_cache.dict_len == dict_len
             if !already_loaded {
-                let dict_offs: Vec<u32> = Vec.filled<u32>(dict_len + 1, 0)
-                let _ = CallApi.copy_u32_in(mut dict_offs, offsets_ptr, (dict_len + 1) * 4)
-                let prev: u32 = 0
-                for i in 0..dict_len + 1 {
-                    let cur: u32 = dict_offs[i]
-                    if i > 0 && cur < prev {
-                        fail .InvalidData { what: "column $c flat DictString has non-monotonic dict_offsets ($cur < $prev at $i)" }
-                    }
-                    prev = cur
-                }
-                let total_b: u64 = dict_offs[dict_len].to_u64()
-                if total_b > bytes_len {
-                    fail .InvalidData { what: "column $c flat DictString end offset $total_b exceeds bytes_len $bytes_len" }
-                }
-                let dict_bytes: Vec<u8> = Vec.filled<u8>(total_b, 0)
-                if total_b > 0 {
-                    if bytes_ptr == 0 { fail .InvalidData { what: "column $c missing dict_bytes buffer" } }
-                    let _ = CallApi.copy_u8_in(mut dict_bytes, bytes_ptr, total_b)
-                }
-                dict_cache.saved_offsets = move dict_offs
-                dict_cache.saved_bytes = move dict_bytes
+                dict_cache.saved_offsets.clear()
+                dict_cache.saved_bytes.clear()
+                dict_cache.map.clear()
                 dict_cache.dict_id = dict_id
                 dict_cache.dict_len = dict_len
                 dict_cache.table_gen = 0
+                dict_cache.has_one_of = false
+                // On a 0-row batch, fill_chunk does not run: still validate offsets monotonically,
+                // and only snapshot into saved_* when dict_id != 0 so a later offsets == NULL reuse works.
+                if n_rows == 0 {
+                    let dict_offs: Vec<u32> = Vec.filled<u32>(dict_len + 1, 0)
+                    let _ = CallApi.copy_u32_in(mut dict_offs, offsets_ptr, (dict_len + 1) * 4)
+                    let prev: u32 = 0
+                    for i in 0..dict_len + 1 {
+                        let cur: u32 = dict_offs[i]
+                        if i > 0 && cur < prev {
+                            fail .InvalidData { what: "column $c flat DictString has non-monotonic dict_offsets ($cur < $prev at $i)" }
+                        }
+                        prev = cur
+                    }
+                    let total_b: u64 = dict_offs[dict_len].to_u64()
+                    if total_b > bytes_len {
+                        fail .InvalidData { what: "column $c flat DictString end offset $total_b exceeds bytes_len $bytes_len" }
+                    }
+                    if total_b > 0 && bytes_ptr == 0 {
+                        fail .InvalidData { what: "column $c missing dict_bytes buffer" }
+                    }
+                    if dict_id != 0 {
+                        let dict_bytes: Vec<u8> = Vec.filled<u8>(total_b, 0)
+                        if total_b > 0 { let _ = CallApi.copy_u8_in(mut dict_bytes, bytes_ptr, total_b) }
+                        dict_cache.saved_offsets = [o.to_u64() for o in dict_offs]
+                        dict_cache.saved_bytes = move dict_bytes
+                    }
+                }
             }
-            n_rows * 4 + (dict_len + 1) * 4 + dict_cache.saved_bytes.len() + (if valid_ptr != 0 { need_bm } else { 0 })
+            n_rows * 4 + (dict_len + 1) * 4 + bytes_len + (if valid_ptr != 0 { need_bm } else { 0 })
         }
         15 => {
             if !allow_flat { fail .InvalidData { what: "column $c returned flat StringView when flat batches are disabled" } }
@@ -908,18 +918,81 @@ priv fn consume_flat_chunk(
         }
         5 => {
             let dict_len: u64 = dict_cache.dict_len
-            if dict_cache.table_gen != table_gen || dict_cache.map.len() != dict_len {
+            let need_intern: bool = if has_one_of {
+                !dict_cache.has_one_of || dict_cache.map.len() != dict_len
+            } else {
+                dict_cache.table_gen != table_gen || dict_cache.has_one_of || dict_cache.map.len() != dict_len
+            }
+            if need_intern {
                 dict_cache.map.clear()
-                for d in 0..dict_len {
-                    let lo: u64 = dict_cache.saved_offsets[d].to_u64()
-                    let hi: u64 = dict_cache.saved_offsets[d + 1].to_u64()
-                    if has_one_of {
-                        dict_cache.map.push(rowsource.find_one_of(target.one_of, dict_cache.saved_bytes[lo..hi]) ?? parquet.NULL_ID)
+                if offsets_ptr != 0 {
+                    // Validate offsets monotonically and intern straight from the live library
+                    // buffers in bounded blocks without copying the whole dictionary.
+                    if dict_len == 0 {
+                        let first: [u32; 1] = [0u32; 1]
+                        let _ = CallApi.copy_u32_in(mut first, offsets_ptr, 4)
+                        if first[0].to_u64() > bytes_len {
+                            fail .InvalidData { what: "column $c flat DictString end offset ${first[0]} exceeds bytes_len $bytes_len" }
+                        }
                     } else {
-                        dict_cache.map.push(rowsource.intern_bytes(mut tables[c], dict_cache.saved_bytes[lo..hi]))
+                        let pos: u64 = 0
+                        let prev_end: u32 = 0
+                        while pos < dict_len {
+                            let step: u64 = std.num.min(parquet.BATCH, dict_len - pos)
+                            let _ = CallApi.copy_u32_in(mut scratch_u32, offsets_ptr + pos * 4, (step + 1) * 4)
+                            if pos > 0 && scratch_u32[0] < prev_end {
+                                fail .InvalidData { what: "column $c flat DictString has non-monotonic dict_offsets (${scratch_u32[0]} < $prev_end at $pos)" }
+                            }
+                            let prev: u32 = scratch_u32[0]
+                            for i in 1..step + 1 {
+                                let cur: u32 = scratch_u32[i]
+                                if cur < prev {
+                                    fail .InvalidData { what: "column $c flat DictString has non-monotonic dict_offsets ($cur < $prev at ${pos + i})" }
+                                }
+                                prev = cur
+                            }
+                            let base_off: u64 = scratch_u32[0].to_u64()
+                            let end_off: u64 = prev.to_u64()
+                            if end_off > bytes_len {
+                                fail .InvalidData { what: "column $c flat DictString end offset $end_off exceeds bytes_len $bytes_len" }
+                            }
+                            let span: u64 = end_off - base_off
+                            if span > 0 {
+                                if bytes_ptr == 0 { fail .InvalidData { what: "column $c missing dict_bytes buffer" } }
+                                if scratch_bytes.len() < span { scratch_bytes = Vec.filled<u8>(span, 0) }
+                                let _ = CallApi.copy_u8_in(mut scratch_bytes, bytes_ptr + base_off, span)
+                            }
+                            for i in 0..step {
+                                let lo: u64 = scratch_u32[i].to_u64() - base_off
+                                let hi: u64 = scratch_u32[i + 1].to_u64() - base_off
+                                if has_one_of {
+                                    dict_cache.map.push(rowsource.find_one_of(target.one_of, scratch_bytes[lo..hi]) ?? parquet.NULL_ID)
+                                } else {
+                                    dict_cache.map.push(rowsource.intern_bytes(mut tables[c], scratch_bytes[lo..hi]))
+                                }
+                            }
+                            prev_end = prev
+                            pos += step
+                        }
+                    }
+                } else {
+                    // Reused dictionary (offsets == NULL) after a drop_outgrown table clear:
+                    // re-intern from the snapshot captured by before_table_drop.
+                    if dict_cache.saved_offsets.len() != dict_len + 1 {
+                        fail .InvalidData { what: "column $c flat DictString reuse missing saved dictionary for dict_id ${dict_cache.dict_id}" }
+                    }
+                    for d in 0..dict_len {
+                        let lo: u64 = dict_cache.saved_offsets[d]
+                        let hi: u64 = dict_cache.saved_offsets[d + 1]
+                        if has_one_of {
+                            dict_cache.map.push(rowsource.find_one_of(target.one_of, dict_cache.saved_bytes[lo..hi]) ?? parquet.NULL_ID)
+                        } else {
+                            dict_cache.map.push(rowsource.intern_bytes(mut tables[c], dict_cache.saved_bytes[lo..hi]))
+                        }
                     }
                 }
                 dict_cache.table_gen = table_gen
+                dict_cache.has_one_of = has_one_of
             }
             let _ = CallApi.copy_u32_in(mut scratch_u32, codes_ptr + start * 4, chunk * 4)
             if valid_ptr == 0 && !has_one_of {
@@ -1334,8 +1407,56 @@ pub layer RowSourceRuntime: rowsource.Runtime needs { CallApi } {
             if st.active {
                 st.active = false
                 st.active_rows = 0
-                for c in 0..n_cols { st.arrows[c] = .None }
+                for c in 0..n_cols {
+                    st.arrows[c] = .None
+                    // Never keep dictionary state across batches when dict_id == 0.
+                    if st.dict_caches[c].dict_id == 0 {
+                        st.dict_caches[c].dict_len = 0
+                        st.dict_caches[c].table_gen = 0
+                        st.dict_caches[c].has_one_of = false
+                        st.dict_caches[c].map.clear()
+                        st.dict_caches[c].saved_offsets.clear()
+                        st.dict_caches[c].saved_bytes.clear()
+                    }
+                }
                 release_worker_block(block, cols_ptr, n_cols)
+            }
+            std.hot.box_restore(move lease, move st)
+        }
+    }
+
+    fn before_table_drop(_source: rowsource.SourceId, job: u64, worker: u32, table_gen: u64, tables: [parquet.StrTable]) {
+        if job == 0 { return }
+        let hj: [u64; 16] = load_host_job(job)
+        if hj[HJ_TAG] != HJ_TAG_SCAN { return }
+        let w: u64 = worker.to_u64()
+        if w >= hj[HJ_WORKERS] { return }
+        let state_key: u64 = load_u64_raw(hj[HJ_STATE_KEYS] + w * 8)
+        let tag = std.hot.box_key<WorkerState>()
+        if std.hot.try_box_lease<WorkerState>(state_key, tag) is .Claimed(pair) {
+            let (lease, st) = move pair
+            let n: u64 = std.num.min(tables.len(), st.dict_caches.len())
+            for c in 0..n {
+                if !tables[c].loose { continue }
+                let dc: view rowsource.WorkerDictCache = st.dict_caches[c]
+                if dc.dict_id == 0 || dc.has_one_of || dc.table_gen != table_gen { continue }
+                if dc.saved_offsets.len() == dc.dict_len + 1 || dc.map.len() != dc.dict_len { continue }
+                // Skip if the currently active batch carries live dictionary buffers for column c.
+                let kind: u32 = (st.col_heads[c][0] & 0xffff_ffffu64).to_u32()
+                let has_live_dict: bool = st.active && ((kind == 5 && st.col_heads[c][5] != 0) || (kind == 16 && st.col_heads[c][3] != 0))
+                if has_live_dict { continue }
+                // Snapshot only this worker's reused dictionary from tables[c] before it is cleared.
+                let dlen: u64 = st.dict_caches[c].dict_len
+                let offs: Vec<u64> = Vec.with_capacity<u64>(dlen + 1)
+                let bytes: Vec<u8> = []
+                offs.push(0u64)
+                for d in 0..dlen {
+                    let s: [u8] = tables[c].at(st.dict_caches[c].map[d].to_u64())
+                    bytes.push_bytes(s)
+                    offs.push(bytes.len())
+                }
+                st.dict_caches[c].saved_offsets = move offs
+                st.dict_caches[c].saved_bytes = move bytes
             }
             std.hot.box_restore(move lease, move st)
         }
