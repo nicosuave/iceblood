@@ -63,6 +63,7 @@ The remaining options that `iceblood --help` lists beside these (streamed shuffl
 ## Limitations
 
 - A worker that fails ends the query, unless `--retry-exchange` is set.
+- A durable write to S3 fails if the worker that writes is killed. The statement ends with a lost connection instead of resuming on another worker.
 - Exchanges go through the shared directory. Put it on fast storage.
 - `ORDER BY ... LIMIT` over a plain scan, and `COUNT(DISTINCT)` without `GROUP BY`, run on the coordinator.
 - Tested with two and four workers and up to 10 GB of data, not yet on a cluster of separate machines.
