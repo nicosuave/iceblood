@@ -40,13 +40,19 @@ iceblood serve                               # HTTP server (Arrow IPC)
 
 ## Features
 
-- **SQL**: DuckDB's dialect with 573 of its [functions](docs/functions-list.md), `INSERT`, `UPDATE`, `DELETE`, `MERGE`, and [transactions](docs/tables.md#transactions). See the [SQL reference](docs/sql.md).
-- **Iceberg v2 and v3**: Deletion vectors, schema and partition evolution, time travel, branches, and changelogs. See [Tables](docs/tables.md).
-- **Table maintenance**: Compaction, snapshot expiration, orphan file cleanup, and rollback with the procedures of Iceberg's Spark extension, without a Spark cluster. See [Table maintenance](docs/maintenance.md).
-- **Files and databases**: [Parquet](docs/parquet.md), [CSV](docs/csv.md), [JSON](docs/json.md), [Excel](docs/xlsx.md), and [XML](docs/xml.md) without a catalog; PostgreSQL, SQLite, DuckDB, and others [attached through ADBC](docs/adbc.md).
-- **Search**: [Full-text and vector search](docs/search.md) with BM25, inverted and IVF indexes, and hybrid ranking.
-- **Server**: [HTTP and ADBC](docs/server.md), [PostgreSQL's protocol](docs/postgresql.md), and [Arrow Flight SQL](docs/flight.md), with [OIDC, API keys, and rights per table](docs/authentication.md).
-- **Interfaces**: [Shell](docs/shell.md), [notebook](docs/notebook.md), [Python](docs/python.md), [Node.js](docs/node.md), [dbt](docs/dbt.md), [MCP server](docs/mcp.md), and [WebAssembly](docs/webassembly.md).
+- **DuckDB-compatible SQL**: `ASOF` joins, correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, lambdas, macros, `VARIANT`, geometry types, and 573 [DuckDB functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries. See the [SQL reference](docs/sql.md).
+- **Object-storage-first execution**: Manifest pruning, skipping by Parquet statistics, page indexes, dictionaries and Bloom filters, adaptive join ordering, runtime filters, late materialization, and caches in memory, shared memory and optionally on disk. See [Performance](docs/performance.md).
+- **Iceberg v2 and v3**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches and tags, metadata tables, and changelogs. See [Tables](docs/tables.md).
+- **Writes**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` with `RETURNING`, DDL, views, and [transactions](docs/tables.md#transactions).
+- **Table maintenance**: Compaction (`binpack`, sort, Hilbert, Z-order), snapshot expiration, orphan file cleanup, and rollback with the procedures of Iceberg's Spark extension, without a Spark cluster. See [Table maintenance](docs/maintenance.md).
+- **Catalogs and clouds**: Several catalogs in one session: REST with vended credentials or remote signing, AWS Glue, S3 Tables, [SQL catalogs in PostgreSQL](docs/storage.md#iceberg-sql-catalogs-postgresql), and [other iceblood servers](docs/storage.md#attached-iceblood-servers), on S3, R2, Google Cloud Storage, and Azure. See [Storage and catalogs](docs/storage.md).
+- **Files and databases**: [Parquet](docs/parquet.md), [CSV](docs/csv.md), [JSON](docs/json.md), [Excel](docs/xlsx.md), and [XML](docs/xml.md) by path, URL or glob without a catalog; PostgreSQL, SQLite, DuckDB, and others [attached through ADBC](docs/adbc.md), read-only.
+- **Search**: Full-text search with BM25, stemming, and fuzzy terms, exact and IVF-indexed vector search, and hybrid ranking. See [Search](docs/search.md).
+- **Out-of-core execution**: Aggregations, joins, and sorts spill to disk past the [memory limit](docs/performance.md#memory).
+- **Server**: Arrow over [HTTP and ADBC](docs/server.md), [PostgreSQL's protocol](docs/postgresql.md) for psql and its drivers, and [Arrow Flight SQL](docs/flight.md), with [OIDC, API keys, and rights per table](docs/authentication.md).
+- **Interfaces**: [Shell](docs/shell.md), [notebook](docs/notebook.md) with charts and pivot tables, [Python](docs/python.md), [Node.js](docs/node.md), [dbt](docs/dbt.md), [MCP server](docs/mcp.md) for AI models, and [WebAssembly](docs/webassembly.md) in the browser.
+- **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles, and [OpenTelemetry traces](docs/tracing.md) over OTLP.
+- **Tested against DuckDB**: Every code change compares thousands of random queries with DuckDB's results. Tables are exchanged with Spark, Trino, PyIceberg, and Flink. See [tests](tests/README.md).
 
 Blood is pre-alpha, and its TLS implementation has not been audited. See [Current limitations](docs/limitations.md).
 
