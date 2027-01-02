@@ -20,6 +20,8 @@ import urllib.request
 
 import duckdb
 
+import tpch
+
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("--reference", required=True, help="the DuckDB database that `bench make` generated")
 ap.add_argument("--ca", required=True)
@@ -40,7 +42,7 @@ con = duckdb.connect(a.reference, read_only=True)
 if a.extensions:
     con.execute(f"SET extension_directory='{a.extensions}'")
 con.execute("LOAD tpch")
-queries = dict(con.execute("SELECT query_nr, query FROM tpch_queries()").fetchall())
+queries = tpch.queries(con, tpch.scale_of(con))
 con.close()
 chosen = [int(n) for n in a.queries.split(",")] if a.queries else sorted(queries)
 

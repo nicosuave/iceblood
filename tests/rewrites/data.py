@@ -14,9 +14,11 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "sql-compare"), str(HERE.parent / "logic")]
+sys.path.append(str(HERE.parent / "benchmark"))  # Last, as its concurrent.py has the name of a standard module.
 import duckdb
 import place
 import suite as logic
+import tpch
 
 SUITES = ("tpch", "tpcds", "clickbench", "events")
 CLICKBENCH = "benchmark/clickbench/queries"
@@ -61,15 +63,15 @@ EVENTS = {
 START = {"day": "TIMESTAMPTZ '2025-11-08 00:00:00+00' - to_days({back})", "month": "TIMESTAMPTZ '2023-12-01 00:00:00+00' + to_months({k})", None: ""}
 
 
-def queries(suite):
-    """The suite's queries by number or name."""
+def queries(suite, scale=1):
+    """The suite's queries by number or name, for tables of this scale factor."""
     if suite == "events":
         return {p.stem: p.read_text().replace("big.d.", "") for p in sorted((HERE.parent / "events/queries").glob("*.sql"))}
     if suite == "clickbench":
         return {str(int(p.stem[1:])): p.read_text() for p in sorted((logic.source() / CLICKBENCH).glob("q*.sql"))}
     con = duckdb.connect()
     place.extensions(con, suite)
-    return {str(n): q for n, q in con.execute(f"select query_nr, query from {suite}_queries() order by 1").fetchall()}
+    return {str(n): q for n, q in tpch.queries(con, scale, suite).items()}
 
 
 def connect(file=":memory:"):
@@ -168,7 +170,7 @@ def main():
     os.makedirs(folder)
     make(a.suite, folder, a.scale, a.rows, a.codec)
     os.makedirs(f"{folder}.sql", exist_ok=True)
-    for name, sql in queries(a.suite).items():
+    for name, sql in queries(a.suite, a.scale).items():
         pathlib.Path(f"{folder}.sql/{name}.sql").write_text(sql)
 
 

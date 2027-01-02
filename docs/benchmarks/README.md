@@ -1,7 +1,7 @@
 # Benchmarks
 
 Every report states the build, data size and machine it was measured on, how each engine was configured, and where iceblood is slower. All iceblood times start from
-SQL text and go through its planner. The TPC workloads are [derived from TPC-H and TPC-DS](methodology.md#rules-for-every-setup) and not comparable to published TPC results.
+SQL text and go through its planner.
 
 ## Reports
 
