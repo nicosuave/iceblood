@@ -89,6 +89,7 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 | `geometry_column`, `id_column`, `bbox` | GeoJSON | See [GeoJSON](json.md#geojson) |
 | `dateformat`, `timestampformat` | Both | `strftime` format strings (`TIMESTAMPTZ` uses the session time zone; in CSV applies to `TIMESTAMP` and `TIMESTAMPTZ`, in JSON also to nanosecond timestamps and nested values) |
 | `compression` | Both | `auto` (by file name), `none`, `gzip`, or `zstd` |
+| `row_groups_per_file`, `row_group_size` | Both | Start the next file after so many batches, of so many rows each (default: `122880`). `row_group_size_bytes` is refused beside `row_groups_per_file`: use `file_size_bytes` |
 | `partition_by`, `partition_path`, `order_by`, `file_size_bytes`, `per_thread_output`, `overwrite`, `append`, `filename_pattern`, `return_files`, … | Both | Same semantics as [Parquet](parquet.md#copy--to-options) |
 
 **`COPY ... FROM`** loads CSV files by column position and JSON files by key, using the table's column types instead of inferred ones. It takes the options of `read_csv` and `read_json`, except those that rename, retype, or add columns. For those, use `INSERT INTO ... SELECT ... FROM read_csv(...)`.
