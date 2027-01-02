@@ -48,6 +48,7 @@ under `iceblood-functions` in the temporary directory.
 | `csv_files_speed.py BINARY [REGEX]` | Times reading CSV files of 100 to 550 MB. |
 | `copy_text.py BINARY [REGEX]` | `COPY .. TO` for CSV and JSON: the files of both, byte for byte. |
 | `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
+| `copy_arrow.py BINARY [SEED [ROUNDS]]` | `COPY .. TO` Arrow files and streams: every type, empty results, and random rows with random codecs, batch sizes, orders, directories, workers and memory, read back by pyarrow, Polars and DuckDB (through pyarrow). |
 | `csv_rejects.py BINARY SEED N` | `read_csv` with `store_rejects` on random faulty files: the rows, and both tables of errors. |
 | `misfits.py BINARY SEED N` | `read_csv` and `read_json` on values that don't fit: numbers at the limits of their type, dates and timestamps in other formats, keys with escapes, with and without `ignore_errors`. |
 | `json_given_types.py BINARY SEED N` | `read_json` with given types, nested ones too, over values that often don't fit, cast to text and written back as JSON, with and without `ignore_errors`. |

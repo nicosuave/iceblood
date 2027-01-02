@@ -1,6 +1,6 @@
 # CSV files
 
-iceblood can query and write standalone CSV files on local disk, in any [supported object store](storage.md#object-stores), or over HTTP/HTTPS (read-only), following DuckDB's `read_csv` and `COPY` interfaces. This page also covers [writing JSON files with `COPY`](#writing-csv-and-json-files-copy).
+iceblood can query and write standalone CSV files on local disk, in any [supported object store](storage.md#object-stores), or over HTTP/HTTPS (read-only), following DuckDB's `read_csv` and `COPY` interfaces. This page also covers writing [JSON](#writing-csv-and-json-files-copy) and [Arrow](#arrow-files) files with `COPY`.
 
 ```sql
 FROM 'orders.csv';
@@ -76,7 +76,7 @@ COPY sales.orders TO 'gs://bucket/orders' (FORMAT json, PARTITION_BY (year), OVE
 COPY sales.orders FROM 'orders.csv' (HEADER);
 ```
 
-The format comes from the `format` option or the file name: `.json`, `.jsonl`, and `.ndjson` are JSON, `.geojson` and `.geojsonl` are [GeoJSON](json.md#geojson), `.parquet` is Parquet, and everything else is CSV. Names of other data formats (`.arrow`, `.arrows`, `.feather`, `.ipc`, `.orc`, `.avro`, `.xlsx`, `.xls`, `.xml`) are refused by `COPY ... TO` unless a `format` is given. A trailing `.gz` or `.zst` compresses the file. `FORMAT blob` writes the bytes of a single `BLOB` column, one value after the other. The file name can be an expression in parentheses over literals and session variables: `COPY t TO (getvariable('dir') || '/t.csv')`. Options can also be written without parentheses, as in Postgres: `COPY t FROM 'x.csv' CSV HEADER DELIMITER '|' NULL AS 'NA'`.
+The format comes from the `format` option or the file name: `.json`, `.jsonl`, and `.ndjson` are JSON, `.geojson` and `.geojsonl` are [GeoJSON](json.md#geojson), `.parquet` is Parquet, `.arrow`, `.feather`, `.ipc`, and `.arrows` are [Arrow](#arrow-files), and everything else is CSV. Names of other data formats (`.orc`, `.avro`, `.xlsx`, `.xls`, `.xml`) are refused by `COPY ... TO` unless a `format` is given. A trailing `.gz` or `.zst` compresses the file. `FORMAT blob` writes the bytes of a single `BLOB` column, one value after the other. The file name can be an expression in parentheses over literals and session variables: `COPY t TO (getvariable('dir') || '/t.csv')`. Options can also be written without parentheses, as in Postgres: `COPY t FROM 'x.csv' CSV HEADER DELIMITER '|' NULL AS 'NA'`.
 
 | Option | Format | Description |
 |---|---|---|
@@ -95,6 +95,28 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 
 **`INSERT INTO ... SELECT`** of bare columns of one CSV file (or `*`) reads the values that go into `VARCHAR` columns as they are written: `1.50` stays `1.50` and `007` stays `007`, whatever type was inferred. Integer columns are read from the text too, so `0.5` becomes `1` as with `CAST('0.5' AS INTEGER)`. With `ignore_errors`, rows with a value that does not fit the type of the table's column are skipped. A query with an expression, a filter, a join, or an `ORDER BY` converts the inferred types.
 
+### Arrow files
+
+```sql
+COPY sales.orders TO 'orders.arrow';
+COPY (SELECT * FROM 'big/*.parquet') TO 's3://bucket/big.feather' (COMPRESSION lz4, ROW_GROUP_SIZE 1000000);
+COPY sales.orders TO 'orders.arrows';
+```
+
+`FORMAT arrow` (`.arrow`, `.feather`, `.ipc`) writes the Arrow IPC file format, which is Feather V2, and `FORMAT arrows` (`.arrows`) the IPC stream format, which has no footer and can be read from a pipe. The names are those of DuckDB's `nanoarrow` extension. iceblood doesn't read either: `COPY ... FROM` refuses these files.
+
+| Option | Description |
+|---|---|
+| `compression` | Codec of the buffers inside record batches: `none` (default), `lz4`, or `zstd`. Uncompressed files can be memory-mapped without a copy, and every reader takes them. Names ending in `.gz` or `.zst` are refused, since Arrow readers don't decompress whole files |
+| `row_group_size` (`batch_size`, `chunk_size`) | Maximum rows per record batch (default: `122880`). Batches end earlier at 256 MB of values in memory, and at 64 MB where a few long strings repeat |
+| `row_groups_per_file` (`batches_per_file`) | Record batches per file, after which the next one begins |
+| `kv_metadata` | Key-value metadata of the schema: `{source: 'crm'}` |
+| `partition_by`, `partition_path`, `order_by`, `file_size_bytes`, `per_thread_output`, `overwrite`, `append`, `filename_pattern`, `return_files`, … | Same semantics as [Parquet](parquet.md#copy--to-options) |
+
+- **Types**: as in [results over HTTP](protocol.md#types), with `iceblood:type` metadata on fields whose SQL type Arrow doesn't tell, and narrow integers, `FLOAT`, `TIMESTAMP_S` and `TIMESTAMP_MS` as Arrow's own. Inside lists, structs and maps these four are `Int64` (`UBIGINT` is `Decimal128(20, 0)`), `Float64` and microseconds. `HUGEINT` is `Decimal128(38, 0)`, and a value of more than 38 digits fails the statement. `UUID` is `FixedSizeBinary(16)`. `JSON`, `ENUM`, `BIT`, `TIMETZ`, `TIME_NS`, `UHUGEINT`, and `BIGNUM` are `Utf8`, fixed-size arrays are `List`, geometries are WKB with the extension `geoarrow.wkb`, and variants are `arrow.parquet.variant`.
+- **Dictionaries**: none are written. The file format allows one dictionary per column, which would have to be known before the first batch.
+- **Streaming**: batches are written while the query runs, under the same conditions as [Parquet row groups](parquet.md#write-behavior-and-memory-limits), except that `per_thread_output` collects the result first. So does a number that outgrows its column's type.
+
 ## Exporting a database (`EXPORT DATABASE`)
 
 <!-- not run: the import is for another database -->
@@ -103,7 +125,7 @@ EXPORT DATABASE 'backup' (FORMAT parquet, COMPRESSION zstd);
 IMPORT DATABASE 'backup';
 ```
 
-`EXPORT DATABASE` writes the current database to a directory or an object store prefix in DuckDB's layout, so either engine can import the other's export: one file per table, `schema.sql` with the `CREATE` statements, and `load.sql` with one `COPY ... FROM` per table with rows. All tables are read at one snapshot. The format is CSV unless `FORMAT` says otherwise, and the other options are those of `COPY ... TO`, except the ones that split a table into several files.
+`EXPORT DATABASE` writes the current database to a directory or an object store prefix in DuckDB's layout, so either engine can import the other's export: one file per table, `schema.sql` with the `CREATE` statements, and `load.sql` with one `COPY ... FROM` per table with rows. All tables are read at one snapshot. The format is CSV unless `FORMAT` says otherwise, and the other options are those of `COPY ... TO`, except the ones that split a table into several files. Arrow files can't be imported, so they are refused.
 
 `IMPORT DATABASE` runs both scripts in the current database and looks for the files in the given directory, so an export can be moved. It is not atomic: a failed import leaves what was created before the error.
 

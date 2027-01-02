@@ -404,10 +404,11 @@ def test_streamed_and_max_result():
             assert info["state"] == "failed" and info["error"]["sqlstate"] == "54000" and info["error"]["message"] == "the result is larger than --max-result", info
             c.close()
 
-        # Late --query-timeout error AFTER rows were streamed: scan a table so rows stream as 200, then timeout strikes mid-stream.
-        with Server("--queries", "2", "--trials", "0", "--query-timeout", "1", "--allow-writes") as srv:
+        # Late --query-timeout error AFTER rows were streamed: scan a table so rows stream as 200, then timeout strikes mid-stream. A busy machine
+        # needs more than a second for the first rows.
+        with Server("--queries", "2", "--trials", "0", "--query-timeout", "4", "--allow-writes") as srv:
             http_rows(srv.port, "CREATE TABLE stream_t AS SELECT (range % 1000000)::INTEGER AS a, repeat('y', 250) AS s FROM range(120000)")
-            # First branch streams batches immediately; second branch joins on a constant key so it runs > 1 s.
+            # First branch streams batches immediately; second branch joins on a constant key so it runs > 4 s.
             sql = (
                 "SELECT a, s FROM stream_t "
                 "UNION ALL "

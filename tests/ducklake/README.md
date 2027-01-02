@@ -38,6 +38,9 @@ DuckDB read what they commit. It takes the same servers.
 `races.py ICEBLOOD [NAME..]` lets another writer commit while one statement runs, after it has read the table and before its own commit. The
 statement waits for a file over HTTP meanwhile, so the order is the same each time. It takes the same servers.
 
+`beside.py ICEBLOOD --postgres ..` changes a catalog while a transaction of DuckDB is open that its change conflicts with. DuckDB's `COMMIT` has to be
+refused, which it decides by what iceblood wrote to `changes_made`.
+
 `live.py ICEBLOOD` reads a catalog while DuckDB commits to it, with SQLite's rollback journal, with its write-ahead log and on PostgreSQL.
 Each snapshot has 10 rows in succession, so an answer that mixes two of them shows.
 
