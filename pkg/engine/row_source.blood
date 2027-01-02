@@ -1,0 +1,309 @@
+/// Binding, schema translation, and EXPLAIN formatting for row-producing table sources.
+namespace engine
+
+/// Metadata attached to a [[TableInfo]] opened via `read_<name>(...)` for a row-producing source.
+pub struct RowSourceTable {
+    /// Lowercase format name (`read_<name>`).
+    pub name: str,
+    pub source: rowsource.SourceId,
+    pub urls: Vec<str>,
+    pub options: Vec<(str, str)>,
+    /// Full Arrow schema returned by `Runtime.describe`.
+    pub schema: Vec<arrow.Field>,
+    /// Logical SQL column types parallel to `schema`.
+    pub types: Vec<exec.Type>,
+    /// Nested type shapes referenced by `Type.Nested(k)` in `types`.
+    pub shapes: Vec<Vec<tabular.Part>>,
+    /// Costing-only row/byte estimate from `Runtime.describe`. Never used to answer `COUNT(*)`.
+    pub estimate: rowsource.Estimate,
+}
+
+/// Built-in `read_*` table function names that registered row sources may never override.
+priv fn is_builtin_read_fn(low: str) -> bool {
+    low is "read_parquet" | "read_csv" | "read_csv_auto" | "read_json" | "read_json_auto"
+        | "read_json_objects" | "read_ndjson" | "read_ndjson_auto" | "read_ndjson_objects"
+        | "read_xlsx" | "read_xml" | "read_files" | "read_single_parquet_file"
+        | "read_text" | "read_blob"
+}
+
+/// Registers a row-producing table source in `l` (exposing `read_<name>(...)`).
+pub fn Lake.register_row_source(mut l: Lake, info: rowsource.SourceInfo) fails { Error } {
+    let low: str = std.text.lower(info.name)
+    if !rowsource.valid_source_name(low) {
+        fail said("invalid row-source name \"${info.name}\": expected an ASCII identifier")
+    }
+    let fn_name: str = "read_$low"
+    if is_builtin_read_fn(fn_name) {
+        fail said("row source \"$low\" cannot override built-in table function $fn_name")
+    }
+    for existing in l.row_sources {
+        if existing.name == low {
+            if existing.id == info.id { return }
+            fail said("row source \"$low\" is already registered with a different provider")
+        }
+    }
+    l.row_sources.push(rowsource.SourceInfo { name: move low, id: info.id })
+}
+
+/// Looks up a registered row-producing source matching table function `fn_name` (`read_<name>`).
+priv fn find_row_source(lake: Lake, fn_name: str) -> Option<rowsource.SourceInfo> {
+    if lake.row_sources.len() == 0 { return .None }
+    let low: str = std.text.lower(fn_name)
+    if !low.starts_with("read_") { return .None }
+    let want: str = low[5..low.len()].clone()
+    for s in lake.row_sources {
+        if s.name == want { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Converts a constant option expression to a string for `Runtime.open`.
+priv fn row_source_option_text(mut b: Binder, key: str, e: sql.Expr, fn_name: str, at: u64) -> str fails { exec.Error } {
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op == .Null { fail at_error(at, "option $key of $fn_name cannot be NULL") }
+    if x.op != .Const { fail at_error(at, "option $key of $fn_name must be a constant") }
+    match x.typ {
+        .Text => x.s.clone(),
+        .Bool => if x.v != 0 { "true" } else { "false" },
+        .Int | .Whole(_) => "${x.v}",
+        .Double | .Single => "${std.f64.from_bits(x.v.to_u64())}",
+        _ => {
+            let as_text: exec.Ex = cast(x, .Text)?
+            if as_text.op != .Const { fail at_error(at, "option $key of $fn_name must be a constant") }
+            as_text.s.clone()
+        }
+    }
+}
+
+/// Opens a `read_<name>(url_or_list, opt := val, ...)` call, validates URLs against lockdown,
+/// calls `open` + `describe`, and appends a `TableInfo` with `row_source: .Some(...)` to `out`.
+priv fn open_row_source_call(
+    src: rowsource.SourceInfo,
+    fn_name: str,
+    args: Vec<sql.Expr>,
+    named: Vec<(str, sql.Expr)>,
+    at: u64,
+    view: Vec<str>,
+    known: Vec<exec.Ex>,
+    lake: Lake,
+    pool: objstore.Pool,
+    mut out: Vec<TableInfo>,
+    mem_limit: u64,
+) needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    if args.len() != 1 { fail at_error(at, "$fn_name takes a path or list of paths and named options") }
+    let b: Binder = new_binder([], known)
+    let urls: Vec<str> = allowed_patterns(lake.lockdown, paths_of(mut b, args[0], fn_name, at)?)?
+    let options: Vec<(str, str)> = []
+    for (k, e) in named {
+        let low_k: str = std.text.lower(k)
+        let val: str = row_source_option_text(mut b, low_k, e, fn_name, at)?
+        options.push((move low_k, move val))
+    }
+    let path: Vec<str> = call_path(at, view)
+    let reach: tabular.Reach = lake.reach_of(path)
+    let host = rowsource.HostSpec {
+        max_workers: pool.workers().to_u32(),
+        batch_rows: parquet.BATCH,
+        memory_bytes: if mem_limit == std.u64.MAX { 0 } else { mem_limit },
+    }
+    let (schema, est) = scan.open_row_source(src.name, src.id, urls.clone(), options.clone(), host, reach.clone(), pool) catch { e => fail file_error(e) }
+    if schema.len() == 0 {
+        fail at_error(at, "$fn_name returned an empty schema")
+    }
+    let (tbl, types, shapes) = arrow_fields_to_table(src.name, urls, schema, reach)?
+    let rs = RowSourceTable {
+        name: src.name.clone(),
+        source: src.id,
+        urls: move urls,
+        options: move options,
+        schema: move schema,
+        types: move types,
+        shapes: move shapes,
+        estimate: est,
+    }
+    out.push(TableInfo {
+        path: move path,
+        table: move tbl,
+        row_source: .Some(move rs),
+        origin: .AdminOnly { what: "reading files or URLs" },
+    })
+}
+
+/// Converts a top-level Arrow schema into a `tabular.Table` (with `snapshot: .None`),
+/// logical `exec.Type` list, and nested `tabular.Part` shapes.
+priv fn arrow_fields_to_table(
+    name: str,
+    urls: Vec<str>,
+    schema: [arrow.Field],
+    reach: tabular.Reach,
+) -> (tabular.Table, Vec<exec.Type>, Vec<Vec<tabular.Part>>) fails { exec.Error } {
+    let fields: Vec<tabular.Field> = []
+    let types: Vec<exec.Type> = []
+    let shapes: Vec<Vec<tabular.Part>> = []
+    let next_id: i32 = 1
+    for i in 0..schema.len() {
+        let f: view arrow.Field = schema[i]
+        let fid: i32 = next_id
+        next_id += 1
+        let (et, tt, parts) = arrow_type_to_engine(f.data_type, f.name, mut next_id, mut shapes)?
+        fields.push(tabular.Field {
+            id: fid,
+            name: f.name.clone(),
+            required: !f.nullable,
+            typ: tt,
+            initial: .Null,
+            nested: move parts,
+        })
+        types.push(et)
+    }
+    let loc: str = if urls.len() > 0 { urls[0].clone() } else { "read_$name" }
+    let tbl = tabular.Table {
+        location: move loc,
+        version: 2,
+        fields: move fields,
+        past: [],
+        specs: [],
+        snapshot: .None,
+        aliases: [],
+        reach: reach.clone(),
+    }
+    (move tbl, move types, move shapes)
+}
+
+/// Translates an `arrow.DataType` into `(exec.Type, tabular.Type, top_nested_parts)`.
+priv fn arrow_type_to_engine(
+    dt: arrow.DataType,
+    col_name: str,
+    mut next_id: i32,
+    mut shapes: Vec<Vec<tabular.Part>>,
+) -> (exec.Type, tabular.Type, Vec<tabular.Part>) fails { exec.Error } {
+    match dt {
+        .Dictionary { value_type, .. } => arrow_type_to_engine(value_type.view(), col_name, mut next_id, mut shapes)?,
+        .Null => (.Null, .Unknown, []),
+        .Boolean => (.Bool, .Bool, []),
+        .Int8 => (.Whole(.I8), .Int, []),
+        .Int16 => (.Whole(.I16), .Int, []),
+        .Int32 => (.Whole(.I32), .Int, []),
+        .Int64 => (.Int, .Long, []),
+        .UInt8 => (.Whole(.U8), .Int, []),
+        .UInt16 => (.Whole(.U16), .Int, []),
+        .UInt32 => (.Whole(.U32), .Int, []),
+        .UInt64 => (.Int, .Long, []),
+        .Float32 => (.Single, .Float, []),
+        .Float64 => (.Double, .Double, []),
+        .Date32 | .Date64 => (.Date, .Date, []),
+        .Time32 { .. } | .Time64 { unit: .Microsecond | .Millisecond | .Second } => (.Time, .Time, []),
+        .Time64 { unit: .Nanosecond } => (.TimeNs, .TimeNs, []),
+        .Timestamp { unit, timezone } => {
+            let has_tz: bool = timezone is .Some(_)
+            match unit {
+                .Nanosecond => if has_tz { (.TimestampTzNs, .TimestampTzNs, []) } else { (.TimestampNs, .TimestampNs, []) },
+                _ => if has_tz { (.TimestampTz, .TimestampTz, []) } else { (.Timestamp, .Timestamp, []) },
+            }
+        }
+        .Decimal128 { precision, scale } => {
+            let p: u32 = precision.to_u32()
+            let s: u32 = if scale < 0 { fail unsupported("negative decimal scale $scale on column $col_name") } else { scale.to_u32() }
+            if p < 1 || p > 38 || s > p { fail unsupported("decimal($p, $s) on column $col_name") }
+            (.Decimal { precision: p, scale: s }, .Decimal { precision: p, scale: s }, [])
+        }
+        .Utf8 | .LargeUtf8 => (.Text, .Text, []),
+        .Binary | .LargeBinary | .FixedSizeBinary { .. } => (.Blob, .Binary, []),
+        .IntervalMonthDayNano => (.Interval, .Interval, []),
+        .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Map { .. } | .Struct { .. } => {
+            let parts: Vec<tabular.Part> = []
+            build_arrow_parts(dt, "", mut next_id, mut parts, 0)?
+            let idx: u32 = shapes.len().to_u32()
+            shapes.push(parts.clone())
+            (.Nested(idx), .Other, move parts)
+        }
+        other => fail unsupported("Arrow type $other on row-source column $col_name"),
+    }
+}
+
+/// Recursively encodes a nested `arrow.DataType` into Iceblood's preorder `Vec<tabular.Part>` tree.
+priv fn build_arrow_parts(
+    dt: arrow.DataType,
+    name: str,
+    mut next_id: i32,
+    mut out: Vec<tabular.Part>,
+    depth: u64,
+) fails { exec.Error } {
+    if depth > 32 { fail unsupported("nested row-source column exceeds maximum depth 32") }
+    if dt is .Dictionary { value_type, .. } {
+        return build_arrow_parts(value_type.view(), name, mut next_id, mut out, depth)?
+    }
+    let at: u64 = out.len()
+    let id: i32 = next_id
+    next_id += 1
+    match dt {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+            out.push(tabular.Part { id: id, form: .List, typ: .Other, size: 1, name: name.clone() })
+            build_arrow_parts(item.view().data_type, "element", mut next_id, mut out, depth + 1)?
+            out[at].size = out.len() - at
+        }
+        .Map { entries, .. } => {
+            let .Struct { fields: ef } = entries.view().data_type else {
+                fail unsupported("Arrow Map entries must be a 2-field Struct")
+            }
+            if ef.len() != 2 { fail unsupported("Arrow Map entries must have 2 fields") }
+            out.push(tabular.Part { id: id, form: .Map, typ: .Other, size: 1, name: name.clone() })
+            build_arrow_parts(ef[0].data_type, "key", mut next_id, mut out, depth + 1)?
+            build_arrow_parts(ef[1].data_type, "value", mut next_id, mut out, depth + 1)?
+            out[at].size = out.len() - at
+        }
+        .Struct { fields } => {
+            out.push(tabular.Part { id: id, form: .Struct, typ: .Other, size: 1, name: name.clone() })
+            for f in fields {
+                build_arrow_parts(f.data_type, f.name, mut next_id, mut out, depth + 1)?
+            }
+            out[at].size = out.len() - at
+        }
+        _ => {
+            let tt: tabular.Type = arrow_scalar_tabular(dt)?
+            out.push(tabular.Part { id: id, form: .Value, typ: tt, size: 1, name: name.clone() })
+        }
+    }
+}
+
+priv fn arrow_scalar_tabular(dt: arrow.DataType) -> tabular.Type fails { exec.Error } {
+    match dt {
+        .Null => .Unknown,
+        .Boolean => .Bool,
+        .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32 => .Int,
+        .Int64 | .UInt64 => .Long,
+        .Float32 => .Float,
+        .Float64 => .Double,
+        .Date32 | .Date64 => .Date,
+        .Time32 { .. } | .Time64 { unit: .Microsecond | .Millisecond | .Second } => .Time,
+        .Time64 { unit: .Nanosecond } => .TimeNs,
+        .Timestamp { unit, timezone } => {
+            let has_tz: bool = timezone is .Some(_)
+            match unit {
+                .Nanosecond => if has_tz { .TimestampTzNs } else { .TimestampNs },
+                _ => if has_tz { .TimestampTz } else { .Timestamp },
+            }
+        }
+        .Decimal128 { precision, scale } => {
+            if scale < 0 || precision < 1 || precision > 38 || scale.to_u32() > precision.to_u32() {
+                fail unsupported("decimal($precision, $scale) inside nested row-source column")
+            }
+            .Decimal { precision: precision.to_u32(), scale: scale.to_u32() }
+        }
+        .Utf8 | .LargeUtf8 => .Text,
+        .Binary | .LargeBinary | .FixedSizeBinary { .. } => .Binary,
+        .IntervalMonthDayNano => .Interval,
+        other => fail unsupported("Arrow leaf type $other inside nested row-source column"),
+    }
+}
+
+/// Formats a `Plan.Scan` line for a row-producing source in `EXPLAIN`.
+priv fn describe_row_source_scan(rs: RowSourceTable, ids: Vec<u64>, fields: Vec<u64>, filter: Vec<exec.Ex>) -> str {
+    let cols: Vec<str> = []
+    for i in 0..fields.len() {
+        let f: u64 = fields[i]
+        if f < rs.schema.len() { cols.push("${rs.schema[f].name}(#${ids[i]})") } else { cols.push("#${ids[i]}") }
+    }
+    let tail: str = if filter.len() > 0 { " where ${describe_all(filter)}" } else { "" }
+    "scan read_${rs.name} [${std.text.join(cols, ", ")}]$tail"
+}

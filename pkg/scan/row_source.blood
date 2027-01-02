@@ -1,0 +1,342 @@
+/// Shared I/O and execution helpers for row-producing table sources (`Relation.Rows`).
+namespace scan
+
+/// Parameters describing one scan of a row-producing table source.
+pub struct RowScan {
+    /// Lowercase source name (for diagnostics and `EXPLAIN`, e.g. `"myformat"` for `read_myformat`).
+    pub name: str,
+    pub source: rowsource.SourceId,
+    pub urls: Vec<str>,
+    pub options: Vec<(str, str)>,
+    /// Full described Arrow schema of the table.
+    pub schema: Vec<arrow.Field>,
+    /// 0-based indices into `schema` requested for each output column of `ScanSpec.columns`.
+    pub col_indices: Vec<u32>,
+    /// Conjunctive filters offered to `Runtime.scan`.
+    pub filters: Vec<rowsource.FilterSpec> = [],
+    /// Optional unordered row limit pushed when no residual filter can reject rows.
+    pub limit: Option<u64> = .None,
+    /// True if any offered filter requires residual checking (limit must not be applied unless all filters are exact).
+    pub has_residual_filter: bool = false,
+    /// Lockdown reach enforced on every URL requested via `next_read`.
+    pub reach: tabular.Reach = tabular.Reach {},
+    /// True if any URL passed to `open` was remote; blocks local file reads via `next_read`.
+    pub opened_remote: bool = false,
+}
+
+/// Converts a `rowsource.Error` into a `ScanError`.
+pub fn row_source_scan_error(name: str, e: rowsource.Error) -> ScanError {
+    match e {
+        .Source { what } => .Table { url: "read_$name", error: .Corrupt { what: what.clone() } },
+        .InvalidData { what } => .Table { url: "read_$name", error: .Corrupt { what: what.clone() } },
+        .Unsupported { what } => .Table { url: "read_$name", error: .Unsupported { what: what.clone() } },
+    }
+}
+
+/// Whether `url` targets Azure Blob / Data Lake Storage, which does not support HTTP suffix ranges.
+priv fn is_azure_url(url: str) -> bool {
+    let low: str = std.text.lower(url)
+    low.starts_with("az://") || low.starts_with("azure://") || low.starts_with("abfs://") || low.starts_with("abfss://")
+        || low.starts_with("wasb://") || low.starts_with("wasbs://")
+        || low.contains(".blob.core.windows.net/") || low.contains(".dfs.core.windows.net/")
+}
+
+/// Enforces lockdown reach and local-from-remote rules on a URL returned by `next_read`.
+priv fn check_row_read_url(url: str, opened_remote: bool, reach: tabular.Reach) needs { std.sys.Fs } fails { ScanError } {
+    if objstore.is_local(url) && opened_remote {
+        fail table_error(url, .Unsupported { what: "a file of this machine requested by a remote row source" })
+    }
+    if objstore.is_out_of_reach(reach.within, reach.barred, url) {
+        fail table_error(url, .Unsupported { what: "a file that enable_external_access or disabled_filesystems keeps the row source from" })
+    }
+}
+
+/// Executes a local filesystem read request synchronously and returns `(bytes, io_status)`.
+priv fn read_local_req(req: rowsource.ReadReq) -> (Vec<u8>, i32) needs { std.sys.Fs, objstore.Files } {
+    let path: str = objstore.local_path(req.url)
+    let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        e => {
+            if e.kind is .NotFound { return ([], rowsource.IO_NOT_FOUND) }
+            return ([], rowsource.IO_ERROR)
+        }
+    }
+    let size: u64 = st.len
+    if req.kind == .Size {
+        let out: Vec<u8> = [((size >> (i * 8)) & 255).to_u8() for i in 0..8]
+        return (move out, rowsource.IO_OK)
+    }
+    let (from, want): (u64, u64) = match req.kind {
+        .Range => {
+            if req.length == 0 { return ([], rowsource.IO_OK) }
+            if req.offset >= size { return ([], rowsource.IO_EOF) }
+            (req.offset, std.num.min(req.length, size - req.offset))
+        }
+        .Suffix => {
+            if req.length == 0 || size == 0 { return ([], rowsource.IO_OK) }
+            let n: u64 = std.num.min(req.length, size)
+            (size - n, n)
+        }
+        .Whole => {
+            if size == 0 { return ([], rowsource.IO_OK) }
+            (0, size)
+        }
+        .Size => (0, 0),
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch {
+        e => {
+            if e.kind is .NotFound { return ([], rowsource.IO_NOT_FOUND) }
+            return ([], rowsource.IO_ERROR)
+        }
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(want, 0)
+    let ok: bool = objstore.read_whole(fd, from, mut buf)
+    let closed: bool = (try std.sys.Fs.close(move fd)) is .Ok(_)
+    if !ok || !closed { return ([], rowsource.IO_ERROR) }
+    (move buf, rowsource.IO_OK)
+}
+
+/// Tracking state for one in-flight remote read on a worker's `objstore.Loop`.
+priv struct PendingRead {
+    priv loop_id: u64,
+    priv req: rowsource.ReadReq,
+    /// True when a `Suffix` request fell back to a `Size` probe before submitting the tail `Range`.
+    priv suffix_sizing: bool = false,
+}
+
+/// Submits one remote read request to `io` and appends a `PendingRead` entry to `pending`.
+/// On immediate submission failure (e.g. bad URL), notifies `read_done(..., IO_ERROR)` directly.
+priv fn submit_remote_req(
+    source: rowsource.SourceId,
+    job: u64,
+    req: rowsource.ReadReq,
+    mut io: objstore.Loop,
+    mut next_loop_id: u64,
+    mut pending: Vec<PendingRead>,
+) needs { objstore.Host } {
+    let lid: u64 = next_loop_id
+    next_loop_id += 1
+    let suffix_sizing: bool = false
+    let res: Result<(), objstore.StoreError> = match req.kind {
+        .Range => {
+            if req.length == 0 {
+                rowsource.Runtime.read_done(source, job, req.id, [], rowsource.IO_OK)
+                return
+            }
+            let plan = objstore.ReadPlan { offs: [req.offset], lens: [req.length], ats: [0], total: req.length, waste: 0 }
+            try io.submit(lid, req.url, plan)
+        }
+        .Suffix => {
+            if req.length == 0 {
+                rowsource.Runtime.read_done(source, job, req.id, [], rowsource.IO_OK)
+                return
+            }
+            if is_azure_url(req.url) {
+                suffix_sizing = true
+                try io.submit_length(lid, req.url)
+            } else {
+                try io.submit_tail(lid, req.url, req.length)
+            }
+        }
+        .Size => try io.submit_length(lid, req.url),
+        .Whole => try io.submit_whole(lid, req.url, req.length),
+    }
+    match res {
+        .Ok(_) => pending.push(PendingRead { loop_id: lid, req: req.clone(), suffix_sizing: suffix_sizing }),
+        .Err(_) => rowsource.Runtime.read_done(source, job, req.id, [], rowsource.IO_ERROR),
+    }
+}
+
+/// Completes one fetched remote read, handling Azure/HTTP suffix fallback, and notifies `read_done`.
+/// Returns true if a `read_done` callback was delivered (false if a suffix fallback range was re-submitted).
+priv fn finish_remote_fetched(
+    source: rowsource.SourceId,
+    job: u64,
+    fetched: objstore.Fetched,
+    mut io: objstore.Loop,
+    mut next_loop_id: u64,
+    mut pending: Vec<PendingRead>,
+) -> bool needs { objstore.Host } {
+    let idx: Option<u64> = .None
+    for i in 0..pending.len() {
+        if pending[i].loop_id == fetched.id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = idx else { return false }
+    let p: PendingRead = pending.swap_remove(i) catch { _ => return false }
+    if p.suffix_sizing {
+        if fetched.status >= 200 && fetched.status < 300 && fetched.bytes.len() == 8 {
+            let total: u64 = std.bytes.load_u64_le(fetched.bytes, 0)
+            let want: u64 = std.num.min(p.req.length, total)
+            if want == 0 {
+                rowsource.Runtime.read_done(source, job, p.req.id, [], rowsource.IO_OK)
+                return true
+            }
+            let from: u64 = total - want
+            let lid: u64 = next_loop_id
+            next_loop_id += 1
+            let plan = objstore.ReadPlan { offs: [from], lens: [want], ats: [0], total: want, waste: 0 }
+            let sub: Result<(), objstore.StoreError> = try io.submit(lid, p.req.url, plan)
+            if sub is .Ok(_) {
+                let next_req = rowsource.ReadReq { kind: .Range, offset: from, length: want, ..p.req }
+                pending.push(PendingRead { loop_id: lid, req: move next_req, suffix_sizing: false })
+                return false
+            }
+        }
+        let st: i32 = if fetched.status == 404 { rowsource.IO_NOT_FOUND } else { rowsource.IO_ERROR }
+        rowsource.Runtime.read_done(source, job, p.req.id, [], st)
+        return true
+    }
+    // Suffix reads that failed with 400/416/501 fall back to Size + Range.
+    if p.req.kind == .Suffix && (fetched.status == 400 || fetched.status == 416 || fetched.status == 501) {
+        let lid: u64 = next_loop_id
+        next_loop_id += 1
+        if (try io.submit_length(lid, p.req.url)) is .Ok(_) {
+            pending.push(PendingRead { loop_id: lid, req: move p.req, suffix_sizing: true })
+            return false
+        }
+    }
+    if fetched.status >= 200 && fetched.status < 300 {
+        if p.req.kind == .Suffix {
+            if fetched.bytes.len() < 8 {
+                rowsource.Runtime.read_done(source, job, p.req.id, [], rowsource.IO_ERROR)
+            } else {
+                rowsource.Runtime.read_done(source, job, p.req.id, fetched.bytes[8..fetched.bytes.len()], rowsource.IO_OK)
+            }
+        } else {
+            rowsource.Runtime.read_done(source, job, p.req.id, fetched.bytes, rowsource.IO_OK)
+        }
+        return true
+    }
+    let io_status: i32 = match fetched.status {
+        404 => rowsource.IO_NOT_FOUND,
+        416 => rowsource.IO_EOF,
+        _ => if fetched.status == objstore.FAULT_STOPPED { rowsource.IO_CANCELLED } else { rowsource.IO_ERROR },
+    }
+    rowsource.Runtime.read_done(source, job, p.req.id, [], io_status)
+    true
+}
+
+/// Drains pending `next_read` requests for `job` up to `max_inflight` remote reads.
+/// Local reads are completed synchronously; remote reads are queued on `io`.
+/// Returns `(completed_count, submitted_remote_count)`.
+priv fn drain_row_reads(
+    name: str,
+    source: rowsource.SourceId,
+    job: u64,
+    opened_remote: bool,
+    reach: tabular.Reach,
+    mut io: objstore.Loop,
+    mut next_loop_id: u64,
+    mut pending: Vec<PendingRead>,
+    max_inflight: u64,
+) -> (u64, u64) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let completed: u64 = 0
+    let submitted: u64 = 0
+    while pending.len() < max_inflight {
+        let req_opt: Option<rowsource.ReadReq> = rowsource.Runtime.next_read(source, job) catch { e => fail row_source_scan_error(name, e) }
+        let .Some(req) = req_opt else { break }
+        check_row_read_url(req.url, opened_remote, reach) catch { e => {
+            rowsource.Runtime.read_done(source, job, req.id, [], rowsource.IO_ERROR)
+            fail e
+        } }
+        if objstore.is_local(req.url) {
+            let (bytes, status) = read_local_req(req)
+            rowsource.Runtime.read_done(source, job, req.id, bytes, status)
+            completed += 1
+        } else {
+            submit_remote_req(source, job, req, mut io, mut next_loop_id, mut pending)
+            submitted += 1
+        }
+    }
+    (completed, submitted)
+}
+
+/// Drives an open `job` through `step_open` + `next_read` + `read_done` until `OpenStep.Done`.
+priv fn drive_open_job(
+    name: str,
+    source: rowsource.SourceId,
+    job: u64,
+    opened_remote: bool,
+    reach: tabular.Reach,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    pool.with<Result<(), ScanError>>(0, |mut io: objstore.Loop| -> Result<(), ScanError> {
+        let pending: Vec<PendingRead> = []
+        let next_loop_id: u64 = 1
+        let max_inflight: u64 = 16
+        let res: Result<(), ScanError> = try {
+            loop {
+                if pool.stopped() { fail .Cancelled }
+                let st: rowsource.OpenStep = rowsource.Runtime.step_open(source, job) catch { e => fail row_source_scan_error(name, e) }
+                match st {
+                    .Done => break,
+                    .More => {
+                        let _ = drain_row_reads(name, source, job, opened_remote, reach, mut io, mut next_loop_id, mut pending, max_inflight)?
+                    }
+                    .Wait => {
+                        let (done_local, _) = drain_row_reads(name, source, job, opened_remote, reach, mut io, mut next_loop_id, mut pending, max_inflight)?
+                        if done_local > 0 { continue }
+                        if pending.len() == 0 {
+                            fail .Table { url: "read_$name", error: .Corrupt { what: "row source open job returned Wait with no pending reads" } }
+                        }
+                        let got: Option<objstore.Fetched> = io.next(50) catch { e => fail .Store { error: e.clone() } }
+                        if got is .Some(f) {
+                            let _ = finish_remote_fetched(source, job, f, mut io, mut next_loop_id, mut pending)
+                        }
+                    }
+                }
+            }
+        }
+        if res is .Err(_) {
+            rowsource.Runtime.cancel(source, job)
+            io.reset()
+        } else if pending.len() > 0 {
+            io.reset()
+        }
+        res
+    })?
+}
+
+/// Opens a row-producing table source, drives its open I/O to completion, describes its schema
+/// and costing estimate, and closes the open job.
+pub fn open_row_source(
+    name: str,
+    source: rowsource.SourceId,
+    urls: Vec<str>,
+    options: Vec<(str, str)>,
+    host: rowsource.HostSpec,
+    reach: tabular.Reach,
+    pool: objstore.Pool,
+) -> (Vec<arrow.Field>, rowsource.Estimate) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if pool.stopped() { fail .Cancelled }
+    let opened_remote: bool = urls.any(|u: str| -> bool { !objstore.is_local(u) })
+    let job: u64 = rowsource.Runtime.open(source, host, urls, options) catch { e => fail row_source_scan_error(name, e) }
+    defer rowsource.Runtime.close(source, job)
+    drive_open_job(name, source, job, opened_remote, reach, pool)?
+    rowsource.Runtime.describe(source, job) catch { e => fail row_source_scan_error(name, e) }
+}
+
+/// Opens a row-producing table source, probes `Runtime.scan` with `req` to obtain filter/limit
+/// negotiation status (e.g. for `EXPLAIN`), and closes both jobs cleanly.
+pub fn probe_row_scan(
+    name: str,
+    source: rowsource.SourceId,
+    urls: Vec<str>,
+    options: Vec<(str, str)>,
+    host: rowsource.HostSpec,
+    reach: tabular.Reach,
+    req: rowsource.ScanRequest,
+    pool: objstore.Pool,
+) -> rowsource.ScanReply needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if pool.stopped() { fail .Cancelled }
+    let opened_remote: bool = urls.any(|u: str| -> bool { !objstore.is_local(u) })
+    let table_job: u64 = rowsource.Runtime.open(source, host, urls, options) catch { e => fail row_source_scan_error(name, e) }
+    defer rowsource.Runtime.close(source, table_job)
+    drive_open_job(name, source, table_job, opened_remote, reach, pool)?
+    let (scan_job, reply) = rowsource.Runtime.scan(source, table_job, req) catch { e => fail row_source_scan_error(name, e) }
+    rowsource.Runtime.cancel(source, scan_job)
+    rowsource.Runtime.close(source, scan_job)
+    reply
+}
