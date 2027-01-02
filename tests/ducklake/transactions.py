@@ -188,6 +188,15 @@ try:
             assert duck('select * from late order by k') == now
         print('changes that DuckDB has joined with older files conflict')
 
+        # A row that the transaction deleted isn't back once DuckDB has moved it to another file.
+        duck('drop table if exists merged'); duck('create table merged (k int)')
+        for k in (1, 2): duck(f'insert into merged values ({k})')
+        turn = S.begin('insert into lake.merged values (3)', 'delete from lake.merged where k = 1')
+        duck("call ducklake_merge_adjacent_files('lake')")
+        status, data = S.ask('query', 'insert into lake.merged select k + 10 from lake.merged', turn); assert status == 409 and '40001' in data, (status, data)
+        S.rollback(turn); assert duck('select * from merged order by k') == ['1', '2']
+        print('a transaction ends when rows that it deleted have moved')
+
     # Conflicts have the SQLSTATE of Iceberg's, and leave nothing.
     turn = S.begin(*change)
     ice('update imports set last_batch = 50 where source_id = 7')
