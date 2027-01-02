@@ -242,9 +242,8 @@ try:
         beside = ("insert into lake.seen values (70, 'mine')", "insert into lake.seen select id, note from lake.orders", "update lake.seen set v = 'mine' where k = 2", "delete from lake.seen where k = 2")
         for inline in (0, 10):
             for mine, theirs in [(m, t) for m in looks + beside for t in ('delete from seen where k = 5', 'delete from seen where k > 3', "update seen set v = 'theirs' where k = 5")]:
-                # DuckDB adds the row that it updates, which UPDATE and DELETE don't go beside. In the catalog itself it keeps the row's id, which
-                # isn't told from the old row yet.
-                if theirs[0] == 'u' and (inline or mine in beside[2:]): continue
+                # DuckDB adds the row that it updates, which UPDATE and DELETE don't go beside.
+                if theirs[0] == 'u' and mine in beside[2:]: continue
                 duck('drop view if exists all_seen'); duck('drop table if exists seen'); duck('create table seen (k int, v varchar)'); duck('create view all_seen as from seen')
                 for q in ("insert into seen select i, 'old' from range(1, 4) r(i)", "insert into seen select i, 'old' from range(4, 7) r(i)"): duck(q, inline)
                 turn = S.begin(mine); duck(theirs, inline); now = duck('from seen order by all')
