@@ -55,7 +55,11 @@ enum {
     T_MAP_UTF8_I64 = 25,
     T_LIST_U64 = 26,
     T_TIME64_NS = 27,
-    T_TIMESTAMPTZ_NS = 28
+    T_TIMESTAMPTZ_NS = 28,
+    T_TIME32_S = 29,
+    T_TIME32_MS = 30,
+    T_TIMESTAMP_S = 31,
+    T_TIMESTAMP_MS = 32
 };
 
 enum {
@@ -436,8 +440,12 @@ static int fill_col_schema(rsf_ext_state *ext, const rsf_col_def *c, struct Arro
     case T_FLOAT32: fmt = "f"; break;
     case T_FLOAT64: fmt = "g"; break;
     case T_DATE32: fmt = "tdD"; break;
+    case T_TIME32_S: fmt = "tts"; break;
+    case T_TIME32_MS: fmt = "ttm"; break;
     case T_TIME64_US: fmt = "ttu"; break;
     case T_TIME64_NS: fmt = "ttn"; break;
+    case T_TIMESTAMP_S: fmt = "tss:"; break;
+    case T_TIMESTAMP_MS: fmt = "tsm:"; break;
     case T_TIMESTAMP_US: fmt = "tsu:"; break;
     case T_TIMESTAMPTZ_US: fmt = "tsu:UTC"; break;
     case T_TIMESTAMP_NS: fmt = "tsn:"; break;
@@ -630,13 +638,18 @@ static int eval_one_filter_row(const rsf_col_def *cd, const rsf_col_view *cv, ui
     }
     case T_INT8: case T_INT16: case T_INT32: case T_INT64:
     case T_UINT8: case T_UINT16: case T_UINT32:
-    case T_DATE32: case T_TIME64_US: case T_TIME64_NS:
+    case T_DATE32: case T_TIME32_S: case T_TIME32_MS: case T_TIME64_US: case T_TIME64_NS:
+    case T_TIMESTAMP_S: case T_TIMESTAMP_MS:
     case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS: {
         int64_t v = 0;
         switch (cd->tag) {
         case T_INT8: v = (int8_t)cv->body[r]; break;
         case T_INT16: { int16_t x; memcpy(&x, cv->body + r * 2u, 2); v = x; break; }
         case T_INT32: case T_DATE32: v = rd_i32(cv->body + r * 4u); break;
+        case T_TIME32_S: v = (int64_t)rd_i32(cv->body + r * 4u) * 1000000LL; break;
+        case T_TIME32_MS: v = (int64_t)rd_i32(cv->body + r * 4u) * 1000LL; break;
+        case T_TIMESTAMP_S: v = rd_i64(cv->body + r * 8u) * 1000000LL; break;
+        case T_TIMESTAMP_MS: v = rd_i64(cv->body + r * 8u) * 1000LL; break;
         case T_INT64: case T_TIME64_US: case T_TIME64_NS:
         case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS:
             v = rd_i64(cv->body + r * 8u); break;
@@ -753,7 +766,8 @@ static int filter_supported(const rsf_col_def *cd, const ib_rs_filter_spec *fs, 
     case T_BOOL: case T_INT8: case T_INT16: case T_INT32: case T_INT64:
     case T_UINT8: case T_UINT16: case T_UINT32:
     case T_FLOAT32: case T_FLOAT64:
-    case T_DATE32: case T_TIME64_US: case T_TIME64_NS:
+    case T_DATE32: case T_TIME32_S: case T_TIME32_MS: case T_TIME64_US: case T_TIME64_NS:
+    case T_TIMESTAMP_S: case T_TIMESTAMP_MS:
     case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS:
     case T_DECIMAL128:
     case T_UTF8: case T_BINARY: case T_DICT_UTF8:
@@ -1179,10 +1193,11 @@ static int build_arrow_col(rsf_ext_state *ext, const rsf_col_def *cd, const rsf_
     case T_BOOL: ok = build_arrow_fixed(ext, cv, sel, n_sel, 1, 1, &out_col->arrow); break;
     case T_INT8: case T_UINT8: ok = build_arrow_fixed(ext, cv, sel, n_sel, 1, 0, &out_col->arrow); break;
     case T_INT16: case T_UINT16: ok = build_arrow_fixed(ext, cv, sel, n_sel, 2, 0, &out_col->arrow); break;
-    case T_INT32: case T_UINT32: case T_FLOAT32: case T_DATE32:
+    case T_INT32: case T_UINT32: case T_FLOAT32: case T_DATE32: case T_TIME32_S: case T_TIME32_MS:
         ok = build_arrow_fixed(ext, cv, sel, n_sel, 4, 0, &out_col->arrow); break;
     case T_INT64: case T_UINT64: case T_FLOAT64:
     case T_TIME64_US: case T_TIME64_NS:
+    case T_TIMESTAMP_S: case T_TIMESTAMP_MS:
     case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS:
         ok = build_arrow_fixed(ext, cv, sel, n_sel, 8, 0, &out_col->arrow); break;
     case T_DECIMAL128: case T_INTERVAL_MDN:
@@ -1216,26 +1231,79 @@ static int build_arrow_col(rsf_ext_state *ext, const rsf_col_def *cd, const rsf_
 }
 
 /* ---- Flat column builder (zero-copy into rg_buf when contiguous slice selected!) ---- */
+static int flat_prim_info(uint8_t tag, uint32_t *kind_out, size_t *width_out) {
+    switch (tag) {
+    case T_BOOL: *kind_out = IB_RS_COL_BOOL; *width_out = 1; return 1;
+    case T_INT8: *kind_out = IB_RS_COL_INT8; *width_out = 1; return 1;
+    case T_INT16: *kind_out = IB_RS_COL_INT16; *width_out = 2; return 1;
+    case T_INT32: case T_DATE32: case T_TIME32_S: case T_TIME32_MS:
+        *kind_out = IB_RS_COL_INT32; *width_out = 4; return 1;
+    case T_INT64: case T_TIME64_US: case T_TIME64_NS:
+    case T_TIMESTAMP_S: case T_TIMESTAMP_MS:
+    case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS:
+        *kind_out = IB_RS_COL_INT64; *width_out = 8; return 1;
+    case T_UINT8: *kind_out = IB_RS_COL_UINT8; *width_out = 1; return 1;
+    case T_UINT16: *kind_out = IB_RS_COL_UINT16; *width_out = 2; return 1;
+    case T_UINT32: *kind_out = IB_RS_COL_UINT32; *width_out = 4; return 1;
+    case T_UINT64: *kind_out = IB_RS_COL_UINT64; *width_out = 8; return 1;
+    case T_FLOAT32: *kind_out = IB_RS_COL_FLOAT32; *width_out = 4; return 1;
+    case T_FLOAT64: *kind_out = IB_RS_COL_DOUBLE; *width_out = 8; return 1;
+    default: return 0;
+    }
+}
+
+static int tag_supports_flat(uint8_t tag) {
+    uint32_t k = 0;
+    size_t w = 0;
+    if (flat_prim_info(tag, &k, &w)) return 1;
+    return tag == T_UTF8 || tag == T_BINARY || tag == T_DICT_UTF8;
+}
+
 static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_t n_rows,
                           const uint32_t *sel, uint32_t start_row, uint32_t n_sel, int all_rows, uint64_t dict_id,
                           int bad, rsf_batch_owner *bo, ib_rs_batch_col *out_col) {
     int contig_zc = all_rows && (!cv->valid || (start_row % 8u == 0));
-    if (cd->tag == T_INT64 || cd->tag == T_FLOAT64) {
-        out_col->kind = cd->tag == T_INT64 ? IB_RS_COL_INT64 : IB_RS_COL_DOUBLE;
+    uint32_t pkind = 0;
+    size_t pwidth = 0;
+    if (flat_prim_info(cd->tag, &pkind, &pwidth)) {
+        out_col->kind = pkind;
+        if (cd->tag == T_BOOL) {
+            /* RSF1 stores booleans bit-packed; unpack into 1-byte-per-row flat values. */
+            uint8_t *bm = NULL;
+            if (contig_zc) {
+                out_col->valid = cv->valid ? cv->valid + (start_row / 8u) : NULL;
+                out_col->valid_len = cv->valid ? (n_sel + 7u) / 8u : 0;
+            } else {
+                (void)count_nulls_sel(cv->valid, sel, n_sel, &bm);
+                rsf_batch_add_extra(bo, bm);
+                out_col->valid = bm;
+                out_col->valid_len = bm ? (n_sel + 7u) / 8u : 0;
+            }
+            uint8_t *vals = (uint8_t *)malloc(n_sel ? (size_t)n_sel : 1u);
+            rsf_batch_add_extra(bo, vals);
+            if (all_rows) {
+                for (uint32_t i = 0; i < n_sel; i++) vals[i] = (uint8_t)bit_get(cv->body, start_row + i);
+            } else {
+                for (uint32_t i = 0; i < n_sel; i++) vals[i] = (uint8_t)bit_get(cv->body, sel[i]);
+            }
+            out_col->values = vals;
+            out_col->values_len = n_sel;
+            return 1;
+        }
         if (contig_zc) {
             out_col->valid = cv->valid ? cv->valid + (start_row / 8u) : NULL;
             out_col->valid_len = cv->valid ? (n_sel + 7u) / 8u : 0;
-            out_col->values = cv->body + (size_t)start_row * 8u;
+            out_col->values = cv->body + (size_t)start_row * pwidth;
             out_col->values_len = n_sel;
             return 1;
         }
         uint8_t *bm = NULL;
         (void)count_nulls_sel(cv->valid, sel, n_sel, &bm);
         rsf_batch_add_extra(bo, bm);
-        uint8_t *vals = (uint8_t *)malloc((n_sel ? (size_t)n_sel : 1u) * 8u);
+        uint8_t *vals = (uint8_t *)malloc((n_sel ? (size_t)n_sel : 1u) * pwidth);
         rsf_batch_add_extra(bo, vals);
         for (uint32_t i = 0; i < n_sel; i++) {
-            memcpy(vals + (size_t)i * 8u, cv->body + (size_t)sel[i] * 8u, 8);
+            memcpy(vals + (size_t)i * pwidth, cv->body + (size_t)sel[i] * pwidth, pwidth);
         }
         out_col->valid = bm;
         out_col->valid_len = bm ? (n_sel + 7u) / 8u : 0;
@@ -1949,8 +2017,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
             return IB_RS_STEP_ERROR;
         }
         int col_bad = (i == 0) ? parent->bad : BAD_NONE;
-        if (want_flat && (cd->tag == T_INT64 || cd->tag == T_FLOAT64 || cd->tag == T_UTF8 ||
-                          cd->tag == T_BINARY || cd->tag == T_DICT_UTF8) &&
+        if (want_flat && tag_supports_flat(cd->tag) &&
             col_bad != BAD_WRONG_COUNT && col_bad != BAD_WRONG_NULL_COUNT &&
             col_bad != BAD_OFFSETS_ARROW && col_bad != BAD_DICT_CODE_ARROW && col_bad != BAD_NO_BUFFERS) {
             uint64_t dict_id = 0; /* per-group dict unless shared; unique per group */

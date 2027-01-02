@@ -569,8 +569,25 @@ priv fn load_host_job(job: u64) -> [u64; 16] needs { CallApi } {
     hj
 }
 
-/// Imports and validates one flat `ib_rs_batch_col` (`IB_RS_COL_INT64`, `DOUBLE`, `STRING`,
-/// `DICT_STRING`) directly on the scan worker via `CallApi` without entering `std.Unsafe` or boxing.
+priv fn flat_prim_from_code(kind: u32) -> Option<rowsource.FlatPrimKind> {
+    match kind {
+        2 => .Some(.Int64),
+        3 => .Some(.Float64),
+        6 => .Some(.Bool),
+        7 => .Some(.Int8),
+        8 => .Some(.Int16),
+        9 => .Some(.Int32),
+        10 => .Some(.UInt8),
+        11 => .Some(.UInt16),
+        12 => .Some(.UInt32),
+        13 => .Some(.UInt64),
+        14 => .Some(.Float32),
+        _ => .None,
+    }
+}
+
+/// Imports and validates one flat `ib_rs_batch_col` directly on the scan worker via `CallApi`
+/// without entering `std.Unsafe` or boxing.
 priv fn import_flat_col(head: [u64; 12], c: u64, n_rows: u64, exp: arrow.Field, allow_flat: bool) -> (rowsource.DecodedCol, u64) needs { CallApi } fails { rowsource.Error } {
     let kind: u32 = (head[0] & 0xffff_ffffu64).to_u32()
     let valid_ptr: u64 = head[1]
@@ -585,37 +602,35 @@ priv fn import_flat_col(head: [u64; 12], c: u64, n_rows: u64, exp: arrow.Field, 
     let codes_len: u64 = head[10]
     let dict_id: u64 = head[11]
     let need_bm: u64 = (n_rows + 7) / 8
-    match kind {
-        2 | 3 => {
-            if !allow_flat { fail .InvalidData { what: "column $c returned flat numeric column when flat batches are disabled" } }
-            if kind == 2 && !(exp.data_type is .Int64) {
-                fail .InvalidData { what: "column $c returned flat Int64 for expected type ${exp.data_type}" }
-            }
-            if kind == 3 && !(exp.data_type is .Float64) {
-                fail .InvalidData { what: "column $c returned flat Double for expected type ${exp.data_type}" }
-            }
-            if values_len < n_rows {
-                fail .InvalidData { what: "column $c values_len $values_len < n_rows $n_rows" }
-            }
-            if n_rows > 0 && values_ptr == 0 {
-                fail .InvalidData { what: "column $c missing values buffer" }
-            }
-            let valid: Option<Vec<u8>> = if valid_ptr != 0 {
-                if valid_len < need_bm {
-                    fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
-                }
-                let bm: Vec<u8> = Vec.filled<u8>(need_bm, 0)
-                if need_bm > 0 { let _ = CallApi.copy_u8_in(mut bm, valid_ptr, need_bm) }
-                .Some(move bm)
-            } else { .None }
-            let vals: Vec<i64> = Vec.filled<i64>(n_rows, 0)
-            if n_rows > 0 {
-                let _ = CallApi.copy_i64_in(mut vals, values_ptr, n_rows * 8)
-            }
-            let bytes_est: u64 = n_rows * 8 + (if valid is .Some(_) { need_bm } else { 0 })
-            if kind == 2 { (.Int64 { values: move vals, valid: move valid }, bytes_est) }
-            else { (.Double { values: move vals, valid: move valid }, bytes_est) }
+    if flat_prim_from_code(kind) is .Some(pk) {
+        if !allow_flat { fail .InvalidData { what: "column $c returned flat $pk column when flat batches are disabled" } }
+        if !rowsource.flat_prim_matches(pk, exp.data_type) {
+            fail .InvalidData { what: "column $c returned flat $pk for expected type ${exp.data_type}" }
         }
+        if values_len < n_rows {
+            fail .InvalidData { what: "column $c values_len $values_len < n_rows $n_rows" }
+        }
+        if n_rows > 0 && values_ptr == 0 {
+            fail .InvalidData { what: "column $c missing values buffer" }
+        }
+        let valid: Option<Vec<u8>> = if valid_ptr != 0 {
+            if valid_len < need_bm {
+                fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
+            }
+            let bm: Vec<u8> = Vec.filled<u8>(need_bm, 0)
+            if need_bm > 0 { let _ = CallApi.copy_u8_in(mut bm, valid_ptr, need_bm) }
+            .Some(move bm)
+        } else { .None }
+        let width: u64 = pk.byte_width()
+        let raw_bytes: u64 = n_rows * width
+        let raw: Vec<u8> = Vec.filled<u8>(raw_bytes, 0)
+        if raw_bytes > 0 {
+            let _ = CallApi.copy_u8_in(mut raw, values_ptr, raw_bytes)
+        }
+        let bytes_est: u64 = raw_bytes + (if valid is .Some(_) { need_bm } else { 0 })
+        return (.FlatPrim { kind: pk, raw: move raw, valid: move valid }, bytes_est)
+    }
+    match kind {
         4 => {
             if !allow_flat { fail .InvalidData { what: "column $c returned flat String when flat batches are disabled" } }
             if !is_string_dtype(exp.data_type) {
@@ -1100,6 +1115,22 @@ priv fn rs_describe_impl(_source: rowsource.SourceId, job: u64) -> (Vec<arrow.Fi
         }
         let .Struct { fields } = imported.data_type else {
             fail .InvalidData { what: "row source describe did not produce a struct schema" }
+        }
+        // Preserve exact physical temporal types that `arrow_c.import_field_schema` normalizes
+        // (`tdm` -> Date64, `tts` -> Time32(.Second), `ttm` -> Time32(.Millisecond)) so flat
+        // INT32/INT64 batches and default Arrow schemas use the library's described physical unit.
+        for k in 0..fields.len() {
+            let child_ptr: u64 = at<u64>(root.children + k * 8).read()
+            if child_ptr == 0 { continue }
+            let cs: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(child_ptr)
+            if cs.dictionary != 0 { continue }
+            let cfmt: str = (arrow_c.read_cstr(cs.format) catch { e => fail .InvalidData { what: "describe child $k: $e" } }) ?? ""
+            match cfmt {
+                "tdm" => { fields[k].data_type = .Date64 }
+                "tts" => { fields[k].data_type = .Time32 { unit: .Second } }
+                "ttm" => { fields[k].data_type = .Time32 { unit: .Millisecond } }
+                _ => {}
+            }
         }
         let est_c: NativeRsEstimate = at<NativeRsEstimate>(block + off_est).read()
         let est = rowsource.Estimate {

@@ -238,8 +238,18 @@ struct ArrowArray {
 #define IB_RS_COL_ARROW       1
 #define IB_RS_COL_INT64       2
 #define IB_RS_COL_DOUBLE      3
+#define IB_RS_COL_FLOAT64     IB_RS_COL_DOUBLE
 #define IB_RS_COL_STRING      4
 #define IB_RS_COL_DICT_STRING 5
+#define IB_RS_COL_BOOL        6  /* values: uint8_t[n_rows], 0 = false, nonzero = true */
+#define IB_RS_COL_INT8        7  /* values: int8_t[n_rows] */
+#define IB_RS_COL_INT16       8  /* values: int16_t[n_rows] */
+#define IB_RS_COL_INT32       9  /* values: int32_t[n_rows]; also Date32 and Time32 in described unit */
+#define IB_RS_COL_UINT8       10 /* values: uint8_t[n_rows] */
+#define IB_RS_COL_UINT16      11 /* values: uint16_t[n_rows] */
+#define IB_RS_COL_UINT32      12 /* values: uint32_t[n_rows] */
+#define IB_RS_COL_UINT64      13 /* values: uint64_t[n_rows] */
+#define IB_RS_COL_FLOAT32     14 /* values: float[n_rows] */
 
 /* Struct versioning:
    The host allocates ib_rs_host, ib_rs_estimate, ib_rs_read_req,
@@ -335,8 +345,11 @@ typedef struct {
        When non-NULL, valid_len must be >= (n_rows + 7) / 8. */
     const uint8_t *valid;
     uint64_t valid_len;
-    /* IB_RS_COL_INT64 / IB_RS_COL_DOUBLE: values points to values_len (>= n_rows)
-       int64_t or double entries. */
+    /* Flat primitive columns reuse values / values_len (>= n_rows) in their physical width:
+       IB_RS_COL_BOOL (uint8_t, 0 = false, nonzero = true), IB_RS_COL_INT8/16/32/64,
+       IB_RS_COL_UINT8/16/32/64, IB_RS_COL_FLOAT32, IB_RS_COL_DOUBLE (IB_RS_COL_FLOAT64).
+       By the column's describe() type, Date32 and Time32 use IB_RS_COL_INT32, and Date64,
+       Time64 and Timestamp (any unit/timezone) use IB_RS_COL_INT64 in the unit described. */
     const void *values;
     uint64_t values_len;
     /* IB_RS_COL_STRING: offsets has offsets_len (>= n_rows + 1) monotonic uint32_t

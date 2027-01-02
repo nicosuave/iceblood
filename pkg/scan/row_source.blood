@@ -664,7 +664,7 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
                             stop_row_job(wait, row.source, scan_job, .Some(.Memory { what: "a batch from read_${row.name} (${batch.bytes} bytes) exceeds the memory budget (${opt.memory} bytes)" }))
                             break
                         }
-                        let del_res: Result<(), ScanError> = try deliver_decoded_batch<C, S>(mut w, shared, indexed_spec, batch, mut table_gen, mut dict_caches, mut nested_buf, pool)
+                        let del_res: Result<(), ScanError> = try deliver_decoded_batch<C, S>(mut w, shared, indexed_spec, expected, batch, mut table_gen, mut dict_caches, mut nested_buf, pool)
                         if del_res is .Err(e) {
                             stop_row_job(wait, row.source, scan_job, .Some(e))
                             break
@@ -890,7 +890,232 @@ priv fn set_chunk_sel(mut sel: Vec<u64>, chunk: u64) {
 
 priv fn ensure_valid_words(mut b: Batch, c: u64) {
     if b.valid[c].len() < parquet.BATCH_WORDS { b.valid[c] = zero_words() }
-    for i in 0..parquet.BATCH_WORDS { b.valid[c][i] = 0 }
+}
+
+/// Copies `chunk` LSB-first validity bits from `bm` starting at `bit_off` into `dst` (64-bit words).
+/// Returns true if any bit in `[0..chunk)` is 0 (i.e. the chunk contains at least one NULL).
+@overflow(wrap)
+priv fn fill_valid_from_bytes(bm: [u8], bit_off: u64, chunk: u64, mut dst: [u64]) -> bool {
+    let words: u64 = (chunk + 63) / 64
+    let full: u64 = chunk / 64
+    let rem: u64 = chunk % 64
+    let any_null: bool = false
+    if bit_off % 8 == 0 {
+        let byte_base: u64 = bit_off / 8
+        for w in 0..full {
+            let v: u64 = std.bytes.load_u64_le(bm, byte_base + w * 8)
+            dst[w] = v
+            if v != std.u64.MAX { any_null = true }
+        }
+        if rem > 0 {
+            let mask: u64 = (1u64 << rem) - 1
+            let b0: u64 = byte_base + full * 8
+            let tail_bytes: u64 = (rem + 7) / 8
+            let v: u64 = 0
+            for k in 0..tail_bytes {
+                v = v | (bm[b0 + k].to_u64() << (k * 8))
+            }
+            v = v & mask
+            dst[full] = v
+            if v != mask { any_null = true }
+        }
+    } else {
+        let shift: u64 = bit_off % 8
+        let byte_base: u64 = bit_off / 8
+        for w in 0..words {
+            let nbits: u64 = if w < full { 64 } else { rem }
+            let b0: u64 = byte_base + w * 8
+            let need: u64 = (shift + nbits + 7) / 8
+            let lo: u64 = 0
+            let hi: u64 = 0
+            for k in 0..need {
+                let b: u64 = bm[b0 + k].to_u64()
+                if k < 8 { lo = lo | (b << (k * 8)) } else { hi = b }
+            }
+            let v: u64 = (lo >> shift) | (hi << (64 - shift))
+            let mask: u64 = if nbits == 64 { std.u64.MAX } else { (1u64 << nbits) - 1 }
+            v = v & mask
+            dst[w] = v
+            if v != mask { any_null = true }
+        }
+    }
+    for w in words..parquet.BATCH_WORDS { dst[w] = 0 }
+    any_null
+}
+
+/// Converts a Date64 millisecond timestamp to days since 1970-01-01, matching `pkg/arrow_c`.
+@inline
+@overflow(wrap)
+priv fn date64_ms_to_days(ms: i64) -> i64 fails { ScanError } {
+    let rem: i64 = ms % 86_400_000
+    let day: i64 = ms / 86_400_000 - (if rem < 0 { 1 } else { 0 })
+    if day < -2_147_483_648 || day > 2_147_483_647 {
+        fail .Column { name: "", why: "Date64 value $ms out of range" }
+    }
+    day
+}
+
+/// Scales a temporal `i64` in `unit` to Iceblood's canonical unit (microseconds for s/ms/us,
+/// nanoseconds for ns), rejecting signed 64-bit overflow.
+@inline
+@overflow(wrap)
+priv fn scale_temporal_i64(v: i64, unit: arrow.TimeUnit) -> i64 fails { ScanError } {
+    match unit {
+        .Second => {
+            let hi: i64 = std.i64.MAX / 1_000_000
+            let lo: i64 = std.i64.MIN / 1_000_000
+            if v > hi || v < lo { fail .Column { name: "", why: "temporal second value $v overflows microseconds" } }
+            v * 1_000_000
+        }
+        .Millisecond => {
+            let hi: i64 = std.i64.MAX / 1_000
+            let lo: i64 = std.i64.MIN / 1_000
+            if v > hi || v < lo { fail .Column { name: "", why: "temporal millisecond value $v overflows microseconds" } }
+            v * 1_000
+        }
+        _ => v,
+    }
+}
+
+/// Shared typed widening/conversion kernel over contiguous little-endian primitive bytes.
+/// Used by BOTH flat physical-width columns (`DecodedCol.FlatPrim`) AND Arrow primitive arrays
+/// (`arrow.Array.Primitive`), dispatching ONCE per chunk on `dt` with zero per-row type dispatch.
+@overflow(wrap)
+priv fn fill_prim_bytes(
+    dt: arrow.DataType,
+    raw: [u8],
+    base: u64,
+    chunk: u64,
+    wide: bool,
+    has_null: bool,
+    valid_words: [u64],
+    mut ints: [i64],
+    mut high: [i64],
+) fails { ScanError } {
+    match dt {
+        .Boolean => {
+            for r in 0..chunk {
+                ints[r] = if raw[base + r] != 0 { 1 } else { 0 }
+            }
+        }
+        .Int8 => {
+            for r in 0..chunk {
+                ints[r] = raw[base + r].to_i8().to_i64()
+            }
+        }
+        .Int16 => {
+            let off: u64 = base * 2
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_i16_le(raw, off + r * 2).to_i64()
+            }
+        }
+        .Int32 | .Date32 => {
+            let off: u64 = base * 4
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_i32_le(raw, off + r * 4).to_i64()
+            }
+        }
+        .Int64 | .Float64 | .Time64 { unit: .Microsecond | .Nanosecond } | .Timestamp { unit: .Microsecond | .Nanosecond, .. } => {
+            let off: u64 = base * 8
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_i64_le(raw, off + r * 8)
+            }
+        }
+        .UInt8 => {
+            for r in 0..chunk {
+                ints[r] = raw[base + r].to_i64()
+            }
+        }
+        .UInt16 => {
+            let off: u64 = base * 2
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_u16_le(raw, off + r * 2).to_i64()
+            }
+        }
+        .UInt32 => {
+            let off: u64 = base * 4
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_u32_le(raw, off + r * 4).to_i64()
+            }
+        }
+        .UInt64 => {
+            let off: u64 = base * 8
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_u64_le(raw, off + r * 8).to_i64()
+            }
+            if wide {
+                for r in 0..chunk { high[r] = 0 }
+            }
+        }
+        .Float32 => {
+            let off: u64 = base * 4
+            for r in 0..chunk {
+                let f: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, off + r * 4))
+                ints[r] = f.to_f64().to_bits().to_i64()
+            }
+        }
+        .Date64 => {
+            let off: u64 = base * 8
+            for r in 0..chunk {
+                if has_null && ((valid_words[r / 64] >> (r % 64)) & 1 == 0) {
+                    ints[r] = 0
+                } else {
+                    ints[r] = date64_ms_to_days(std.bytes.load_i64_le(raw, off + r * 8))?
+                }
+            }
+        }
+        .Time32 { unit } => {
+            let off: u64 = base * 4
+            match unit {
+                .Second => {
+                    for r in 0..chunk { ints[r] = std.bytes.load_i32_le(raw, off + r * 4).to_i64() * 1_000_000 }
+                }
+                .Millisecond => {
+                    for r in 0..chunk { ints[r] = std.bytes.load_i32_le(raw, off + r * 4).to_i64() * 1_000 }
+                }
+                _ => {
+                    for r in 0..chunk { ints[r] = std.bytes.load_i32_le(raw, off + r * 4).to_i64() }
+                }
+            }
+        }
+        .Time64 { unit } | .Timestamp { unit, .. } => {
+            let off: u64 = base * 8
+            for r in 0..chunk {
+                if has_null && ((valid_words[r / 64] >> (r % 64)) & 1 == 0) {
+                    ints[r] = 0
+                } else {
+                    ints[r] = scale_temporal_i64(std.bytes.load_i64_le(raw, off + r * 8), unit)?
+                }
+            }
+        }
+        .Decimal128 { .. } => {
+            let off: u64 = base * 16
+            if wide {
+                for r in 0..chunk {
+                    let at: u64 = off + r * 16
+                    ints[r] = std.bytes.load_i64_le(raw, at)
+                    high[r] = std.bytes.load_i64_le(raw, at + 8)
+                }
+            } else {
+                for r in 0..chunk {
+                    ints[r] = std.bytes.load_i64_le(raw, off + r * 16)
+                }
+            }
+        }
+        .IntervalMonthDayNano => {
+            let off: u64 = base * 16
+            for r in 0..chunk {
+                let at: u64 = off + r * 16
+                let months: i64 = std.bytes.load_i32_le(raw, at).to_i64()
+                let days: i64 = std.bytes.load_i32_le(raw, at + 4).to_i64()
+                let nanos: i64 = std.bytes.load_i64_le(raw, at + 8)
+                let micros: i64 = nanos / 1000
+                ints[r] = micros
+                if wide { high[r] = (months << 32) + days + (micros >> 63) }
+            }
+        }
+        other => fail .Column { name: "", why: "unsupported primitive type $other" },
+    }
 }
 
 priv fn ensure_high_words(mut b: Batch, c: u64) {
@@ -982,6 +1207,7 @@ priv fn deliver_decoded_batch<C, S: Sink<C>>(
     mut w: Worker<S>,
     shared: C,
     spec: ScanSpec,
+    expected: [arrow.Field],
     decoded: rowsource.DecodedBatch,
     mut table_gen: u64,
     mut dict_caches: Vec<FlatDictCache>,
@@ -1013,6 +1239,7 @@ priv fn deliver_decoded_batch<C, S: Sink<C>>(
                 mut w.tables,
                 c,
                 spec.columns[c],
+                expected[c].data_type,
                 decoded.cols[c],
                 start,
                 chunk,
@@ -1043,6 +1270,7 @@ priv fn fill_batch_col(
     mut tables: Vec<parquet.StrTable>,
     c: u64,
     col_spec: Column,
+    expected_dt: arrow.DataType,
     col: rowsource.DecodedCol,
     start: u64,
     chunk: u64,
@@ -1058,40 +1286,26 @@ priv fn fill_batch_col(
         .Int64 { values, valid } => {
             if valid is .Some(bm) {
                 ensure_valid_words(mut b, c)
-                let any_null: bool = false
-                for r in 0..chunk {
-                    let row: u64 = start + r
-                    if (bm[row / 8] >> (row % 8).to_u8()) & 1 != 0 {
-                        b.ints[c][r] = values[row]
-                        b.valid[c][r / 64] = b.valid[c][r / 64] | (1u64 << (r % 64))
-                    } else {
-                        b.ints[c][r] = 0
-                        any_null = true
-                    }
-                }
-                b.has_nulls[c] = any_null
-            } else {
-                for r in 0..chunk { b.ints[c][r] = values[start + r] }
+                b.has_nulls[c] = fill_valid_from_bytes(bm, start, chunk, mut b.valid[c])
             }
+            for r in 0..chunk { b.ints[c][r] = values[start + r] }
         }
         .Double { values, valid } => {
             if valid is .Some(bm) {
                 ensure_valid_words(mut b, c)
-                let any_null: bool = false
-                for r in 0..chunk {
-                    let row: u64 = start + r
-                    if (bm[row / 8] >> (row % 8).to_u8()) & 1 != 0 {
-                        b.ints[c][r] = values[row]
-                        b.valid[c][r / 64] = b.valid[c][r / 64] | (1u64 << (r % 64))
-                    } else {
-                        b.ints[c][r] = 0
-                        any_null = true
-                    }
-                }
-                b.has_nulls[c] = any_null
-            } else {
-                for r in 0..chunk { b.ints[c][r] = values[start + r] }
+                b.has_nulls[c] = fill_valid_from_bytes(bm, start, chunk, mut b.valid[c])
             }
+            for r in 0..chunk { b.ints[c][r] = values[start + r] }
+        }
+        .FlatPrim { raw, valid, .. } => {
+            let has_null: bool = false
+            if valid is .Some(bm) {
+                ensure_valid_words(mut b, c)
+                has_null = fill_valid_from_bytes(bm, start, chunk, mut b.valid[c])
+                b.has_nulls[c] = has_null
+            }
+            if col_spec.wide { ensure_high_words(mut b, c) }
+            fill_prim_bytes(expected_dt, raw, start, chunk, col_spec.wide, has_null, b.valid[c], mut b.ints[c], mut b.high[c])?
         }
         .String { offsets, bytes, valid } => {
             for r in 0..chunk {
@@ -1176,45 +1390,31 @@ priv fn fill_arrow_col(
                 }
             } else {
                 ensure_valid_words(mut b, c)
+                for w in 0..parquet.BATCH_WORDS { b.valid[c][w] = 0 }
                 for r in 0..chunk { b.ints[c][r] = 0 }
                 b.has_nulls[c] = true
             }
         }
         .Boolean(ba) => {
-            let has_null: bool = ba.null_count() > 0
-            if has_null { ensure_valid_words(mut b, c) }
-            let any_null: bool = false
-            for r in 0..chunk {
-                let row: u64 = start + r
-                if has_null && !ba.is_valid(row) {
-                    b.ints[c][r] = 0
-                    any_null = true
-                } else {
-                    b.ints[c][r] = if ba.value(row) { 1 } else { 0 }
-                    if has_null { b.valid[c][r / 64] = b.valid[c][r / 64] | (1u64 << (r % 64)) }
-                }
+            if ba.null_count() > 0 {
+                ensure_valid_words(mut b, c)
+                let nv: arrow.NullView = ba.nulls_view()
+                b.has_nulls[c] = fill_valid_from_bytes(nv.raw_bytes(), nv.bit_offset() + start, chunk, mut b.valid[c])
             }
-            b.has_nulls[c] = any_null
+            for r in 0..chunk {
+                b.ints[c][r] = if ba.value(start + r) { 1 } else { 0 }
+            }
         }
         .Primitive(pa) => {
-            let has_null: bool = pa.null_count() > 0
-            if has_null { ensure_valid_words(mut b, c) }
-            if col_spec.wide { ensure_high_words(mut b, c) }
-            let any_null: bool = false
-            for r in 0..chunk {
-                let row: u64 = start + r
-                if has_null && !pa.is_valid(row) {
-                    b.ints[c][r] = 0
-                    if col_spec.wide { b.high[c][r] = 0 }
-                    any_null = true
-                } else {
-                    let (lo, hi) = arrow_prim_at(pa, row)?
-                    b.ints[c][r] = lo
-                    if col_spec.wide { b.high[c][r] = hi }
-                    if has_null { b.valid[c][r / 64] = b.valid[c][r / 64] | (1u64 << (r % 64)) }
-                }
+            let has_null: bool = false
+            if pa.null_count() > 0 {
+                ensure_valid_words(mut b, c)
+                let nv: arrow.NullView = pa.nulls_view()
+                has_null = fill_valid_from_bytes(nv.raw_bytes(), nv.bit_offset() + start, chunk, mut b.valid[c])
+                b.has_nulls[c] = has_null
             }
-            b.has_nulls[c] = any_null
+            if col_spec.wide { ensure_high_words(mut b, c) }
+            fill_prim_bytes(pa.data_type(), pa.raw_values(), pa.offset() + start, chunk, col_spec.wide, has_null, b.valid[c], mut b.ints[c], mut b.high[c])?
         }
         .Binary(ba) => {
             let has_null: bool = ba.null_count() > 0
@@ -1364,6 +1564,7 @@ priv fn fill_arrow_dict_col(
         return
     }
     ensure_valid_words(mut b, c)
+    for w in 0..parquet.BATCH_WORDS { b.valid[c][w] = 0 }
     if col_spec.wide { ensure_high_words(mut b, c) }
     let any_null: bool = false
     for r in 0..chunk {
@@ -1420,8 +1621,7 @@ priv fn arrow_prim_at(pa: arrow.PrimitiveArray, row: u64) -> (i64, i64) fails { 
         .Float64 => (pa.f64_at(row).to_bits().to_i64(), 0),
         .Date32 => { let v: i64 = pa.i32_at(row).to_i64(); (v, v >> 63) }
         .Date64 => {
-            let ms: i64 = pa.i64_at(row)
-            let d: i64 = if ms >= 0 { ms / 86_400_000 } else { -(((-ms) + 86_399_999) / 86_400_000) }
+            let d: i64 = date64_ms_to_days(pa.i64_at(row))?
             (d, d >> 63)
         }
         .Time32 { unit } => {
@@ -1430,13 +1630,11 @@ priv fn arrow_prim_at(pa: arrow.PrimitiveArray, row: u64) -> (i64, i64) fails { 
             (us, us >> 63)
         }
         .Time64 { unit } => {
-            let v: i64 = pa.i64_at(row)
-            let out: i64 = match unit { .Second => v * 1_000_000, .Millisecond => v * 1000, _ => v }
+            let out: i64 = scale_temporal_i64(pa.i64_at(row), unit)?
             (out, out >> 63)
         }
         .Timestamp { unit, .. } => {
-            let v: i64 = pa.i64_at(row)
-            let out: i64 = match unit { .Second => v * 1_000_000, .Millisecond => v * 1000, _ => v }
+            let out: i64 = scale_temporal_i64(pa.i64_at(row), unit)?
             (out, out >> 63)
         }
         .Decimal128 { .. } => {
