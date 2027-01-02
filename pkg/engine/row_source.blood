@@ -20,6 +20,19 @@ pub struct RowSourceTable {
     pub open_job: Option<u64> = .None,
 }
 
+/// Negotiated first-groups-by-key pushdown plan for `GROUP BY .. ORDER BY (group keys) LIMIT n`.
+/// Uses the existing `IB_RS_ORDER_LIMIT` scan contract without changing the extension ABI.
+pub struct FirstGroupsPlan {
+    pub order_keys: Vec<rowsource.OrderKey>,
+    pub order_key_names: Vec<str>,
+    /// `limit + offset` groups wanted.
+    pub want: u64,
+    /// Initial `order_limit` row budget for attempt 1.
+    pub initial_n: u64,
+    /// Maximum `order_limit` row budget allowed for a retry (bounded by a share of estimated rows).
+    pub max_n: u64,
+}
+
 /// Negotiated filter and limit pushdown plan for one `Plan.Scan` over a `RowSourceTable`.
 /// Keyed uniquely by `table` index alone (every `Plan.Scan` of a row source gets its own table slot).
 pub struct RowScanPlan {
@@ -35,6 +48,7 @@ pub struct RowScanPlan {
     pub order_limit: Option<u64> = .None,
     pub order_flags: u64 = 0,
     pub has_residual_filter: bool = false,
+    pub first_groups: Option<FirstGroupsPlan> = .None,
 }
 
 /// Closes and pops all row-source table jobs registered in `lake.open_row_jobs` from `mark` onward.
@@ -691,6 +705,279 @@ priv fn resolve_order_hint(
     .Some((move out_keys, move out_names, oh.limit, flags))
 }
 
+// ---- First-groups-by-key pushdown over IB_RS_ORDER_LIMIT ----
+
+/// Minimum initial `order_limit` row budget for attempt 1.
+priv const FIRST_GROUPS_MIN_N: u64 = 2048
+
+/// Multiplier on `limit + offset` for attempt 1 (`max(2048, 32 * (n + m))`).
+priv const FIRST_GROUPS_MULT: u64 = 32
+
+/// Hard cap on `order_limit` row budget (matches `exec.MAX_TOP`).
+priv const FIRST_GROUPS_MAX_N: u64 = 262_144
+
+/// Maximum share of `estimated_rows` allowed for any attempt (`1 / 8 = 12.5%`).
+priv const FIRST_GROUPS_SHARE_DENOM: u64 = 8
+
+/// Order-key tuples whose combined static type domain is at most this many values (e.g. `Bool`
+/// or two `Bool`s) are skipped because groups are guaranteed to be huge relative to `N`.
+priv const FIRST_GROUPS_MIN_DOMAIN: u64 = 16
+
+/// One `ORDER BY` key traced down to a plain `Plan.Scan` column.
+@derive(Copy)
+priv struct FirstGroupsKey {
+    priv id: u64,
+    priv descending: bool,
+    priv nulls_first: bool,
+    /// True when the `ORDER BY` key passed through `SpanOp.Total` over `show_group`'s `Interval` representative.
+    priv is_interval: bool,
+}
+
+/// Matched `Sort -> [Project | Filter(HAVING)]* -> Aggregate -> [Project]* -> Scan` shape.
+priv struct FirstGroupsShape {
+    priv scan_table: u64,
+    priv scan_ids: Vec<u64>,
+    priv scan_fields: Vec<u64>,
+    priv scan_filter: Vec<exec.Ex>,
+    priv scan_keys: Vec<FirstGroupsKey>,
+    priv agg_in: Plan,
+    priv agg: AggInfo,
+    priv agg_outputs: Vec<u64>,
+    priv has_above_agg: bool,
+}
+
+/// Hint passed down `negotiate_plan` from `Plan.Sort` to the leaf `Plan.Scan`.
+priv struct FirstGroupsHint {
+    priv scan_keys: Vec<FirstGroupsKey>,
+    priv want: u64,
+    priv passed_agg: bool,
+}
+
+/// Upper bound on distinct values of one Arrow column type (including NULL if nullable),
+/// or `u64.MAX` for unbounded/large domains.
+priv fn order_key_domain_cap(dt: arrow.DataType, nullable: bool) -> u64 {
+    let base: arrow.DataType = match dt {
+        .Dictionary { value_type, .. } => value_type.view().to_owned(),
+        other => other.clone(),
+    }
+    let null_extra: u64 = if nullable { 1 } else { 0 }
+    match base {
+        .Boolean => 2 + null_extra,
+        .Int8 | .UInt8 => 256 + null_extra,
+        .Int16 | .UInt16 => 65_536 + null_extra,
+        _ => std.u64.MAX,
+    }
+}
+
+/// Saturating product of static domain caps across all `order_keys`.
+priv fn first_groups_domain_cap(keys: [rowsource.OrderKey], schema: [arrow.Field]) -> u64 {
+    let prod: u64 = 1
+    for k in keys {
+        let f: u64 = k.column.to_u64()
+        if f >= schema.len() { return 0 }
+        let cap: u64 = order_key_domain_cap(schema[f].data_type, schema[f].nullable)
+        if cap == std.u64.MAX { return std.u64.MAX }
+        prod = std.u64.saturating_mul(prod, cap)
+    }
+    prod
+}
+
+/// Computes `(initial_n, max_n)` for row-source first-groups, returning `.None` when cost
+/// guardrails reject the optimization (huge `want`, unknown/small row count, or low-cardinality
+/// key domain).
+priv fn first_groups_budgets(
+    want: u64,
+    est: rowsource.Estimate,
+    keys: [rowsource.OrderKey],
+    schema: [arrow.Field],
+) -> Option<(u64, u64)> {
+    if want == 0 || want > MAX_LEADING_WANT { return .None }
+    if !est.has_rows || est.estimated_rows == 0 { return .None }
+    let max_n: u64 = std.num.min(est.estimated_rows / FIRST_GROUPS_SHARE_DENOM, FIRST_GROUPS_MAX_N)
+    let initial_n: u64 = std.num.max(FIRST_GROUPS_MIN_N, std.u64.saturating_mul(FIRST_GROUPS_MULT, want))
+    if initial_n > max_n { return .None }
+    let dom: u64 = first_groups_domain_cap(keys, schema)
+    if dom <= FIRST_GROUPS_MIN_DOMAIN { return .None }
+    if dom < std.u64.MAX {
+        if want > dom / FIRST_GROUPS_SHARE_DENOM { return .None }
+        let avg_group: u64 = est.estimated_rows / dom
+        if std.u64.saturating_mul(avg_group, want) > max_n { return .None }
+    }
+    .Some((initial_n, max_n))
+}
+
+priv fn expr_volatile(e: exec.Ex) -> bool { e.counts() || e.draws() }
+
+/// Recognizes `[Project | Filter(HAVING)]* -> Aggregate -> [Project]* -> Scan` where every key in
+/// `sort_keys` maps to a plain-column `GROUP BY` key (or `show_group`'s `Interval` representative
+/// wrapped in `SpanOp.Total`) and no volatile/sequence expression sits in the subtree.
+priv fn match_first_groups_shape(p: Plan, sort_keys: [exec.SortKey], columns: [ColumnInfo]) -> Option<FirstGroupsShape> {
+    if sort_keys.len() == 0 { return .None }
+    let cur: Plan = p.clone()
+    let cur_keys: Vec<FirstGroupsKey> = [FirstGroupsKey { id: k.id, descending: k.descending, nulls_first: k.nulls_first, is_interval: false } for k in sort_keys]
+    let has_above_agg: bool = false
+    // 1. Walk `[Project | Filter(HAVING)]*` above `Aggregate`.
+    loop {
+        match cur {
+            .Project { input, items } => {
+                if items.any(|x: (u64, exec.Ex)| -> bool { expr_volatile(x.1) }) { return .None }
+                let next_keys: Vec<FirstGroupsKey> = Vec.with_capacity<FirstGroupsKey>(cur_keys.len())
+                for k in cur_keys {
+                    let mapped: Option<FirstGroupsKey> = .None
+                    for (id, e) in items {
+                        if id != k.id { continue }
+                        if e.op == .Col {
+                            let src: u64 = e.v.to_u64()
+                            if src < columns.len() && k.id < columns.len() && columns[src].typ == columns[k.id].typ && !(columns[src].typ is .Collated(_) | .Nested(_) | .Null) {
+                                mapped = .Some(FirstGroupsKey { id: src, descending: k.descending, nulls_first: k.nulls_first, is_interval: k.is_interval })
+                            }
+                        } else if !k.is_interval && e.op == .Call(.Spans(.Total)) && e.args.len() == 1 && e.args[0].op == .Col {
+                            let src: u64 = e.args[0].v.to_u64()
+                            if src < columns.len() && columns[src].typ == .Interval && e.args[0].typ == .Interval {
+                                mapped = .Some(FirstGroupsKey { id: src, descending: k.descending, nulls_first: k.nulls_first, is_interval: true })
+                            }
+                        }
+                        break
+                    }
+                    let .Some(mk) = mapped else { return .None }
+                    next_keys.push(move mk)
+                }
+                cur_keys = move next_keys
+                has_above_agg = true
+                cur = input.clone()
+            }
+            .Filter { input, all } => {
+                if all.any(expr_volatile) { return .None }
+                has_above_agg = true
+                cur = input.clone()
+            }
+            .Aggregate { .. } => break,
+            _ => return .None,
+        }
+    }
+    // 2. Match `Plan.Aggregate` (single grouping set, plain-column keys matching every `ORDER BY` key).
+    let agg_outputs: Vec<u64> = cur.outputs()
+    let (agg_in, agg): (Plan, AggInfo) = match cur {
+        .Aggregate { input, agg } => (input.clone(), agg.clone()),
+        _ => return .None,
+    }
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.keys.len() == 0 { return .None }
+    if agg.keys.any(|x: (u64, exec.Ex)| -> bool { expr_volatile(x.1) }) { return .None }
+    for a in agg.aggs {
+        if a.arg.any(expr_volatile) || a.filter.any(expr_volatile) { return .None }
+    }
+    let below_keys: Vec<FirstGroupsKey> = Vec.with_capacity<FirstGroupsKey>(cur_keys.len())
+    for k in cur_keys {
+        let mapped: Option<FirstGroupsKey> = .None
+        if !k.is_interval {
+            for (kid, expr) in agg.keys {
+                if kid != k.id { continue }
+                if expr.op == .Col {
+                    let src: u64 = expr.v.to_u64()
+                    if src < columns.len() && kid < columns.len() && columns[src].typ == columns[kid].typ && !(columns[src].typ is .Collated(_) | .Nested(_) | .Null | .Interval) {
+                        mapped = .Some(FirstGroupsKey { id: src, descending: k.descending, nulls_first: k.nulls_first, is_interval: false })
+                    }
+                }
+                break
+            }
+        } else {
+            // `show_group` / `distinct` for `Interval`: `Agg.Any(col)` paired with `agg.keys: SpanOp.Plain(col)`.
+            for a in agg.aggs {
+                if a.id != k.id { continue }
+                if a.kind == .Any && !a.distinct && a.filter.len() == 0 && a.arg.len() == 1 && a.arg[0].op == .Col && a.arg[0].typ == .Interval {
+                    let src_e: exec.Ex = a.arg[0].clone()
+                    let src: u64 = src_e.v.to_u64()
+                    let has_plain_key: bool = agg.keys.any(|kv: (u64, exec.Ex)| -> bool {
+                        kv.1.op == .Call(.Spans(.Plain)) && kv.1.args.len() == 1 && kv.1.args[0] == src_e
+                    })
+                    if has_plain_key && src < columns.len() && columns[src].typ == .Interval {
+                        mapped = .Some(FirstGroupsKey { id: src, descending: k.descending, nulls_first: k.nulls_first, is_interval: true })
+                    }
+                }
+                break
+            }
+        }
+        let .Some(mk) = mapped else { return .None }
+        below_keys.push(move mk)
+    }
+    // 3. Walk `[Project]*` below `Aggregate` down to the leaf `Plan.Scan`.
+    let scan_cur: Plan = agg_in.clone()
+    let scan_keys: Vec<FirstGroupsKey> = move below_keys
+    loop {
+        match scan_cur {
+            .Project { input, items } => {
+                if items.any(|x: (u64, exec.Ex)| -> bool { expr_volatile(x.1) }) { return .None }
+                let next_keys: Vec<FirstGroupsKey> = Vec.with_capacity<FirstGroupsKey>(scan_keys.len())
+                for k in scan_keys {
+                    let mapped: Option<FirstGroupsKey> = .None
+                    for (id, e) in items {
+                        if id != k.id { continue }
+                        if e.op == .Col {
+                            let src: u64 = e.v.to_u64()
+                            if src < columns.len() && k.id < columns.len() && columns[src].typ == columns[k.id].typ {
+                                mapped = .Some(FirstGroupsKey { id: src, descending: k.descending, nulls_first: k.nulls_first, is_interval: k.is_interval })
+                            }
+                        }
+                        break
+                    }
+                    let .Some(mk) = mapped else { return .None }
+                    next_keys.push(move mk)
+                }
+                scan_keys = move next_keys
+                scan_cur = input.clone()
+            }
+            .Scan { table, ids, fields, filter, .. } => {
+                for k in scan_keys {
+                    if field_for_col(ids, fields, [], k.id) is .None { return .None }
+                }
+                return .Some(FirstGroupsShape {
+                    scan_table: table,
+                    scan_ids: ids.clone(),
+                    scan_fields: fields.clone(),
+                    scan_filter: filter.clone(),
+                    scan_keys: move scan_keys,
+                    agg_in: agg_in.clone(),
+                    agg: agg.clone(),
+                    agg_outputs: move agg_outputs,
+                    has_above_agg: has_above_agg,
+                })
+            }
+            _ => return .None,
+        }
+    }
+}
+
+/// Resolves a `FirstGroupsHint` against a row-source `Plan.Scan`, requiring EVERY key (full order
+/// list, never a prefix) to be eligible and checking cost guardrails.
+priv fn resolve_first_groups_hint(
+    fgh: FirstGroupsHint,
+    rs: RowSourceTable,
+    ids: [u64],
+    fields: [u64],
+    columns: [ColumnInfo],
+) -> Option<FirstGroupsPlan> {
+    if !fgh.passed_agg || fgh.scan_keys.len() == 0 { return .None }
+    let out_keys: Vec<rowsource.OrderKey> = Vec.with_capacity<rowsource.OrderKey>(fgh.scan_keys.len())
+    let out_names: Vec<str> = Vec.with_capacity<str>(fgh.scan_keys.len())
+    for k in fgh.scan_keys {
+        if k.id >= columns.len() { return .None }
+        let f: u64 = field_for_col(ids, fields, [], k.id)?
+        if f >= rs.schema.len() || !is_order_eligible_col(columns[k.id].typ, rs.schema[f].data_type) {
+            return .None
+        }
+        out_keys.push(rowsource.OrderKey { column: f.to_u32(), descending: k.descending, nulls_first: k.nulls_first })
+        out_names.push(rs.schema[f].name.clone())
+    }
+    let (initial_n, max_n) = first_groups_budgets(fgh.want, rs.estimate, out_keys, rs.schema)?
+    .Some(FirstGroupsPlan {
+        order_keys: move out_keys,
+        order_key_names: move out_names,
+        want: fgh.want,
+        initial_n: initial_n,
+        max_n: max_n,
+    })
+}
+
 /// Negotiates filter, unordered LIMIT, and ordered LIMIT (top-N) pushdown for every row-source
 /// `Plan.Scan` in `s`. Gives EVERY `Plan.Scan` of a row source a unique table index (whether or
 /// not anything is pushed), records a `RowScanPlan` keyed by table index alone, removes
@@ -704,12 +991,12 @@ priv fn negotiate_row_sources(
     if !tables.any(|t: TableInfo| -> bool { t.row_source is .Some(_) }) { return }
     let plans: Vec<RowScanPlan> = []
     let claimed: Vec<bool> = [false for _ in tables]
-    s.plan = negotiate_plan(s.plan, .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+    s.plan = negotiate_plan(s.plan, .None, .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
     for i in 0..s.shared.len() {
-        s.shared[i] = negotiate_plan(s.shared[i], .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+        s.shared[i] = negotiate_plan(s.shared[i], .None, .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
     }
     for i in 0..s.params.len() {
-        s.params[i].plan = negotiate_plan(s.params[i].plan, .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+        s.params[i].plan = negotiate_plan(s.params[i].plan, .None, .None, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
     }
     s.row_plans = move plans
     s.row_negotiated = true
@@ -719,6 +1006,7 @@ priv fn negotiate_plan(
     p: Plan,
     limit_hint: Option<u64>,
     order_hint: Option<OrderHint>,
+    fg_hint: Option<FirstGroupsHint>,
     above_filtered: bool,
     mut tables: Vec<TableInfo>,
     mut claimed: Vec<bool>,
@@ -729,18 +1017,26 @@ priv fn negotiate_plan(
 ) -> Plan needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
     match p {
         .Sort { input, keys, limit, offset } => {
-            let (next_lim, next_ord): (Option<u64>, Option<OrderHint>) = match limit {
+            let (next_lim, next_ord, next_fg): (Option<u64>, Option<OrderHint>, Option<FirstGroupsHint>) = match limit {
                 .Some(n) => match checked_top_limit(n, offset) {
                     .Some(total) => if keys.len() == 0 {
-                        (.Some(total), .None)
+                        (.Some(total), .None, .None)
                     } else {
-                        (.None, .Some(OrderHint { keys: keys.clone(), limit: total, is_prefix: false }))
+                        let fg: Option<FirstGroupsHint> = if opt.takes(.Bar) && total <= MAX_LEADING_WANT {
+                            match match_first_groups_shape(input, keys, columns) {
+                                .Some(sh) => .Some(FirstGroupsHint { scan_keys: sh.scan_keys, want: total, passed_agg: false }),
+                                .None => .None,
+                            }
+                        } else {
+                            .None
+                        }
+                        (.None, .Some(OrderHint { keys: keys.clone(), limit: total, is_prefix: false }), move fg)
                     },
-                    .None => (.None, .None),
+                    .None => (.None, .None, .None),
                 },
-                .None => (.None, .None),
+                .None => (.None, .None, .None),
             }
-            let next_in: Plan = negotiate_plan(input, next_lim, next_ord, false, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            let next_in: Plan = negotiate_plan(input, next_lim, next_ord, next_fg, false, mut tables, mut claimed, columns, pool, opt, mut plans)?
             .Sort { input: move next_in, keys: keys.clone(), limit: limit, offset: offset }
         }
         .Project { input, items } => {
@@ -754,12 +1050,26 @@ priv fn negotiate_plan(
                     .None => .None,
                 }
             }
-            let next_in: Plan = negotiate_plan(input, next_lim, next_ord, above_filtered, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            let next_fg: Option<FirstGroupsHint> = if has_seq { .None } else { fg_hint }
+            let next_in: Plan = negotiate_plan(input, next_lim, next_ord, next_fg, above_filtered, mut tables, mut claimed, columns, pool, opt, mut plans)?
             .Project { input: move next_in, items: items.clone() }
         }
         .Filter { input, all } => {
-            let next_in: Plan = negotiate_plan(input, .None, .None, true, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            // A filter above `Aggregate` is `HAVING` (safe for first-groups); a filter below `Aggregate` disqualifies it.
+            let next_fg: Option<FirstGroupsHint> = match fg_hint {
+                .Some(h) if !h.passed_agg => .Some(h.clone()),
+                _ => .None,
+            }
+            let next_in: Plan = negotiate_plan(input, .None, .None, next_fg, true, mut tables, mut claimed, columns, pool, opt, mut plans)?
             .Filter { input: move next_in, all: all.clone() }
+        }
+        .Aggregate { input, agg } => {
+            let next_fg: Option<FirstGroupsHint> = match fg_hint {
+                .Some(h) if !h.passed_agg => .Some(FirstGroupsHint { passed_agg: true, ..h.clone() }),
+                _ => .None,
+            }
+            let next_in: Plan = negotiate_plan(input, .None, .None, next_fg, false, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            .Aggregate { input: move next_in, agg: agg.clone() }
         }
         .Scan { table, ids, fields, filter, extra } => {
             let .Some(rs_ref) = tables[table].row_source else { return p.clone() }
@@ -799,6 +1109,14 @@ priv fn negotiate_plan(
                 } else {
                     ([], [], .None, 0)
                 }
+            let push_fg: Option<FirstGroupsPlan> = if can_order && !above_filtered && all_offered_exact_eligible && push_limit is .None && push_order_limit is .None {
+                match fg_hint {
+                    .Some(fgh) => resolve_first_groups_hint(fgh, rs, ids, fields, columns),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
             if extracted.len() == 0 && push_limit is .None {
                 plans.push(RowScanPlan {
                     table: use_table,
@@ -813,6 +1131,7 @@ priv fn negotiate_plan(
                     order_limit: push_order_limit,
                     order_flags: push_order_flags,
                     has_residual_filter: filter.len() > 0,
+                    first_groups: if filter.len() == 0 { move push_fg } else { .None },
                 })
                 return .Scan { table: use_table, ids: ids.clone(), fields: fields.clone(), filter: filter.clone(), extra: extra.clone() }
             }
@@ -863,6 +1182,7 @@ priv fn negotiate_plan(
             let kept_extra: Vec<(u64, u64)> = [(id, f) for (id, f) in extra if needed_extra.contains(id)]
             let final_limit: Option<u64> = if push_limit is .Some(lim) && all_confirmed_exact && residual.len() == 0 { .Some(lim) } else { .None }
             let keep_order: bool = push_order_limit is .Some(_) && all_confirmed_exact && residual.len() == 0
+            let keep_fg: Option<FirstGroupsPlan> = if all_confirmed_exact && residual.len() == 0 { move push_fg } else { .None }
             let filter_labels: Vec<str> = [x.label.clone() for x in extracted]
             plans.push(RowScanPlan {
                 table: use_table,
@@ -877,13 +1197,14 @@ priv fn negotiate_plan(
                 order_limit: if keep_order { push_order_limit } else { .None },
                 order_flags: if keep_order { push_order_flags } else { 0 },
                 has_residual_filter: residual.len() > 0,
+                first_groups: move keep_fg,
             })
             .Scan { table: use_table, ids: ids.clone(), fields: fields.clone(), filter: move residual, extra: move kept_extra }
         }
         _ => {
             let children: Vec<Plan> = []
             for inp in p.inputs() {
-                children.push(negotiate_plan(inp, .None, .None, false, mut tables, mut claimed, columns, pool, opt, mut plans)?)
+                children.push(negotiate_plan(inp, .None, .None, .None, false, mut tables, mut claimed, columns, pool, opt, mut plans)?)
             }
             p.over(move children)
         }
@@ -931,6 +1252,16 @@ priv fn describe_row_source_scan(rs: RowSourceTable, table: u64, ids: Vec<u64>, 
             }
             let tag: str = if (rp.order_flags & rowsource.ORDER_FLAG_PREFIX) != 0 { "order_prefix" } else { "order" }
             ord_str = " $tag=[${std.text.join(ks, ", ")}] top=$n"
+        } else if rp.first_groups is .Some(fg) {
+            let ks: Vec<str> = []
+            for i in 0..fg.order_keys.len() {
+                let k: rowsource.OrderKey = fg.order_keys[i]
+                let nm: str = if i < fg.order_key_names.len() { fg.order_key_names[i].clone() } else { "col${k.column}" }
+                let dir: str = if k.descending { "DESC" } else { "ASC" }
+                let nulls: str = if k.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }
+                ks.push("$nm $dir $nulls")
+            }
+            ord_str = " first_groups=[${std.text.join(ks, ", ")}] want=${fg.want} initial_top=${fg.initial_n}"
         }
     }
     let pushed_str: str = if pushed_parts.len() > 0 { " pushed=[${std.text.join(pushed_parts, ", ")}]" } else { "" }
@@ -1032,4 +1363,196 @@ priv fn lower_row_source_scan(
     let out = Pipe { source: .Scan(move d), steps: [] }
     with_filter(mut out, filter)
     out
+}
+
+priv fn replace_scan_with_stored(p: Plan, table: u64, ids: Vec<u64>) -> Plan {
+    match p {
+        .Scan { .. } => .Stored { table: table, ids: ids.clone() },
+        .Project { input, items } => .Project { input: replace_scan_with_stored(input, table, ids), items: items.clone() },
+        _ => p.clone(),
+    }
+}
+
+priv fn replace_agg_with_stored(p: Plan, table: u64, ids: Vec<u64>) -> Plan {
+    match p {
+        .Aggregate { .. } => .Stored { table: table, ids: ids.clone() },
+        .Project { input, items } => .Project { input: replace_agg_with_stored(input, table, ids), items: items.clone() },
+        .Filter { input, all } => .Filter { input: replace_agg_with_stored(input, table, ids), all: all.clone() },
+        _ => p.clone(),
+    }
+}
+
+priv fn note_first_groups(mut r: Runner, msg: str) {
+    r.trace.push(msg.clone())
+    if r.ctx.measure { r.notes.push(msg.clone()) }
+}
+
+/// Outcome of one self-contained first-groups attempt over `IB_RS_ORDER_LIMIT`.
+@derive(Copy)
+priv struct FirstGroupsAttempt {
+    priv fetched: u64,
+    priv kept: u64,
+    priv complete_groups: u64,
+    priv all_emitted: bool,
+    /// Present when this attempt yielded a complete answer (`all_emitted || complete_groups >= want`).
+    priv result_table: Option<u64>,
+}
+
+/// Runs one self-contained first-groups attempt with `order_limit = n_budget` and full `order_keys`
+/// (`order_flags = 0`), grouping only the rows strictly before the `n_budget`-th sorted row's key.
+priv fn run_first_groups_attempt(
+    mut r: Runner,
+    p: Plan,
+    shape: FirstGroupsShape,
+    rs: RowSourceTable,
+    fg: FirstGroupsPlan,
+    n_budget: u64,
+    pool: objstore.Pool,
+) -> FirstGroupsAttempt needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let scan_pipe: Pipe = lower_row_source_scan(r, shape.scan_table, rs, shape.scan_ids, shape.scan_fields, [], [], [])?
+    if scan_pipe.source is .Scan(d) && d.row_scan is .Some(rsb) {
+        let own_rs: scan.RowScan = rsb.view().to_owned()
+        own_rs.limit = .None
+        own_rs.order_keys = fg.order_keys.clone()
+        own_rs.order_limit = .Some(n_budget)
+        own_rs.order_flags = 0
+        own_rs.has_residual_filter = false
+        let own_d: ScanDraft = d.clone()
+        own_d.row_scan = .Some(Box.new(move own_rs))
+        scan_pipe.source = .Scan(move own_d)
+    }
+    // Build `Finish.Top` keys; `Interval` columns sort by `SpanOp.Total` (128-bit total microseconds)
+    // matching `IB_RS_ORDER_LIMIT`'s `IntervalMonthDayNano` comparison contract.
+    let top_ids: Vec<u64> = shape.scan_ids.clone()
+    let top_keys: Vec<exec.SortKey> = Vec.with_capacity<exec.SortKey>(shape.scan_keys.len())
+    let total_items: Vec<(u64, exec.Ex)> = []
+    let iv_temps: Vec<(u64, u64)> = []
+    for sk in shape.scan_keys {
+        if !sk.is_interval {
+            top_keys.push(exec.SortKey { id: sk.id, descending: sk.descending, nulls_first: sk.nulls_first })
+        } else {
+            let tmp_id: Option<u64> = .None
+            for (src_id, tid) in iv_temps {
+                if src_id == sk.id { tmp_id = .Some(tid); break }
+            }
+            let use_id: u64 = match tmp_id {
+                .Some(tid) => tid,
+                .None => {
+                    let tid: u64 = r.columns.len()
+                    r.columns.push(ColumnInfo { name: "", typ: .Decimal { precision: 38, scale: 0 } })
+                    iv_temps.push((sk.id, tid))
+                    total_items.push((tid, span_call(.Total, .Decimal { precision: 38, scale: 0 }, [exec.Ex.col(sk.id, .Interval)])))
+                    top_ids.push(tid)
+                    tid
+                }
+            }
+            top_keys.push(exec.SortKey { id: use_id, descending: sk.descending, nulls_first: sk.nulls_first })
+        }
+    }
+    if total_items.len() > 0 { scan_pipe.steps.push(.Compute { items: move total_items }) }
+    let raw_t: u64 = finish_own(mut r, mut scan_pipe, .Top { ids: top_ids.clone(), keys: top_keys.clone(), limit: n_budget, offset: 0 }, pool)?
+    let fetched: u64 = r.ctx.rows(raw_t)
+    let all_emitted: bool = fetched < n_budget
+    let prefix_t: u64 = if all_emitted {
+        if top_ids.len() == shape.scan_ids.len() {
+            raw_t
+        } else {
+            let kept_t: u64 = r.ctx.with_only(raw_t, shape.scan_ids)
+            r.ctx.forget(raw_t)
+            kept_t
+        }
+    } else {
+        let cut_t: u64 = r.ctx.drop_last_key(raw_t, top_keys, shape.scan_ids)?
+        r.ctx.forget(raw_t)
+        cut_t
+    }
+    let kept: u64 = r.ctx.rows(prefix_t)
+    if kept == 0 && !all_emitted {
+        r.ctx.forget(prefix_t)
+        return FirstGroupsAttempt { fetched: fetched, kept: 0, complete_groups: 0, all_emitted: false, result_table: .None }
+    }
+    let replaced_in: Plan = replace_scan_with_stored(shape.agg_in, prefix_t, shape.scan_ids)
+    let grouped_t: u64 = aggregate(mut r, replaced_in, shape.agg, [], .None, pool)?
+    r.ctx.forget(prefix_t)
+    let result_t: u64 = if !shape.has_above_agg {
+        grouped_t
+    } else {
+        let above_p: Plan = replace_agg_with_stored(p, grouped_t, shape.agg_outputs)
+        let out_t: u64 = store(mut r, lower(mut r, above_p, [], pool)?, p.outputs(), pool)?
+        if out_t != grouped_t { r.ctx.forget(grouped_t) }
+        out_t
+    }
+    let complete_groups: u64 = r.ctx.rows(result_t)
+    if all_emitted || complete_groups >= fg.want {
+        return FirstGroupsAttempt { fetched: fetched, kept: kept, complete_groups: complete_groups, all_emitted: all_emitted, result_table: .Some(result_t) }
+    }
+    r.ctx.forget(result_t)
+    FirstGroupsAttempt { fetched: fetched, kept: kept, complete_groups: complete_groups, all_emitted: false, result_table: .None }
+}
+
+/// Evaluates `GROUP BY .. ORDER BY (group keys) LIMIT n [OFFSET m]` over a row source advertising
+/// `IB_RS_ORDER_LIMIT` by requesting the first `N` rows in full key order (`order_flags = 0`).
+///
+/// Correctness: let `T` be the top `N` rows of the emitted stream sorted by the full order list.
+/// If `|T| < N`, fewer than `N` matching rows were emitted so the source could not drop any matching
+/// row and every group is complete. Otherwise let `K` be the order key of `T[N - 1]`. Any matching
+/// row `r` with `key(r) < K` could not have been dropped by the source (dropping `r` requires `N`
+/// emitted matching rows `<= r`, which would place the `N`-th sorted emitted row at `<= r < K`) and
+/// could not be evicted by `Top(N)`. Hence the strict prefix `{t in T : key(t) < K}` contains all
+/// matching rows for every group with order key `< K`; groups equal to `K` are discarded before
+/// grouping. Once at least `n + m` complete groups survive (including `HAVING`), every omitted group
+/// sorts strictly after them (`>= K`). Each attempt is self-contained; nothing is merged across attempts.
+priv fn row_source_first_groups(
+    mut r: Runner,
+    p: Plan,
+    keys: Vec<exec.SortKey>,
+    want: u64,
+    pool: objstore.Pool,
+) -> Option<Plan> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let shape: FirstGroupsShape = match_first_groups_shape(p, keys, r.columns)?
+    if shape.scan_filter.len() > 0 { return .None }
+    let rs_ref: view Box<RowSourceTable> = r.tables[shape.scan_table].row_source?
+    let rs: RowSourceTable = rs_ref.view().to_owned()
+    let rp: RowScanPlan = find_row_scan_plan(r.row_plans, shape.scan_table)?
+    let fg: FirstGroupsPlan = rp.first_groups?
+    if fg.want != want { return .None }
+
+    // Attempt 1
+    let n1: u64 = fg.initial_n
+    let a1: FirstGroupsAttempt = run_first_groups_attempt(mut r, p, shape, rs, fg, n1, pool)?
+    if a1.result_table is .Some(res_t) {
+        let tag: str = if a1.all_emitted { "fetched=${a1.fetched} (all rows)" } else { "fetched=${a1.fetched} kept=${a1.kept}" }
+        note_first_groups(mut r, "first groups (row source): attempt 1 top=$n1 $tag -> ${a1.complete_groups} complete groups (want ${fg.want})")
+        return .Some(.Stored { table: res_t, ids: p.outputs() })
+    }
+
+    // If 0 complete groups were found in `n1` rows (one huge group filled the window or `HAVING`
+    // rejected every group), fall back immediately to avoid a second wasted scan on low-cardinality keys.
+    if a1.complete_groups == 0 {
+        note_first_groups(mut r, "first groups (row source): attempt 1 top=$n1 fetched=${a1.fetched} kept=${a1.kept} -> 0 complete groups (want ${fg.want}), falling back to full scan")
+        return .None
+    }
+
+    // Estimate rows needed for attempt 2 from observed rows per complete group.
+    let per_group: u64 = std.num.max(
+        (a1.kept + a1.complete_groups - 1) / a1.complete_groups,
+        (a1.fetched + a1.complete_groups) / (a1.complete_groups + 1),
+    )
+    let target: u64 = std.u64.saturating_mul(std.u64.saturating_mul(per_group, fg.want + 1), 2)
+    let est_n2: u64 = std.num.max(target, std.u64.saturating_mul(n1, 2))
+    if est_n2 > fg.max_n || est_n2 <= n1 {
+        note_first_groups(mut r, "first groups (row source): attempt 1 top=$n1 fetched=${a1.fetched} kept=${a1.kept} -> ${a1.complete_groups} complete groups (want ${fg.want}), falling back to full scan (estimated top=$est_n2 > max=${fg.max_n})")
+        return .None
+    }
+    note_first_groups(mut r, "first groups (row source): attempt 1 top=$n1 fetched=${a1.fetched} kept=${a1.kept} -> ${a1.complete_groups} complete groups (want ${fg.want}), retrying top=$est_n2")
+
+    // Attempt 2 (self-contained, nothing merged from attempt 1)
+    let a2: FirstGroupsAttempt = run_first_groups_attempt(mut r, p, shape, rs, fg, est_n2, pool)?
+    if a2.result_table is .Some(res_t) {
+        let tag: str = if a2.all_emitted { "fetched=${a2.fetched} (all rows)" } else { "fetched=${a2.fetched} kept=${a2.kept}" }
+        note_first_groups(mut r, "first groups (row source): attempt 2 top=$est_n2 $tag -> ${a2.complete_groups} complete groups (want ${fg.want})")
+        return .Some(.Stored { table: res_t, ids: p.outputs() })
+    }
+    note_first_groups(mut r, "first groups (row source): attempt 2 top=$est_n2 fetched=${a2.fetched} kept=${a2.kept} -> ${a2.complete_groups} complete groups (want ${fg.want}), falling back to full scan")
+    .None
 }
