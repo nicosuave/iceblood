@@ -250,17 +250,33 @@ def compare_table(con, label, table_dir, meta_path, skip_fns=()):
         except Exception as e:
             fail(f"{label}.{fn}: iceblood failed: {e}")
             continue
-        # Compare column names and types (except partition struct in iceberg_files/iceberg_partitions where DuckDB may omit/reorder struct fields on evolved specs)
-        if [c for c, _ in d_desc] != [c for c, _ in i_desc]:
-            fail(f"{label}.{fn}: column names differ: duckdb={d_desc} iceblood={i_desc}")
-            continue
-        for (dc, dt), (ic, it) in zip(d_desc, i_desc):
-            if fn in ("iceberg_files", "iceberg_partitions") and dc in ("partition", "readable_metrics"):
+        # Compare column names and types (except partition struct in iceberg_files/iceberg_partitions where DuckDB may omit/reorder struct fields on evolved specs).
+        # iceblood's iceberg_snapshots appends schema_id (INTEGER) after DuckDB's 7 columns.
+        if fn == "iceberg_snapshots":
+            if i_desc[:len(d_desc)] != d_desc or i_desc[len(d_desc):] != [("schema_id", "INTEGER")]:
+                fail(f"{label}.{fn}: schema differs: duckdb={d_desc} iceblood={i_desc}")
                 continue
-            if dt != it:
-                fail(f"{label}.{fn}.{dc}: type differs: duckdb={dt} iceblood={it}")
+            i_cols_cmp = d_cols
+            i_rows_cmp = [r[:len(d_cols)] for r in i_rows]
+            # Verify schema_id values match the table metadata JSON (None when absent).
+            meta_obj = json.load(open(meta_path))
+            want_sids = {int(s["snapshot-id"]): s.get("schema-id") for s in meta_obj.get("snapshots") or []}
+            got_sids = {int(r[1]): r[len(d_cols)] for r in i_rows}
+            if got_sids != want_sids:
+                fail(f"{label}.{fn}: schema_id differs: want={want_sids} got={got_sids}")
+        else:
+            if [c for c, _ in d_desc] != [c for c, _ in i_desc]:
+                fail(f"{label}.{fn}: column names differ: duckdb={d_desc} iceblood={i_desc}")
+                continue
+            for (dc, dt), (ic, it) in zip(d_desc, i_desc):
+                if fn in ("iceberg_files", "iceberg_partitions") and dc in ("partition", "readable_metrics"):
+                    continue
+                if dt != it:
+                    fail(f"{label}.{fn}.{dc}: type differs: duckdb={dt} iceblood={it}")
+            i_cols_cmp = i_cols
+            i_rows_cmp = i_rows
         dn = sorted(normalize_row(fn, d_cols, r, False) for r in d_rows)
-        in_ = sorted(normalize_row(fn, i_cols, r, True) for r in i_rows)
+        in_ = sorted(normalize_row(fn, i_cols_cmp, r, True) for r in i_rows_cmp)
         if dn != in_:
             # For iceberg_files / iceberg_partitions skip complex nested struct comparison if partition struct field order differs, compare scalar cols
             if fn == "iceberg_files":

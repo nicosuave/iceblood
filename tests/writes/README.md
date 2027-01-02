@@ -119,6 +119,7 @@
   (identity, day, bucket, truncate; nulls in partitions; format v2 and v3; position and equality deletes), through `rest_catalog.py`
   and in `--folder`, compared with a Python model and PyIceberg (including time travel to the snapshot before), plus self-reads,
   concurrent writer races, rollback, empty queries, and refusals.
+- `pending_metadata.py ICEBLOOD`: reads pending `iceberg_snapshots`, metadata tables, and time travel inside open transactions, writes the pending snapshot id to a table property in the same commit, and checks the committed table with PyIceberg across `--folder`, `rest_catalog.py` (with and without `S3TABLES=yes` / `snapshots=refs`), and `iceblood serve` HTTP transactions, including conflicts (`40001`), late tables, unfixed rebases, created tables, and rollback.
 - `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.
 
 Two deliberate differences from DuckDB: a row that several source rows match counts once, and a `MERGE` that would
