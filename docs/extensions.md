@@ -120,6 +120,10 @@ receive the table's own user pointer. Column names are unique case-insensitive A
    before invoking the optional per-call release hook.
 3. After successful initialization, `destroy` runs once, including on errors, cancellation and early LIMIT.
 
+## Row-producing sources
+
+For table readers that scan external files through Iceblood's object store and emit decoded Arrow or flat batches across scan workers, register `kind = IB_ROW_SOURCE` (10) pointing `user` at an `ib_row_source` descriptor. Function name `NAME` exposes `read_NAME(path_or_list, option := constant, ...)`. Unlike scalar, aggregate, and cursor table functions, `step_scan` runs directly on the scan's own worker threads (multi-worker when `IB_PARALLEL` is set, single-worker otherwise) without passing through the extension request channel. Built-in `read_*` names and duplicate row-source names fail at startup; `SIGINT` outside the shell exits the process as with other native extension kinds. See [Row-producing sources in table-sources.md](table-sources.md#row-producing-sources) for the full callback, ownership, batch validation, and filter contract.
+
 ## Parallel callbacks
 
 Callbacks are serialized by default. Set `IB_PARALLEL` in C or `parallel: true` in Blood for each function

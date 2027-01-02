@@ -468,3 +468,50 @@ The path of a JSON document. Schema, name mapping, and values are written as in 
 | `files[].stats` | No | `min`, `max`, and `nulls` by column |
 | `files[].deleted` | No | Deletion vector: `rows`, and `path`, `offset`, `length`, or `inline` with base64 |
 | `files[].deleted.validate` | No | Set to `true` to [validate the vector](#deletion-vectors) against its declared count and the Parquet footer |
+
+## Row-producing sources
+
+Formats that do not store Parquet files can supply decoded rows directly through the native extension ABI (`IB_ROW_SOURCE = 10` in [iceblood_extension.h](../include/iceblood_extension.h)). Libraries are loaded at startup with `--extension PATH[=CONFIG]` in the local CLI, shell, and pipe; `--safe-mode`, `serve`, `mcp`, `notebook`, `tables`, and `fetch` refuse `--extension`. Registering `ib_function.name = "NAME"` exposes `read_NAME(path_or_list, option := constant, ...)`. Names that collide with any built-in function (including `read_parquet`, `read_csv`, `read_json`, `read_xlsx`, `read_xml`, `read_files`, `read_listing`, `read_ducklake`, `read_text`, and `read_blob`) or with another loaded extension fail at startup.
+
+### Descriptor and callbacks
+
+Set `ib_function.kind = IB_ROW_SOURCE`, leave `argc`, `args`, `result`, `state_size`, and scalar/aggregate/table callbacks zeroed, set `flags` to `0` (single worker, `worker == 0` only) or `IB_PARALLEL` (multi-worker), and point `user` at an `ib_row_source` starting with `size = sizeof(ib_row_source)` and `abilities` (`IB_RS_FILTERS`, `IB_RS_LIMIT`, `IB_RS_FLAT_BATCH`). All nine callbacks are required and report failures through NUL-terminated UTF-8 in `char error[IB_ERROR_SIZE]`.
+
+| Callback | Purpose |
+|---|---|
+| `open(user, host, url_count, urls, opt_count, options, &job, error)` | Starts an open job; copies any needed `urls`/`options` bytes before returning |
+| `step_open(job, error)` | Advances metadata/footer I/O without blocking; returns `MORE`, `WAIT`, `DONE`, or `ERROR` |
+| `describe(job, &schema, &est, error)` | Populates a root struct `ArrowSchema` (`format = "+s"`) and a costing-only `ib_rs_estimate` (never used for `COUNT(*)`) |
+| `scan(table_job, req, &scan_job, reply, error)` | Starts a scan job with projected column indices, offered filters, and optional unordered `LIMIT`; writes `reply->filter_status[i]` and `reply->limit_applied` |
+| `step_scan(job, worker, allow_flat, batch, error)` | Produces rows (`ROWS`), requests another turn (`MORE`), waits on pending I/O or peers (`WAIT`), finishes this worker (`DONE`), or fails (`ERROR`) |
+| `next_read(job, &req, error)` | Pulls one pending object-store read (`RANGE`, `SUFFIX`, `SIZE`, `WHOLE`); `1` = filled, `0` = none, `-1` = error |
+| `read_done(job, id, data, size, status)` | Delivers completed read bytes (borrowed for this call only) and `IB_RS_IO_*` status |
+| `cancel(job)` | Signals early stop (`LIMIT`, error, or cancellation); idempotent |
+| `close(job)` | Frees an open job or scan job; called once after all other calls on that job return |
+
+### Threading, I/O, and ownership
+
+- **Direct worker execution**: `step_scan` runs directly on the scan's own worker threads (never across a request channel). At most one call per `(scan_job, worker)` is active at a time; distinct `worker` indices (`0..max_workers-1`) overlap concurrently when `IB_PARALLEL` is set.
+- **Pull-based I/O**: `step_open` and `step_scan` must not block on I/O. Queue reads for `next_read` and return `IB_RS_STEP_WAIT` (or `IB_RS_STEP_MORE` while CPU work or prefetching remains). Returning `WAIT` with no pending reads across all workers fails the query. The host executes every read through its object store, enforcing `enable_external_access`, `disabled_filesystems`, and the rule that a table opened from a remote URL cannot request local files.
+- **Cross-worker completions and overlap**: `next_read` and `read_done` may run from any scan worker, and `read_done` for a given `id` may arrive on a different worker than the one that pulled that request. `cancel` may overlap `step_open`, `step_scan`, `next_read`, and `read_done`. Multiple `scan` jobs may share one opened `table_job`; `close(table_job)` runs strictly after all `scan` jobs created from it are closed.
+- **Statement lifetime and signals**: In `execute()` and `EXPLAIN`, a table is opened once per statement and closed via `defer` on completion, error, or cancellation. Standalone `PREPARE` closes its open job before returning. On `SIGINT` outside the shell, the process exits as with other native extension kinds.
+
+### Batch formats and validation
+
+`step_scan` writes `batch->n_rows` and populates each projected entry in the host-allocated, zeroed `batch->cols[0..col_count)`:
+
+- **Arrow C Data Interface (`IB_RS_COL_ARROW`)**: Populate `cols[c].arrow` (and optionally `cols[c].schema` when sending a compatible representation such as a `DictionaryArray` for a `Utf8` column; leave `schema.format == NULL` to use the `describe()` column schema). The host imports via `pkg/arrow_c` and calls `arrow.release(&arrow)` (and `schema.release(&schema)` when non-NULL) **exactly once**, including on validation errors.
+- **Flat columns (`allow_flat == 1` only)**: `IB_RS_COL_INT64`, `IB_RS_COL_DOUBLE`, `IB_RS_COL_STRING` (32-bit offsets), and `IB_RS_COL_DICT_STRING` (32-bit codes, 32-bit dictionary offsets, and nonzero `dict_id` cache key), each with an optional Arrow LSB-first validity bitmap (`valid == NULL` means all valid). If `batch->release` is set, the host calls `batch->release(batch->owner)` **exactly once** after copying flat buffers, even on error.
+
+Before ingesting a batch, the host validates column counts, row lengths, `null_count` agreement, missing buffer/child pointers, monotonic offsets within buffer bounds, and dictionary codes in range.
+
+### Filter and `LIMIT` contract
+
+The engine offers conjunctive predicates (`EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `IN`, `IS_NULL`, `IS_NOT_NULL`, `PREFIX`, `SUBSTRING`) on binary-collated columns. A source marks each filter `REFUSED`, `MAY_KEEP_MORE`, or `EXACT`. Every ordering and NULL rule applies to **both `EXACT` and `MAY_KEEP_MORE`**, because Iceblood's residual filter cannot restore rows dropped by the source:
+
+- **NULLs**: Only `IS_NULL` matches `NULL`; `IS_NOT_NULL` matches non-`NULL`; all other operators never match `NULL`.
+- **Floating-point order**: Total order with `NaN > +Inf`, `NaN == NaN`, and `-0.0 == +0.0`. A source comparing by IEEE-754 rules must return `IB_RS_FILTER_REFUSED` for float comparisons.
+- **Text and temporals**: Text comparisons, `IN`, `PREFIX`, and `SUBSTRING` use unsigned UTF-8 byte order (`memcmp`). Constant values always use Iceblood's canonical units (`Date32` days since 1970-01-01, `Timestamp` microseconds since UTC epoch, `TimestampNs` nanoseconds since UTC epoch, `Time64` microseconds since midnight, `Decimal128` signed two's-complement unscaled integer at column scale) regardless of Arrow physical unit.
+- **`LIMIT`**: `reply->limit_applied = 1` is legal only when `req->has_limit == 1` and every offered filter is marked `IB_RS_FILTER_EXACT`. The host verifies at execution time that any filter reported `EXACT` during planning is still confirmed `EXACT` when the scan runs.
+
+See [tests/row-sources/reader.c](../tests/row-sources/reader.c) for a standalone C11 reference implementation covering all bound Arrow types, both batch forms, filters, `LIMIT`, and release counting.
