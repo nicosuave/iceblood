@@ -6,8 +6,10 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/iceblood-profile-XXXXXX")
 trap 'rm -rf "$work"' EXIT
-"$root/pkg/version/stamp.sh" blood build iceblood.main --release --pgo "generate=$work/counts" -o "$work/iceblood"
-LLVM_PROFILE_FILE="$work/counts/%8m.profraw" python3 "$root/packaging/train.py" "$work/iceblood" > "$work/said" 2>&1 || { tail -30 "$work/said" >&2; exit 1; }
+exe= python=python3
+case "$(uname -s)" in MINGW*|MSYS*) exe=.exe python=python work=$(cygpath -m "$work") ;; esac
+"$root/pkg/version/stamp.sh" blood build iceblood.main --release --pgo "generate=$work/counts" -o "$work/iceblood$exe"
+LLVM_PROFILE_FILE="$work/counts/%8m.profraw" $python "$root/packaging/train.py" "$work/iceblood$exe" > "$work/said" 2>&1 || { tail -30 "$work/said" >&2; exit 1; }
 grep -v '^time_us' "$work/said"
 # Sparse: what the training never ran is left out and compiled as without a profile, rather than for size. Zstandard's loop over sequences
 # is left out too: it is written to have no branches, and with a profile it takes 1.7 times as long.
