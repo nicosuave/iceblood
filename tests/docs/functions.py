@@ -103,7 +103,7 @@ index = """# Function index
 
 All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has COUNT functions of DuckDB 2.0.1, not counting collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what is missing or works differently.
 
-Table functions are described with their files: [`read_parquet`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`](json.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
+Table functions are described with their files: [`read_parquet`, `parquet_metadata`, `parquet_schema`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`, `read_json_objects`, `read_ndjson_objects`](json.md), [`read_xlsx`](xlsx.md), and [`read_xml`, `read_xml_objects`](xml.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
 """
 for page in PAGES:
     ran, bad = check(page)
