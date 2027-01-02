@@ -10,7 +10,7 @@ The [release workflow](../.github/workflows/release.yml) is started by hand. It 
 
 ## Profile-guided optimization
 
-The command for Linux x86-64 is built twice by [profiled.sh](profiled.sh): once to count what runs, and once optimized for those counts. Its archive, `.deb`, `.rpm`, wheel and npm package hold that program, and the workflow runs `tests/quick.sh` on it before anything is published. Everything else is built once, without a profile.
+The commands for Linux and Windows on x86-64 are built twice by [profiled.sh](profiled.sh): once to count what runs, and once optimized for those counts. The archives, `.deb`, `.rpm`, wheels and npm packages hold these programs, and the workflow runs `tests/quick.sh` on the one for Linux before anything is published. Everything else is built once, without a profile.
 
 [train.py](train.py) is what it trains on: the queries of [tests/shapes](../tests/shapes/README.md) over a made-up web shop, writes to Iceberg tables, CSV and JSON files, and the server. No query or data of a benchmark that we publish belongs in there. After a change to it, time TPC-H, TPC-DS and writes against a build without a profile: code that the training misses isn't optimized for size, but a loop written without branches can get slower, as Zstandard's did.
 
