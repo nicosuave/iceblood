@@ -904,3 +904,178 @@ test "row_source ordered LIMIT pushdown plans, pruning modes, ties, and guards" 
     }
     }
 }
+
+test "row_source first-groups-by-key pushdown plans, attempts, fallback, and guards" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+    provide { rowsource.Runtime = rowsource_mock.MemRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+
+        // 4,500 rows covering:
+        // - id: 450 groups of 10 rows (high cardinality -> attempt 1 succeeds)
+        // - day: 50 groups of 90 rows + NULLs (medium cardinality -> want=30 triggers attempt 2 retry!)
+        // - u32_col: 2 huge groups of 2,250 rows (fills N1=2048 -> 0 complete groups -> immediate fallback!)
+        // - tag: 75 distinct text groups (~60 rows each) + NULLs
+        // - val: floats with -0.0, +0.0, NaN, -Inf, +Inf, NULL
+        // - u64_col: values across 2^63 boundary + ties
+        // - price: Decimal128 with ties + negatives + NULL
+        let rows: Vec<rowsource_mock.MemRow> = Vec.with_capacity<rowsource_mock.MemRow>(4500)
+        for i in 0..4500 {
+            let k_hi: i64 = (i % 450).to_i64()
+            let k_med: Option<i32> = if i % 97 == 0 { .None } else { .Some(18_000 + (i % 50).to_i32()) }
+            let k_huge: Option<u32> = .Some((i % 2).to_u32())
+            let tag_s: Option<str> = if i % 101 == 0 { .None } else { .Some("g_${(i % 75) / 10}${(i % 75) % 10}") }
+            let fv: Option<f64> = match i % 20 {
+                0 => .None,
+                1 => .Some(-0.0),
+                2 => .Some(0.0),
+                3 => .Some(0.0 / 0.0),
+                4 => .Some(-1.0 / 0.0),
+                5 => .Some(1.0 / 0.0),
+                m => .Some((m.to_f64() - 10.0) * 1.5),
+            }
+            let u64v: Option<u64> = if i % 53 == 0 {
+                .None
+            } else if i % 3 == 0 {
+                .Some(9_223_372_036_854_775_808u64 + (i % 120))
+            } else {
+                .Some(i % 120)
+            }
+            let pr: Option<(i64, u64)> = if i % 41 == 0 { .None } else { .Some((0, (i % 90) * 100)) }
+            rows.push(rowsource_mock.MemRow {
+                id: if i % 113 == 0 { .None } else { .Some(k_hi) },
+                val: fv,
+                name: .Some("n_${i % 300}"),
+                tag: tag_s,
+                day: k_med,
+                price: pr,
+                u32_col: k_huge,
+                u64_col: u64v,
+            })
+        }
+        let ibr_path: str = "$d/fg.ibr1"
+        pool.put(ibr_path, rowsource_mock.encode_ibr1(rows))?
+
+        let lake: Lake = Lake.folder(d)
+        let src: rowsource.SourceInfo = rowsource_mock.register_memory_source("memfg")
+        defer rowsource_mock.unregister_memory_source(src.id)
+        lake.register_row_source(src)?
+
+        let pq_path: str = "$d/fg_ref.parquet"
+        let _ = execute("copy (select * from read_memfg('$ibr_path', mode := 'arrow')) to '$pq_path' (format parquet)", [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+
+        let rs_big: str = "read_memfg('$ibr_path', mode := 'flat', order_mode := 'scan_wide', fake_est_rows := '500000')"
+
+        // 1. Positive EXPLAIN shapes: GROUP BY, multi-key, subset of GROUP BY, HAVING, DISTINCT, exact filter, CTE Project.
+        let pos_ex: Vec<str> = [
+            "select id, count(*) from $rs_big group by id order by id asc nulls last limit 10 offset 2",
+            "select day, tag, count(*) from $rs_big group by day, tag order by day desc nulls first, tag asc nulls last limit 8",
+            "select day, tag, count(*) from $rs_big group by day, tag order by day asc nulls last limit 8",
+            "select id, count(*) c from $rs_big group by id having count(*) >= 5 order by id asc nulls last limit 10",
+            "select distinct id from $rs_big order by id desc nulls last limit 12 offset 3",
+            "select id, count(distinct name), sum(u32_col) filter (where u32_col = 1) from $rs_big where tag = 'g_01' group by id order by id asc nulls last limit 10",
+            "with t as not materialized (select id, u32_col + 1 as x from $rs_big) select id, sum(x) from t group by id order by id asc nulls last limit 10",
+        ]
+        for q in pos_ex {
+            let ex: str = explain_lake_sql(q, mut lake, pool, 4)?
+            assert ex.contains("first_groups=[")
+            assert !ex.contains(" order=[") && !ex.contains(" order_prefix=[")
+        }
+
+        // 2. Negative EXPLAIN shapes: MUST NOT push first_groups.
+        let neg_ex: Vec<str> = [
+            // Non-exact / residual filters
+            "select id, count(*) from read_memfg('$ibr_path', never_exact := 'true', fake_est_rows := '500000') where tag = 'g_01' group by id order by id limit 10",
+            "select id, count(*) from read_memfg('$ibr_path', refuse_filters := 'true', fake_est_rows := '500000') where tag = 'g_01' group by id order by id limit 10",
+            "select id, count(*) from $rs_big where val > 0.0 group by id order by id limit 10",
+            // GROUPING SETS / ROLLUP / CUBE
+            "select id, tag, count(*) from $rs_big group by rollup(id, tag) order by id nulls last, tag nulls last limit 10",
+            "select id, tag, count(*) from $rs_big group by grouping sets ((id), (tag)) order by id nulls last limit 10",
+            // ORDER BY aggregate or expression or collated text
+            "select id, count(*) c from $rs_big group by id order by c desc limit 10",
+            "select id, count(*) from $rs_big group by id order by id + 1 limit 10",
+            "select tag, count(*) from $rs_big group by tag order by tag collate nocase limit 10",
+            // Window / QUALIFY above Aggregate
+            "select id, count(*) c, sum(count(*)) over () from $rs_big group by id order by id limit 10",
+            "select id, count(*) c from $rs_big group by id qualify row_number() over (order by id) <= 5 order by id limit 10",
+            // Join / UNION
+            "select a.id, count(*) from $rs_big a join $rs_big b on a.id = b.id group by a.id order by a.id limit 10",
+            "select id, count(*) from $rs_big group by id union all select id, count(*) from $rs_big group by id order by id limit 10",
+            // Small / unknown row estimate, LIMIT 0, PERCENT, overflow, huge want
+            "select id, count(*) from read_memfg('$ibr_path', fake_est_rows := '500') group by id order by id limit 10",
+            "select id, count(*) from read_memfg('$ibr_path', fake_est_rows := '0') group by id order by id limit 10",
+            "select id, count(*) from $rs_big group by id order by id limit 0",
+            "select id, count(*) from $rs_big group by id order by id limit 5 percent",
+            "select id, count(*) from $rs_big group by id order by id limit 10 offset 9223372036854775800",
+        ]
+        for q in neg_ex {
+            let ex: str = explain_lake_sql(q, mut lake, pool, 4) catch { e => {
+                std.sys.Stdio.eprintln("FG NEG EXPLAIN ERR: [$q] => $e")
+                fail e
+            } }
+            assert !ex.contains("first_groups=[")
+        }
+
+        // 3. EXPLAIN ANALYZE visibility: attempt 1 success, attempt 2 retry, and fallback.
+        let ea_a1: str = std.text.join(exec_lake_sql(
+            "explain analyze select id, count(*) from $rs_big group by id order by id asc nulls last limit 10",
+            mut lake, pool, 4,
+        )?, "\n")
+        assert ea_a1.contains("first groups (row source): attempt 1")
+        assert !ea_a1.contains("attempt 2") && !ea_a1.contains("falling back")
+
+        // Medium cardinality (~90 rows/group): want=30 -> N1=2048 gets ~22 complete groups -> retries attempt 2 -> succeeds!
+        let ea_a2: str = std.text.join(exec_lake_sql(
+            "explain analyze select day, count(*) from $rs_big group by day order by day asc nulls last limit 30",
+            mut lake, pool, 4,
+        )?, "\n")
+        assert ea_a2.contains("retrying top=") && ea_a2.contains("attempt 2")
+        assert !ea_a2.contains("falling back")
+
+        // All rows emitted (selective exact filter leaves ~60 rows < N1=2048) -> attempt 1 (all rows)
+        let ea_all: str = std.text.join(exec_lake_sql(
+            "explain analyze select id, count(*) from $rs_big where tag = 'g_01' group by id order by id asc nulls last limit 100",
+            mut lake, pool, 4,
+        )?, "\n")
+        assert ea_all.contains("(all rows)")
+
+        // Huge groups (u32_col has only 2 values, 2,250 rows each > N1=2048) -> 0 complete groups -> falls back to full scan!
+        let ea_fb: str = std.text.join(exec_lake_sql(
+            "explain analyze select u32_col, count(*) from $rs_big group by u32_col order by u32_col asc nulls last limit 5",
+            mut lake, pool, 4,
+        )?, "\n")
+        assert ea_fb.contains("attempt 1") && ea_fb.contains("0 complete groups") && ea_fb.contains("falling back to full scan")
+
+        // 4. Execution correctness across scan_wide, per_worker, unsorted, and ignore modes (1 and 4 workers).
+        let queries: Vec<str> = [
+            "select id, count(*), sum(u32_col), count(distinct name) from TBL group by id order by id asc nulls last limit 12 offset 3",
+            "select id, count(*) filter (where u32_col = 1), min(name), max(name) from TBL group by id order by id desc nulls first limit 15 offset 2",
+            "select day, count(*), sum(id) from TBL group by day order by day asc nulls last limit 30 offset 2",
+            "select day, count(*), min(tag) from TBL group by day having count(*) >= 80 order by day desc nulls first limit 12",
+            "select tag, count(*), avg(u32_col) from TBL group by tag order by tag asc nulls first limit 10 offset 4",
+            "select u32_col, count(*), sum(id) from TBL group by u32_col order by u32_col asc nulls last limit 5",
+            "select u64_col, count(*), min(id) from TBL group by u64_col order by u64_col desc nulls last limit 15 offset 3",
+            "select price, count(*), max(id) from TBL group by price order by price asc nulls first limit 15 offset 2",
+            "select case when val = 0.0 then 0.0 else val end as v, count(*) from TBL group by val order by val desc nulls first limit 12",
+            "select distinct id from TBL order by id asc nulls first limit 20 offset 5",
+            "select distinct day from TBL order by day desc nulls last limit 35 offset 1",
+            "select id, count(*) from TBL where tag = 'g_01' group by id order by id asc nulls last limit 100",
+            "with t as not materialized (select id, u32_col + 10 as x from TBL) select id, sum(x), count(*) from t group by id order by id desc nulls last limit 12",
+        ]
+        for mode in ["scan_wide", "per_worker", "unsorted", "ignore"] {
+            for w in [1u64, 4u64] {
+                for q in queries {
+                    let pq_q: str = q.replace("TBL", "read_parquet('$pq_path')")
+                    let rs_q: str = q.replace("TBL", "read_memfg('$ibr_path', mode := 'flat', order_mode := '$mode', fake_est_rows := '500000')")
+                    let want: Vec<str> = exec_lake_sql(pq_q, mut lake, pool, 2)?
+                    let got: Vec<str> = exec_lake_sql(rs_q, mut lake, pool, w)?
+                    assert got == want
+                }
+            }
+        }
+    }
+    }
+}

@@ -1266,6 +1266,529 @@ def run_topn_checks(binary, so_path, rsf_path, pq_path, http_url, quick, seeds, 
     return {"topn_queries": executed, "duckdb_checks": duckdb_checks}
 
 
+FG_SCHEMA = [
+    ("k_hi", T_INT64, 0, 0, True),
+    ("k_med", T_INT64, 0, 0, True),
+    ("k_straddle", T_INT64, 0, 0, True),
+    ("k_huge", T_INT64, 0, 0, True),
+    ("b_col", T_BOOL, 0, 0, True),
+    ("i8_col", T_INT8, 0, 0, True),
+    ("val", T_FLOAT64, 0, 0, True),
+    ("f32_col", T_FLOAT32, 0, 0, True),
+    ("tag", T_DICT_UTF8, 0, 0, True),
+    ("name", T_UTF8, 0, 0, True),
+    ("u64_col", T_UINT64, 0, 0, True),
+    ("price", T_DECIMAL128, 18, 2, True),
+    ("day", T_DATE32, 0, 0, True),
+    ("d64", T_DATE64, 0, 0, True),
+    ("ts_us", T_TIMESTAMP_US, 0, 0, True),
+    ("ts_ns", T_TIMESTAMP_NS, 0, 0, True),
+    ("tm_us", T_TIME64_US, 0, 0, True),
+    ("iv", T_INTERVAL_MDN, 0, 0, True),
+    ("raw_bin", T_BINARY, 0, 0, True),
+    ("payload_i64", T_INT64, 0, 0, True),
+    ("flt_tag", T_DICT_UTF8, 0, 0, True),
+]
+
+FG_KEY_COLS = [
+    ("k_hi", "plain"),
+    ("k_med", "plain"),
+    ("k_straddle", "plain"),
+    ("k_huge", "plain"),
+    ("b_col", "plain"),
+    ("i8_col", "plain"),
+    ("val", "float"),
+    ("f32_col", "float"),
+    ("tag", "plain"),
+    ("name", "plain"),
+    ("u64_col", "plain"),
+    ("price", "plain"),
+    ("day", "plain"),
+    ("d64", "plain"),
+    ("ts_us", "plain"),
+    ("ts_ns", "plain"),
+    ("tm_us", "plain"),
+    ("iv", "interval"),
+    ("raw_bin", "plain"),
+]
+
+
+def make_fg_groups(total_rows=40000, rg_rows=2000):
+    """Builds a 40,000-row multi-row-group dataset exercising Attempt 1, Attempt 2 retry, and fallback."""
+    rng = random.Random(20270301)
+    # Permute global row indices so groups span all row groups (not pre-sorted).
+    perm = list(range(total_rows))
+    rng.shuffle(perm)
+    flt_tags = ["alpha", "beta", "gamma", "delta"]
+    groups = []
+    for base in range(0, total_rows, rg_rows):
+        chunk = perm[base:base + rg_rows]
+        cols = [[] for _ in FG_SCHEMA]
+        for idx in chunk:
+            # k_hi: ~4000 groups (~10 rows each) + NULLs -> Attempt 1 success
+            cols[0].append(None if idx % 257 == 0 else (idx % 4000) - 500)
+            # k_med: ~500 groups (~80 rows each) + NULLs -> want=26 triggers Attempt 2 retry (top~4320 <= max=5000)!
+            cols[1].append(None if idx % 199 == 0 else (idx % 500))
+            # k_straddle: groups of 450 rows, with group 4 spanning [1800..2300) straddling N1=2048!
+            if idx < 1800:
+                cols[2].append(idx // 450)
+            elif idx < 2300:
+                cols[2].append(4)
+            elif idx % 401 == 0:
+                cols[2].append(None)
+            else:
+                cols[2].append(5 + (idx - 2300) // 450)
+            # k_huge: only 2 non-null values + NULL (~6666 rows each -> fallback!)
+            cols[3].append(None if idx % 3 == 0 else (idx % 2))
+            # b_col: Bool (statically skipped)
+            cols[4].append(None if idx % 7 == 0 else bool(idx & 1))
+            # i8_col: Int8 (-128..127 + NULL)
+            cols[5].append(None if idx % 131 == 0 else ((idx % 256) - 128))
+            # val: Float64 with -0.0, +0.0, NaN, -Inf, +Inf, NULL + ~40 finite values
+            m = idx % 48
+            if m == 0:
+                cols[6].append(None)
+            elif m == 1:
+                cols[6].append(-0.0)
+            elif m == 2:
+                cols[6].append(0.0)
+            elif m == 3:
+                cols[6].append(float("nan"))
+            elif m == 4:
+                cols[6].append(float("-inf"))
+            elif m == 5:
+                cols[6].append(float("inf"))
+            else:
+                cols[6].append((m - 24) * 1.25)
+            # f32_col: Float32 with -0.0, +0.0, NaN, NULL
+            mf = idx % 40
+            if mf == 0:
+                cols[7].append(None)
+            elif mf == 1:
+                cols[7].append(-0.0)
+            elif mf == 2:
+                cols[7].append(0.0)
+            elif mf == 3:
+                cols[7].append(float("nan"))
+            else:
+                cols[7].append(float(mf - 20) * 0.5)
+            # tag: Dict Utf8 (~200 groups + empty + NULL)
+            if idx % 173 == 0:
+                cols[8].append(None)
+            elif idx % 200 == 0:
+                cols[8].append("")
+            else:
+                cols[8].append(f"t_{idx % 200:03d}")
+            # name: Plain Utf8 (~500 groups + NULL)
+            cols[9].append(None if idx % 211 == 0 else f"nm_{idx % 500:04d}")
+            # u64_col: values across 2^63 + u64::MAX + 0 + NULL
+            if idx % 163 == 0:
+                cols[10].append(None)
+            elif idx % 300 == 0:
+                cols[10].append((1 << 64) - 1)
+            elif idx % 300 == 1:
+                cols[10].append(0)
+            elif idx % 2 == 0:
+                cols[10].append((1 << 63) + (idx % 300))
+            else:
+                cols[10].append(idx % 300)
+            # price: Decimal128(18, 2)
+            cols[11].append(None if idx % 149 == 0 else ((idx % 300) - 150) * 125)
+            # day: Date32
+            cols[12].append(None if idx % 157 == 0 else 19000 + (idx % 400))
+            # d64: Date64 (multiple distinct ms timestamps on the SAME UTC day!)
+            if idx % 167 == 0:
+                cols[13].append(None)
+            else:
+                d_num = 19000 + (idx % 300)
+                intra_ms = (idx % 7) * 3_600_000 + 12345
+                cols[13].append(d_num * 86_400_000 + intra_ms)
+            # ts_us / ts_ns / tm_us
+            cols[14].append(None if idx % 179 == 0 else 1_700_000_000_000_000 + (idx % 350) * 1_000_000)
+            cols[15].append(None if idx % 181 == 0 else 1_700_000_000_000_000_000 + (idx % 350) * 1_000_000_000)
+            cols[16].append(None if idx % 191 == 0 else (idx % 350) * 60_000_000)
+            # iv: IntervalMonthDayNano mixing equivalent forms (1 month vs 30 days, 1 day vs 24h)
+            if idx % 193 == 0:
+                cols[17].append(None)
+            else:
+                iv_b = idx % 200
+                if iv_b == 1:
+                    cols[17].append((1, 0, 0) if idx % 2 == 0 else (0, 30, 0))
+                elif iv_b == 2:
+                    cols[17].append((2, 0, 0) if idx % 2 == 0 else (0, 60, 0))
+                elif iv_b == 3:
+                    cols[17].append((0, 1, 0) if idx % 2 == 0 else (0, 0, 86_400_000_000_000))
+                else:
+                    cols[17].append((iv_b // 30, iv_b % 30, (iv_b % 5) * 1_000_000_000))
+            # raw_bin
+            cols[18].append(None if idx % 197 == 0 else bytes([0, idx % 200, (idx // 200) % 256, 255]))
+            # payload_i64
+            cols[19].append(None if idx % 11 == 0 else ((idx * 37) % 1000) - 500)
+            # flt_tag
+            cols[20].append(flt_tags[idx % 4])
+        groups.append(cols)
+    return groups
+
+
+def norm_fg_row(row, key_kinds):
+    """Normalizes key columns (first len(key_kinds) cells) for representative-insensitive comparison
+    (-0.0 vs 0.0, 1 month vs 30 days) while keeping aggregate columns exact."""
+    out = []
+    for i, cell in enumerate(row):
+        if i < len(key_kinds):
+            out.append(norm_key_cell(cell, key_kinds[i]))
+        else:
+            out.append(cell)
+    return tuple(out)
+
+
+def gen_random_fg_query(rng: random.Random, rs_expr: str, pq_expr: str):
+    """Generates a randomized GROUP BY / DISTINCT .. ORDER BY (group keys) LIMIT query."""
+    shape = rng.randrange(10)
+    n_keys = 1 + rng.randrange(3)
+    chosen = rng.sample(FG_KEY_COLS, n_keys)
+    k_names = [c for c, _ in chosen]
+    k_kinds = [k for _, k in chosen]
+    ord_dirs = [(rng.choice(["asc", "desc"]), rng.choice(["nulls first", "nulls last"])) for _ in chosen]
+
+    lim = rng.choice([1, 3, 5, 10, 15, 25, 40])
+    off = rng.choice([0, 0, 1, 3, 8])
+    off_sql = f" offset {off}" if off > 0 else ""
+
+    pred_kind = rng.randrange(5)
+    if pred_kind == 0:
+        where_sql = ""
+    elif pred_kind == 1:
+        where_sql = f" where flt_tag = '{rng.choice(['alpha', 'beta', 'gamma', 'delta'])}'"
+    elif pred_kind == 2:
+        where_sql = f" where k_hi >= {rng.choice([-400, 0, 500, 1200])}"
+    elif pred_kind == 3:
+        where_sql = " where flt_tag in ('alpha', 'gamma')"
+    else:
+        # Residual non-exact float predicate -> must NOT push first_groups, still exact!
+        where_sql = " where val > -5.0"
+
+    aggs = [
+        "count(*) as c",
+        "count(payload_i64) as cn",
+        "sum(payload_i64) as s",
+        "min(payload_i64) as mn",
+        "max(payload_i64) as mx",
+    ]
+    agg_sql = ", ".join(rng.sample(aggs, 1 + rng.randrange(3)))
+    if rng.randrange(4) == 0:
+        agg_sql += ", count(distinct flt_tag) as cd"
+    if rng.randrange(4) == 0:
+        agg_sql += ", count(*) filter (where payload_i64 > 0) as cf"
+
+    grp_sql = ", ".join(k_names)
+    full_ord_sql = ", ".join(f"{c} {d} {nl}" for c, (d, nl) in zip(k_names, ord_dirs))
+
+    if shape <= 4:
+        # Full GROUP BY keys in ORDER BY (unique groups -> exact row-by-row match!)
+        having_sql = ""
+        if shape == 4:
+            having_sql = f" having count(*) >= {rng.choice([2, 5, 10, 50])}"
+        q_tpl = f"select {grp_sql}, {agg_sql} from __S__{where_sql} group by {grp_sql}{having_sql} order by {full_ord_sql} limit {lim}{off_sql}"
+        return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", k_kinds, False
+
+    if shape == 5:
+        # SELECT DISTINCT k.. ORDER BY k.. LIMIT n [OFFSET m]
+        q_tpl = f"select distinct {grp_sql} from __S__{where_sql} order by {full_ord_sql} limit {lim}{off_sql}"
+        return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", k_kinds, False
+
+    if shape == 6 and n_keys >= 2:
+        # Subset of GROUP BY keys in ORDER BY (ties among extra group keys -> tie-aware check!)
+        sub_n = 1 + rng.randrange(n_keys - 1)
+        sub_ord = ", ".join(f"{c} {d} {nl}" for c, (d, nl) in zip(k_names[:sub_n], ord_dirs[:sub_n]))
+        q_tpl = f"select {grp_sql}, {agg_sql} from __S__{where_sql} group by {grp_sql} order by {sub_ord} limit {lim}{off_sql}"
+        pool_sql = f"select {grp_sql}, {agg_sql} from ({pq_expr}){where_sql} group by {grp_sql}"
+        return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), pool_sql, k_kinds[:sub_n], True
+
+    if shape == 7:
+        # CTE NOT MATERIALIZED with Project below Aggregate
+        q_tpl = (
+            f"with t as not materialized (select {grp_sql}, payload_i64 + 1 as p1, flt_tag from __S__{where_sql}) "
+            f"select {grp_sql}, count(*), sum(p1) from t group by {grp_sql} order by {full_ord_sql} limit {lim}{off_sql}"
+        )
+        return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", k_kinds, False
+
+    if shape == 8:
+        # Negative shape: ROLLUP / GROUPING SETS / ORDER BY aggregate
+        neg_k = rng.randrange(3)
+        c0, k0 = chosen[0]
+        if neg_k == 0 and n_keys >= 2:
+            c1, k1 = chosen[1]
+            q_tpl = f"select {c0}, {c1}, count(*) from __S__{where_sql} group by rollup({c0}, {c1}) order by {c0} asc nulls last, {c1} asc nulls last limit {lim}"
+            return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", [k0, k1], False
+        elif neg_k == 1:
+            q_tpl = f"select {c0}, count(*) c from __S__{where_sql} group by {c0} order by c desc, {c0} asc nulls last limit {lim}"
+            return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", [k0], False
+        else:
+            q_tpl = f"select {c0}, count(*) c, sum(count(*)) over () from __S__{where_sql} group by {c0} order by {c0} asc nulls last limit {lim}"
+            return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", [k0], False
+
+    # shape == 9: Focus specifically on straddle / huge / float / interval / Date64
+    special = rng.choice([("k_straddle", "plain"), ("k_huge", "plain"), ("val", "float"), ("iv", "interval"), ("d64", "plain")])
+    sc, sk = special
+    d0, nl0 = rng.choice(["asc", "desc"]), rng.choice(["nulls first", "nulls last"])
+    q_tpl = f"select {sc}, count(*), sum(payload_i64), count(distinct flt_tag) from __S__{where_sql} group by {sc} order by {sc} {d0} {nl0} limit {lim}{off_sql}"
+    return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", [sk], False
+
+
+def run_fg_batch(binary, so_path, items, workers, memory, valgrind, env_extra, pool_cache):
+    """Runs a batch of first-groups queries comparing row source vs Parquet (normalizing equal-value representatives)."""
+    sep_tpl = "select '__RS_FG_{i}__'"
+    rs_script = ";\n".join(f"{sep_tpl.format(i=i)};\n{it[0]}" for i, it in enumerate(items))
+    pq_script = ";\n".join(f"{sep_tpl.format(i=i)};\n{it[1]}" for i, it in enumerate(items))
+
+    p_pq = run_cli(binary, pq_script, extensions=(), workers=2, memory=None, mode="csv",
+                   valgrind=False, env_extra=None, check_lifecycle=False, timeout=180)
+    p_rs = run_cli(binary, rs_script, extensions=(str(so_path),), workers=workers, memory=memory, mode="csv",
+                   valgrind=valgrind, env_extra=env_extra, check_lifecycle=True, timeout=300)
+
+    if p_rs.stdout == p_pq.stdout:
+        return
+
+    marker = re.compile(r"(?m)^'__RS_FG_(\d+)__'\n__RS_FG_\1__\n")
+    rs_parts = marker.split(p_rs.stdout)
+    pq_parts = marker.split(p_pq.stdout)
+    for i, (rs_sql, pq_sql, pool_sql, key_kinds, allow_ties) in enumerate(items):
+        rs_s = rs_parts[2 * i + 2] if 2 * i + 2 < len(rs_parts) else "<missing>"
+        pq_s = pq_parts[2 * i + 2] if 2 * i + 2 < len(pq_parts) else "<missing>"
+        if rs_s == pq_s:
+            continue
+        rs_rows = parse_csv_rows(rs_s)
+        pq_rows = parse_csv_rows(pq_s)
+        if len(rs_rows) != len(pq_rows):
+            raise AssertionError(
+                f"FG ROW COUNT MISMATCH item {i} (rs={len(rs_rows)} pq={len(pq_rows)}, workers={workers}):\n"
+                f"RS SQL: {rs_sql}\nPQ SQL: {pq_sql}"
+            )
+        if not allow_ties:
+            rs_norm = [norm_fg_row(r, key_kinds) for r in rs_rows]
+            pq_norm = [norm_fg_row(r, key_kinds) for r in pq_rows]
+            if rs_norm != pq_norm:
+                raise AssertionError(
+                    f"FG EXACT MISMATCH item {i} (workers={workers}):\nRS SQL: {rs_sql}\nPQ SQL: {pq_sql}\n"
+                    f"RS: {rs_norm[:10]}\nPQ: {pq_norm[:10]}"
+                )
+        else:
+            rs_keys = [norm_key_tuple(r, key_kinds) for r in rs_rows]
+            pq_keys = [norm_key_tuple(r, key_kinds) for r in pq_rows]
+            if rs_keys != pq_keys:
+                raise AssertionError(
+                    f"FG SUBSET-KEY MISMATCH item {i} (workers={workers}):\nRS SQL: {rs_sql}\nPQ SQL: {pq_sql}\n"
+                    f"RS KEYS: {rs_keys[:10]}\nPQ KEYS: {pq_keys[:10]}"
+                )
+            if pool_sql not in pool_cache:
+                p_pool = run_cli(binary, pool_sql, extensions=(), workers=2, mode="csv",
+                                 check_lifecycle=False, timeout=60)
+                pool_cache[pool_sql] = Counter(norm_fg_row(r, key_kinds) for r in parse_csv_rows(p_pool.stdout))
+            pool_cnt = pool_cache[pool_sql]
+            rs_cnt = Counter(norm_fg_row(r, key_kinds) for r in rs_rows)
+            for row, cnt in rs_cnt.items():
+                if cnt > pool_cnt.get(row, 0):
+                    raise AssertionError(
+                        f"FG PHANTOM GROUP item {i}: row={row!r} count={cnt} > ref={pool_cnt.get(row, 0)}\nRS SQL: {rs_sql}"
+                    )
+
+
+def run_first_groups_checks(binary, so_path, tmp_dir, srv_files, port, quick, seeds, env_extra, valgrind):
+    """Tests row-source first-groups-by-key pushdown (EXPLAIN, EXPLAIN ANALYZE, DuckDB 2.0.1, randomized)."""
+    fg_rsf = tmp_dir / "fg_groups.rsf1"
+    fg_pq = tmp_dir / "fg_groups.parquet"
+    write_rsf1(fg_rsf, FG_SCHEMA, make_fg_groups(40000, 2000))
+    run_cli(
+        binary,
+        f"copy (select * from read_rsf('{fg_rsf}', mode := 'arrow')) to '{fg_pq}' (format parquet)",
+        extensions=(str(so_path),), workers=4, env_extra=env_extra, valgrind=valgrind,
+    )
+    srv_files["/fg_groups.rsf1"] = fg_rsf.read_bytes()
+    fg_http = f"http://127.0.0.1:{port}/fg_groups.rsf1"
+
+    rs_sw = f"read_rsf('{fg_rsf}', mode := 'flat', order_mode := 'scan_wide')"
+    # A. Positive EXPLAIN checks
+    pos_ex = [
+        (f"select k_hi, count(*) from {rs_sw} group by k_hi order by k_hi asc nulls last limit 10 offset 2",
+         "first_groups=[k_hi ASC NULLS LAST] want=12 initial_top=2048"),
+        (f"select k_med, tag, count(*) from {rs_sw} group by k_med, tag order by k_med desc nulls first, tag asc nulls last limit 8",
+         "first_groups=[k_med DESC NULLS FIRST, tag ASC NULLS LAST] want=8 initial_top=2048"),
+        (f"select k_med, tag, count(*) from {rs_sw} group by k_med, tag order by k_med asc nulls last limit 8",
+         "first_groups=[k_med ASC NULLS LAST] want=8 initial_top=2048"),
+        (f"select k_hi, count(*) from {rs_sw} group by k_hi having count(*) >= 5 order by k_hi asc nulls last limit 10",
+         "first_groups=[k_hi ASC NULLS LAST] want=10 initial_top=2048"),
+        (f"select distinct k_hi from {rs_sw} order by k_hi desc nulls last limit 10",
+         "first_groups=[k_hi DESC NULLS LAST] want=10 initial_top=2048"),
+        (f"select iv, count(*) from {rs_sw} group by iv order by iv asc nulls last limit 10",
+         "first_groups=[iv ASC NULLS LAST] want=10 initial_top=2048"),
+        (f"select val, count(*) from {rs_sw} group by val order by val desc nulls first limit 10",
+         "first_groups=[val DESC NULLS FIRST] want=10 initial_top=2048"),
+        (f"select d64, count(*) from {rs_sw} group by d64 order by d64 asc nulls last limit 10",
+         "first_groups=[d64 ASC NULLS LAST] want=10 initial_top=2048"),
+        (f"select k_hi, count(*) from {rs_sw} where flt_tag = 'alpha' group by k_hi order by k_hi asc nulls last limit 10",
+         "first_groups=[k_hi ASC NULLS LAST] want=10 initial_top=2048"),
+    ]
+    ex_script = ";\n".join(f"select '__FG_EX_{i}__';\nexplain {q}" for i, (q, _) in enumerate(pos_ex))
+    p_ex = run_cli(binary, ex_script, extensions=(str(so_path),), workers=4, env_extra=env_extra, valgrind=valgrind, timeout=180)
+    parts = re.compile(r"(?m)^'__FG_EX_(\d+)__'\n__FG_EX_\1__\n").split(p_ex.stdout)
+    for i, (q, needle) in enumerate(pos_ex):
+        out = parts[2 * i + 2]
+        assert needle in out, f"expected {needle!r} in EXPLAIN for {q}:\n{out}"
+
+    # B. Negative EXPLAIN checks (MUST NOT push first_groups)
+    neg_ex = [
+        f"select b_col, count(*) from {rs_sw} group by b_col order by b_col limit 5",
+        f"select i8_col, count(*) from {rs_sw} group by i8_col order by i8_col limit 40",
+        f"select k_hi, count(*) from read_rsf('{fg_rsf}', filter_mode := 'may_keep') where flt_tag = 'alpha' group by k_hi order by k_hi limit 10",
+        f"select k_hi, count(*) from read_rsf('{fg_rsf}', filter_mode := 'refuse') where flt_tag = 'alpha' group by k_hi order by k_hi limit 10",
+        f"select k_hi, count(*) from {rs_sw} where val > 0.0 group by k_hi order by k_hi limit 10",
+        f"select k_hi, tag, count(*) from {rs_sw} group by rollup(k_hi, tag) order by k_hi nulls last, tag nulls last limit 10",
+        f"select k_hi, count(*) c from {rs_sw} group by k_hi order by c desc limit 10",
+        f"select k_hi, count(*) from {rs_sw} group by k_hi order by k_hi + 1 limit 10",
+        f"select tag, count(*) from {rs_sw} group by tag order by tag collate nocase limit 10",
+        f"select k_hi, count(*), sum(count(*)) over () from {rs_sw} group by k_hi order by k_hi limit 10",
+        f"select a.k_hi, count(*) from {rs_sw} a join {rs_sw} b on a.k_hi = b.k_hi group by a.k_hi order by a.k_hi limit 10",
+        f"select k_hi, count(*) from {rs_sw} group by k_hi union all select k_hi, count(*) from {rs_sw} group by k_hi order by k_hi limit 10",
+        f"select k_hi, count(*) from {rs_sw} group by k_hi order by k_hi limit 0",
+        f"select k_hi, count(*) from {rs_sw} group by k_hi order by k_hi limit 5 percent",
+        f"select k_hi, count(*) from {rs_sw} group by k_hi order by k_hi limit 10 offset 9223372036854775800",
+    ]
+    neg_script = ";\n".join(f"select '__FG_NEG_{i}__';\nexplain {q}" for i, q in enumerate(neg_ex))
+    p_neg = run_cli(binary, neg_script, extensions=(str(so_path),), workers=4, env_extra=env_extra, valgrind=valgrind, timeout=180)
+    nparts = re.compile(r"(?m)^'__FG_NEG_(\d+)__'\n__FG_NEG_\1__\n").split(p_neg.stdout)
+    for i, q in enumerate(neg_ex):
+        out = nparts[2 * i + 2]
+        assert "first_groups=[" not in out, f"unexpected first_groups in EXPLAIN for {q}:\n{out}"
+
+    # Verify --without bar disables first_groups in EXPLAIN too
+    p_nobar = run_cli(binary, f"explain select k_hi, count(*) from {rs_sw} group by k_hi order by k_hi limit 10",
+                      extensions=(str(so_path),), extra_args=("--without", "bar"), workers=4,
+                      env_extra=env_extra, valgrind=valgrind)
+    assert "first_groups=[" not in p_nobar.stdout
+
+    # C. EXPLAIN ANALYZE checks: Attempt 1, Attempt 1 (all rows), Attempt 2 retry, and fallback (batched).
+    ea_cases = [
+        (f"explain analyze select k_hi, count(*) from {rs_sw} group by k_hi order by k_hi asc nulls last limit 10",
+         ["first groups (row source): attempt 1"], ["attempt 2", "falling back"]),
+        (f"explain analyze select k_hi, count(*) from {rs_sw} where k_hi = 10 group by k_hi order by k_hi asc nulls last limit 10",
+         ["first groups (row source): attempt 1", "(all rows)"], ["falling back"]),
+        (f"explain analyze select k_med, count(*) from {rs_sw} group by k_med order by k_med asc nulls last limit 26",
+         ["first groups (row source): attempt 1", "retrying top=", "first groups (row source): attempt 2"], ["falling back"]),
+        (f"explain analyze select k_huge, count(*) from {rs_sw} group by k_huge order by k_huge asc nulls last limit 5",
+         ["first groups (row source): attempt 1", "0 complete groups", "falling back to full scan"], []),
+    ]
+    ea_script = ";\n".join(f"select '__FG_EA_{i}__';\n{q}" for i, (q, _, _) in enumerate(ea_cases))
+    p_ea_all = run_cli(binary, ea_script, extensions=(str(so_path),), workers=4, env_extra=env_extra, valgrind=valgrind, timeout=180)
+    eaparts = re.compile(r"(?m)^'__FG_EA_(\d+)__'\n__FG_EA_\1__\n").split(p_ea_all.stdout)
+    for i, (q, must_have, must_not) in enumerate(ea_cases):
+        ea_out = eaparts[2 * i + 2]
+        for s in must_have:
+            assert s in ea_out, f"missing {s!r} in EXPLAIN ANALYZE for {q}:\n{ea_out}"
+        for s in must_not:
+            assert s not in ea_out, f"unexpected {s!r} in EXPLAIN ANALYZE for {q}:\n{ea_out}"
+
+    # D. DuckDB 2.0.1 oracle checks on fg_groups.parquet
+    duckdb_fg = 0
+    try:
+        import duckdb  # type: ignore
+        con = duckdb.connect(":memory:")
+        dk_cases = [
+            ("select k_hi, count(*), sum(payload_i64) from TBL group by k_hi order by k_hi asc nulls last limit 12 offset 3", ["plain"]),
+            ("select k_straddle, count(*), sum(payload_i64) from TBL group by k_straddle order by k_straddle asc nulls last limit 10", ["plain"]),
+            ("select k_huge, count(*), sum(payload_i64) from TBL group by k_huge order by k_huge asc nulls last limit 5", ["plain"]),
+            ("select val, count(*), sum(payload_i64) from TBL group by val order by val desc nulls first limit 12", ["float"]),
+            ("select iv, count(*), sum(payload_i64) from TBL group by iv order by iv asc nulls last limit 12", ["interval"]),
+            ("select d64, count(*), min(payload_i64) from TBL group by d64 order by d64 desc nulls last limit 12", ["plain"]),
+            ("select u64_col, count(*), max(payload_i64) from TBL group by u64_col order by u64_col desc nulls last limit 12", ["plain"]),
+            ("select k_hi, count(*) from TBL group by k_hi having count(*) >= 8 order by k_hi asc nulls last limit 10", ["plain"]),
+            ("select distinct iv from TBL order by iv asc nulls last limit 15 offset 2", ["interval"]),
+            ("select k_hi, count(distinct flt_tag), count(*) filter (where payload_i64 > 0) from TBL where flt_tag in ('alpha', 'beta') group by k_hi order by k_hi asc nulls last limit 12", ["plain"]),
+        ]
+        pq_tbl = f"read_parquet('{fg_pq}')"
+        for mode_o in ("per_worker", "scan_wide"):
+            rs_tbl = f"read_rsf('{fg_rsf}', mode := 'flat', order_mode := '{mode_o}')"
+            dk_script = ";\n".join(f"select '__DK_FG_{i}__';\n{q.replace('TBL', rs_tbl)}" for i, (q, _) in enumerate(dk_cases))
+            p_dk = run_cli(binary, dk_script, extensions=(str(so_path),), workers=4, mode="csv",
+                           valgrind=valgrind, env_extra=env_extra, check_lifecycle=True, timeout=180)
+            dparts = re.compile(r"(?m)^'__DK_FG_(\d+)__'\n__DK_FG_\1__\n").split(p_dk.stdout)
+            for i, (q, kk) in enumerate(dk_cases):
+                rs_rows = parse_csv_rows(dparts[2 * i + 2])
+                dk_raw = con.execute(q.replace("TBL", pq_tbl)).fetchall()
+                assert len(rs_rows) == len(dk_raw), f"DuckDB FG row count mismatch ({mode_o}) q=[{q}]: rs={len(rs_rows)} duck={len(dk_raw)}"
+                for r_i, (rs_r, dk_r) in enumerate(zip(rs_rows, dk_raw)):
+                    k0_rs = norm_key_cell(rs_r[0], kk[0])
+                    dk_v = dk_r[0]
+                    if dk_v is None:
+                        k0_dk = None
+                    elif kk[0] == "float":
+                        k0_dk = "NaN" if math.isnan(float(dk_v)) else (0.0 if float(dk_v) == 0.0 else float(dk_v))
+                    elif kk[0] == "interval":
+                        m_dk = getattr(dk_v, "months", 0) + getattr(dk_v, "years", 0) * 12
+                        d_dk = getattr(dk_v, "days", 0)
+                        us_dk = getattr(dk_v, "microseconds", 0) + getattr(dk_v, "seconds", 0) * 1_000_000
+                        if hasattr(dk_v, "hours"):
+                            us_dk += (dk_v.hours * 3600 + dk_v.minutes * 60) * 1_000_000
+                        k0_dk = (m_dk * 30 + d_dk) * 86_400_000_000 + us_dk
+                    else:
+                        k0_dk = str(dk_v)
+                    assert k0_rs == k0_dk, f"DuckDB FG key mismatch ({mode_o}) row {r_i} q=[{q}]: rs={k0_rs!r} duck={k0_dk!r}"
+                    for c_i in range(1, len(dk_r)):
+                        dv = dk_r[c_i]
+                        rv = rs_r[c_i]
+                        if dv is None:
+                            assert rv in ("", "NULL")
+                        elif isinstance(dv, int):
+                            assert int(rv) == dv, f"DuckDB FG agg mismatch ({mode_o}) row {r_i} col {c_i} q=[{q}]: rs={rv!r} duck={dv!r}"
+                duckdb_fg += 1
+        con.close()
+    except ImportError:
+        pass
+
+    # E. Seeded randomized GROUP BY .. ORDER BY .. LIMIT comparison against Parquet
+    seed_list = [int(s.strip()) for s in seeds.split(",") if s.strip()]
+    if quick:
+        seed_list = [seed_list[0]]
+        total_fg = 20
+        batch_sz = 20
+    else:
+        total_fg = 420
+        batch_sz = 35
+    per_seed = (total_fg + len(seed_list) - 1) // len(seed_list)
+    pq_expr = f"select * from read_parquet('{fg_pq}')"
+    pool_cache = {}
+    executed = 0
+
+    for seed in seed_list:
+        rng = random.Random(seed ^ 0x46475250)
+        done_s = 0
+        while done_s < per_seed:
+            take = min(batch_sz, per_seed - done_s)
+            workers = rng.choice([1, 4, 8])
+            mem = 64 if rng.randrange(3) == 0 else None
+            items = []
+            for _ in range(take):
+                src_url = fg_http if rng.randrange(3) == 0 else str(fg_rsf)
+                mode_s = rng.choice(["arrow", "flat", "views", "mixed"])
+                fmode_s = rng.choice(["exact", "exact", "may_keep", "refuse"])
+                omode_s = rng.choice(["per_worker", "scan_wide", "unsorted", "ignore"])
+                opts = [
+                    f"mode := '{mode_s}'",
+                    f"filter_mode := '{fmode_s}'",
+                    f"order_mode := '{omode_s}'",
+                ]
+                if mode_s == "mixed":
+                    opts.append(f"seed := '{rng.randrange(1 << 32)}'")
+                rs_expr = f"select * from read_rsf('{src_url}', {', '.join(opts)})"
+                items.append(gen_random_fg_query(rng, rs_expr, pq_expr))
+            run_fg_batch(binary, so_path, items, workers, mem, valgrind, env_extra, pool_cache)
+            done_s += take
+            executed += take
+        print(f"ok first_groups seed={seed} queries={done_s} mismatches=0", flush=True)
+
+    return {"fg_queries": executed, "fg_duckdb_checks": duckdb_fg}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("binary", help="Path to iceblood binary")
@@ -1309,7 +1832,8 @@ def main():
 
         # Start loopback HTTP range server for the exact same RSF1 file (+ delayed route for cancel-inflight)
         rsf_bytes = rsf_path.read_bytes()
-        srv, port = start_http_server({"/all_types.rsf1": rsf_bytes, "/slow_all_types.rsf1": rsf_bytes})
+        srv_files = {"/all_types.rsf1": rsf_bytes, "/slow_all_types.rsf1": rsf_bytes}
+        srv, port = start_http_server(srv_files)
         http_url = f"http://127.0.0.1:{port}/all_types.rsf1"
         slow_http_url = f"http://127.0.0.1:{port}/slow_all_types.rsf1"
 
@@ -1505,6 +2029,13 @@ def main():
                 quick=args.quick, seeds=args.seeds, env_extra=env_extra, valgrind=args.valgrind,
             )
 
+            # 3c. First-groups-by-key pushdown over IB_RS_ORDER_LIMIT: EXPLAIN, EXPLAIN ANALYZE,
+            #     DuckDB 2.0.1 oracle, and randomized GROUP BY / DISTINCT .. ORDER BY .. LIMIT tests.
+            fg_stats = run_first_groups_checks(
+                binary, so_path, tmp, srv_files, port,
+                quick=args.quick, seeds=args.seeds, env_extra=env_extra, valgrind=args.valgrind,
+            )
+
             # 4. Seeded random SQL comparison against Parquet (local + HTTP, 1/4/8 workers, small --memory)
             seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
             if args.quick:
@@ -1553,7 +2084,9 @@ def main():
             elapsed = time.monotonic() - t0
             print(
                 f"ALL PASSED: queries={executed} topn_queries={topn_stats['topn_queries']} "
-                f"duckdb_checks={topn_stats['duckdb_checks']} seeds={seeds} mismatches=0 "
+                f"fg_queries={fg_stats['fg_queries']} "
+                f"duckdb_checks={topn_stats['duckdb_checks'] + fg_stats['fg_duckdb_checks']} "
+                f"seeds={seeds} mismatches=0 "
                 f"misbehaviours={len(misbehaviours)} asan={args.asan} ubsan={args.ubsan} "
                 f"valgrind={args.valgrind} elapsed={elapsed:.1f}s",
                 flush=True,
