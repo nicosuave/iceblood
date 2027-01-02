@@ -546,7 +546,7 @@ def run_cli(binary, sql, extensions=(), workers=4, memory=None, mode="csv", extr
             min_cancelled_reads=0, timeout=60):
     cmd = []
     if valgrind:
-        cmd.extend(["valgrind", "--error-exitcode=99", "--quiet", "--leak-check=no"])
+        cmd.extend(["valgrind", "--error-exitcode=99", "--quiet", "--leak-check=no", "--trace-children=yes"])
     cmd.extend([binary, "--no-init", "--workers", str(workers), "--mode", mode])
     if memory is not None:
         cmd.extend(["--memory", str(memory)])
@@ -556,6 +556,8 @@ def run_cli(binary, sql, extensions=(), workers=4, memory=None, mode="csv", extr
     if sql is not None:
         cmd.append(sql)
     env = os.environ.copy()
+    if valgrind and "GLIBC_TUNABLES" not in env:
+        env["GLIBC_TUNABLES"] = "glibc.malloc.hugetlb=1"
     if env_extra:
         env.update(env_extra)
     p = subprocess.run(cmd, text=True, capture_output=True, env=env, timeout=timeout)
