@@ -1,0 +1,128 @@
+/// Types with a lossless round trip through the worker SQL, Arrow and Parquet.
+namespace engine
+
+priv fn exchange_value_type(t: exec.Type) -> bool {
+    if t is .Decimal { precision, scale } { return precision > 0 && precision <= 18 && scale <= precision }
+    t is .Int | .Bool | .Double | .Text | .Date | .Time | .Timestamp | .TimestampTz
+}
+
+/// What a run can hold. A mergeable state can also be a 128-bit sum, which is never a routing key.
+priv fn exchange_state_type(t: exec.Type) -> bool { exchange_value_type(t) || t is .Decimal { precision: 38, .. } }
+
+/// Decimal arguments fit one signed word. The SUM result can need two words.
+priv fn exchange_aggregate_type(kind: exec.AggKind, arg: exec.Type) -> Option<exec.Type> {
+    if kind is .Sum | .Avg {
+        if arg == .Int && kind == .Sum { return .Some(.Whole(.I128)) }
+        if !(arg is .Int | .Decimal { .. }) { return .None }
+    }
+    .Some(exec.agg_type(kind, arg))
+}
+
+/// The reader keeps date, time and decimal bounds as integers. Rebind only
+/// a literal that parses to the same unscaled value in the worker's type.
+priv fn bound_literal(t: exec.Type, v: i64) -> Option<str> {
+    if t == .Int { return .Some("$v") }
+    if t == .Bool {
+        return match v { 0 => .Some("FALSE"), 1 => .Some("TRUE"), _ => .None }
+    }
+    if t == .Double {
+        let text = exec.show_value(t, v)
+        if exec.parse_value(text, t) != .Some(exec.Wide.of(v)) { return .None }
+        return .Some("CAST(${quoted_text(text)} AS DOUBLE)")
+    }
+    if t is .Decimal { precision, scale } {
+        if !exchange_value_type(t) { return .None }
+        let limit = exec.pow10(precision)
+        if v <= 0 - limit || v >= limit { return .None }
+        let text: str = exec.show_value(t, v)
+        if exec.parse_decimal(text) != .Some((v, scale)) { return .None }
+        return .Some("CAST(${quoted_text(text)} AS ${t.name()})")
+    }
+    if !(t is .Date | .Time | .Timestamp | .TimestampTz) { return .None }
+    if t == .Date && (v < -719162 || v > 2932896) { return .None }
+    if t == .Time && (v < 0 || v >= exec.DAY_MICROS) { return .None }
+    let text: str = exec.show_value(t, v)
+    let back = match t {
+        .Date => exec.parse_date(text), .Time => exec.parse_time(text),
+        _ => exec.parse_timestamp(text, t == .TimestampTz),
+    }
+    if back != .Some(v) { return .None }
+    .Some("CAST(${quoted_text(text)} AS ${t.name()})")
+}
+
+priv fn partial_value(e: exec.Ex, names: Map<u64, str>) -> Option<str> {
+    if e.typ == .Int { return partial_integer(e, names) }
+    if !exchange_value_type(e.typ) { return .None }
+    match e.op {
+        .Col => names.lookup(e.v.to_u64()),
+        .Const if e.typ == .Text && !e.s.contains("\0") => .Some(quoted_text(e.s)),
+        .Const if e.typ != .Text && e.s.len() == 0 => bound_literal(e.typ, e.v),
+        .Null => .Some("CAST(NULL AS ${e.typ.name()})"),
+        _ => .None,
+    }
+}
+
+/// Recreate only total projections so moving a filter across one cannot
+/// suppress an error. In particular, keep overflow checks on integer arithmetic
+/// in the original pipeline. A positive literal modulus is total even at MIN.
+priv fn projected_value(e: exec.Ex, names: Map<u64, str>) -> Option<str> {
+    if !exchange_value_type(e.typ) { return .None }
+    if e.op == .Col {
+        // same_form can erase a widening cast and leave a reference with
+        // a different SQL type from its source column.
+        return .Some("CAST(${partial_value(e, names)?} AS ${e.typ.name()})")
+    }
+    if e.args.len() != 1 { return partial_value(e, names) }
+    let arg = e.args[0].typ
+    let name: str = match e.op {
+        .Call(.Year) if arg is .Date | .Timestamp && e.typ == .Int => "year",
+        .Call(.Month) if arg is .Date | .Timestamp && e.typ == .Int => "month",
+        .Call(.Day) if arg is .Date | .Timestamp && e.typ == .Int => "day",
+        .Call(.Lower) if arg == .Text && e.typ == .Text => "lower",
+        .Call(.Upper) if arg == .Text && e.typ == .Text => "upper",
+        .Call(.Length) if arg == .Text && e.typ == .Int => "length",
+        _ => { return partial_value(e, names) },
+    }
+    .Some("CAST($name(${projected_value(e.args[0], names)?}) AS ${e.typ.name()})")
+}
+
+/// An owner can compute an exact decimal aggregate argument over the original
+/// columns. Preserve the bound precision at each intermediate operation, even
+/// where another SQL binding would add a digit to a sum or difference.
+priv fn owner_argument(e: exec.Ex, names: Map<u64, str>) -> Option<str> {
+    if !(e.typ is .Decimal { .. }) || !exchange_value_type(e.typ) { return partial_value(e, names) }
+    if e.op == .Cast && e.args.len() == 1 && e.args[0].typ is .Decimal { .. } && e.args[0].typ.scale() == e.typ.scale() {
+        return .Some("CAST(${owner_argument(e.args[0], names)?} AS ${e.typ.name()})")
+    }
+    if !(e.op is .Add | .Sub | .Mul) || e.args.len() != 2 { return partial_value(e, names) }
+    if !e.args.all(|a: exec.Ex| -> bool { a.typ is .Decimal { .. } }) ||
+        !is_digits(e.op, e.typ, e.args[0].typ, e.args[1].typ) { return .None }
+    let op: str = if e.op == .Add { "+" } else if e.op == .Sub { "-" } else { "*" }
+    let left = owner_argument(e.args[0], names)?
+    let right = owner_argument(e.args[1], names)?
+    .Some("CAST(($left $op $right) AS ${e.typ.name()})")
+}
+
+/// A widening integer cast was erased before the pipeline reached the planner.
+/// A projected column can be an alias of another input, with its own ID.
+priv fn exchange_types(p: exec.Pipeline, read: Vec<u64>) -> Option<Vec<exec.Type>> {
+    let .Scan { ids, types, .. } = p.source else { return .None }
+    let found: Map<u64, exec.Type> = Map.new()
+    for i in 0..ids.len() { if ids[i] is .Some(k) { found.insert(k, types[i]) } }
+    for step in p.steps {
+        if step is .Compute { items } { for (id, e) in items { found.insert(id, e.typ) } }
+    }
+    let out: Vec<exec.Type> = []
+    for k in read {
+        let typ = found.lookup(k)?
+        if !exchange_value_type(typ) { return .None }
+        out.push(typ)
+    }
+    .Some(move out)
+}
+
+priv fn preserve_types(mut wire: Vec<exec.Type>, keys: Vec<u64>, side: ExchangeInput) {
+    for i in 0..keys.len() {
+        if place_in(side.ids, keys[i]) is .Some(k) { wire[i] = side.types[k] }
+    }
+}

@@ -1,0 +1,125 @@
+/// The receiver evaluates only a closed set of bound expressions. The SQL
+/// plan stays intact for the second lane and for workers with less memory.
+namespace engine
+
+@derive(std.Json)
+priv struct ReceiverPredicate {
+    pub left: u64,
+    pub right: u64,
+    pub op: str,
+}
+
+@derive(Copy, std.Json)
+priv struct ReceiverOrder {
+    pub column: u64,
+    pub descending: bool,
+    pub first: bool,
+}
+
+@derive(std.Json)
+priv struct ReceiverSpec {
+    pub widths: Vec<u64>,
+    pub outputs: Vec<u64>,
+    pub comparisons: Vec<ReceiverPredicate>,
+    pub aggregates: Vec<str> = [],
+    pub order: Vec<ReceiverOrder> = [],
+}
+
+@derive(std.Json)
+priv struct ReceiverWriter {
+    pub attempt: str,
+    pub index: u64,
+    pub side: u64,
+    pub limit: u64,
+    pub quota: u64,
+}
+
+@derive(std.Json)
+priv struct ReceiverRequest {
+    pub buffered: bool = false,
+    pub query: str,
+    pub owner: u64,
+    pub peers: Vec<str>,
+    pub writers: Vec<ReceiverWriter>,
+    pub spec: ReceiverSpec,
+    pub top: u64,
+}
+
+priv fn receiver_side(s: ExchangeInput) -> bool {
+    s.keys == [0] && s.types.len() > 0 && s.types.all(|t: exec.Type| -> bool { t == .Int })
+}
+
+priv fn receiver_group(input: ExchangeInput, keys: Vec<u64>, aggs: Vec<exec.Agg>) -> Option<ReceiverSpec> {
+    if !receiver_side(input) || keys.len() != 1 || keys[0] != input.ids[0] { return .None }
+    let s = ReceiverSpec { widths: [input.types.len()], outputs: [0], comparisons: [], aggregates: ["key"] }
+    for a in aggs {
+        if a.distinct || a.filter.len() > 0 || a.arg.len() > 1 { return .None }
+        let op: str = match a.kind { .Count => "count", .Min => "min", .Max => "max", _ => { return .None } }
+        if a.arg.len() == 0 {
+            if op != "count" { return .None }
+            s.outputs.push(input.types.len())
+        } else {
+            let arg: view exec.Ex = a.arg[0]
+            if arg.op != .Col || arg.typ != .Int { return .None }
+            s.outputs.push(place_in(input.ids, arg.v.to_u64())?)
+        }
+        s.aggregates.push(move op)
+    }
+    .Some(move s)
+}
+
+priv fn receiver_pair(l: ExchangeInput, r: ExchangeInput, join: JoinInfo, after: Vec<exec.Ex>, out: Vec<u64>) -> Option<ReceiverSpec> {
+    if join.kind != .Inner || !receiver_side(l) || !receiver_side(r) || after.len() > 0 { return .None }
+    let s = ReceiverSpec { widths: [l.types.len(), r.types.len()], outputs: [], comparisons: [] }
+    let equal = false
+    for e in join.on {
+        if e.args.len() != 2 || !e.args.all(|x: exec.Ex| -> bool { x.op == .Col && x.typ == .Int }) { return .None }
+        let (a, b) = (e.args[0].v.to_u64(), e.args[1].v.to_u64())
+        let flip = !l.ids.contains(a)
+        let i = place_in(l.ids, if flip { b } else { a })?
+        let j = place_in(r.ids, if flip { a } else { b })?
+        if e.op == .Eq && i == 0 && j == 0 { equal = true; continue }
+        let op: str = match e.op {
+            .Eq => "eq", .NotEq => "ne", .Less => if flip { "gt" } else { "lt" },
+            .LessEq => if flip { "ge" } else { "le" }, _ => { return .None },
+        }
+        s.comparisons.push(ReceiverPredicate { left: i, right: j, op: move op })
+    }
+    if !equal || s.comparisons.len() > 64 { return .None }
+    for id in out {
+        if place_in(l.ids, id) is .Some(i) { s.outputs.push(i) }
+        else { s.outputs.push(l.ids.len() + place_in(r.ids, id)?) }
+    }
+    .Some(move s)
+}
+
+/// Validate all column indexes and operation codes before the first block.
+priv fn receiver_valid(p: ReceiverRequest) -> bool {
+    let s: view ReceiverSpec = p.spec
+    if !partition_id(p.query) || p.owner >= p.peers.len() || p.peers.len() < 2 || p.peers.len() > 32 ||
+        p.writers.len() == 0 || p.writers.len() > p.peers.len() * 2 || s.outputs.len() == 0 || s.outputs.len() > 64 ||
+        s.widths.len() == 0 || s.widths.len() > 2 || s.comparisons.len() > 64 || p.top > PARTIAL_GROUPS ||
+        (p.top == 0) != (s.order.len() == 0) || s.order.len() > 64 { return false }
+    for w in s.widths { if w == 0 || w > WORKER_COLUMNS { return false } }
+    for key in s.order { if key.column >= s.outputs.len() { return false } }
+    for i in 0..p.writers.len() {
+        let t: view ReceiverWriter = p.writers[i]
+        if !partition_id(t.attempt) || t.index != i || t.side >= s.widths.len() ||
+            (i > 0 && p.writers[i - 1].side > t.side) { return false }
+    }
+    if p.writers[0].side != 0 || p.writers[p.writers.len() - 1].side + 1 != s.widths.len() { return false }
+    if s.widths.len() == 1 {
+        if s.comparisons.len() != 0 || s.aggregates.len() != s.outputs.len() || s.aggregates[0] != "key" || s.outputs[0] != 0 { return false }
+        for i in 1..s.outputs.len() {
+            if !(s.aggregates[i] is "count" | "min" | "max") ||
+                s.outputs[i] >= s.widths[0] && !(s.outputs[i] == s.widths[0] && s.aggregates[i] == "count") { return false }
+        }
+    } else {
+        if s.aggregates.len() != 0 { return false }
+        for k in s.outputs { if k >= s.widths[0] + s.widths[1] { return false } }
+        for c in s.comparisons {
+            if c.left >= s.widths[0] || c.right >= s.widths[1] || !(c.op is "eq" | "ne" | "lt" | "le" | "gt" | "ge") { return false }
+        }
+    }
+    true
+}

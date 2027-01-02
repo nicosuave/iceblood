@@ -1,0 +1,317 @@
+/// Check the bound operator while its aliases and the physical input slots
+/// are both available. A failed proof leaves the operator to ordinary lowering.
+namespace engine
+
+@derive(Copy, Eq)
+priv enum ExchangeSource {
+    First
+    Relay
+    Graph
+}
+
+/// A final result may use a wider Arrow type than the Parquet relay supports.
+priv fn relay_schema(p: ExchangePlan) -> bool {
+    p.order is .None && p.top == 0 && p.combine is .None && p.ids.len() > 0 &&
+        p.ids.len() <= p.types.len() && p.types.len() <= WORKER_COLUMNS &&
+        !has_twice(p.ids) && p.types.all(|t: exec.Type| -> bool { exchange_value_type(t) })
+}
+
+priv fn verified_input(side: ExchangeInput, source: ExchangeSource) -> bool {
+    if side.ids.len() != side.types.len() || side.ids.len() > WORKER_COLUMNS || has_twice(side.ids) ||
+        side.keys.len() == 0 || has_twice(side.keys) || !side.types.all(|t: exec.Type| -> bool { exchange_value_type(t) }) {
+        return false
+    }
+    for k in side.keys { if k >= side.ids.len() { return false } }
+    if side.prior is .Some(_) {
+        return source == .Graph && side.producers.len() == 0 && side.positions.len() == side.ids.len() &&
+            !has_twice([side.positions[k] for k in side.keys])
+    }
+    side.positions.len() == 0 && (side.producers.len() == 0) == (source == .Relay)
+}
+
+/// A same-typed swap is invisible in the wire schema. Check each read against
+/// the binding before permutation. Sibling subgraphs can finish in either order.
+priv fn bound_graph_read(g: RemoteGraph, stage: u64, side: ExchangeInput, mut seen: Vec<bool>) -> bool {
+    for i in 0..g.reads.len() {
+        let v: view RemoteView = g.reads[i]
+        if seen[i] || v.stage != stage || v.ids.len() != side.ids.len() { continue }
+        let .Some(read) = remote_alias(v, side.ids, side.ids) else { continue }
+        if read.positions != side.positions { continue }
+        seen[i] = true
+        return true
+    }
+    false
+}
+
+/// Every non-root node has one consumer by construction. A shared query
+/// replaces that edge with N reads. Stacked aliases can name the same node,
+/// so each adds N - 1 edges, even when both sides of a join read that node.
+priv fn verified_readers(g: RemoteGraph, uses: Vec<u64>) -> bool {
+    let n = g.visible.len()
+    if n == 0 || g.stages.len() != n + 1 { return false }
+    let readers = Vec.filled<u64>(n, 0)
+    let seen = Vec.filled<bool>(g.reads.len(), false)
+    for i in 0..g.stages.len() {
+        for side in g.stages[i].inputs {
+            if !verified_input(side, .Graph) { return false }
+            let .Some(j) = side.prior else { continue }
+            if j >= i || !bound_graph_read(g, j, side, mut seen) { return false }
+            let prev: view ExchangePlan = g.stages[j]
+            if !relay_schema(prev) || g.visible[j] > prev.ids.len() { return false }
+            for k in 0..side.positions.len() {
+                let at = side.positions[k]
+                if at >= g.visible[j] || prev.types[at] != side.types[k] { return false }
+            }
+            readers[j] += 1
+        }
+    }
+    for i in 0..g.uses.len() {
+        if g.uses[i] == 0 { continue }
+        let .Some(v) = g.shared.lookup(i) else { return false }
+        if i >= uses.len() || uses[i] != g.uses[i] || v.stage >= n || readers[v.stage] < g.uses[i] ||
+            v.ids.len() != v.positions.len() || has_twice(v.ids) { return false }
+        for k in v.positions { if k >= g.visible[v.stage] { return false } }
+        readers[v.stage] -= g.uses[i] - 1
+    }
+    seen.all(|used: bool| -> bool { used }) && readers.all(|count: u64| -> bool { count == 1 })
+}
+
+/// Every pass-through output names exactly one input of the same type.
+priv fn forwarded_schema(plan: ExchangePlan) -> bool {
+    for i in 0..plan.ids.len() {
+        let found = false
+        for side in plan.inputs {
+            if place_in(side.ids, plan.ids[i]) is .Some(k) {
+                if found || side.types[k] != plan.types[i] { return false }
+                found = true
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Peer ranks and RANGE/GROUPS aggregates agree on every tie. Positional
+/// windows need a total order where tasks are replayed independently.
+priv fn verified_window(input: Plan, calls: Vec<exec.WindowCall>, plan: ExchangePlan) -> bool {
+    let visible = input.outputs()
+    let side: view ExchangeInput = plan.inputs[0]
+    if plan.kind != "window" || plan.tail.len() != 0 || plan.check_keys.len() != side.keys.len() ||
+        partitioned_by(calls) != [side.ids[k] for k in side.keys] { return false }
+    for i in 0..visible.len() {
+        let .Some(k) = place_in(side.ids, visible[i]) else { return false }
+        if plan.types[i] != side.types[k] || plan.items[i] != "l.c$k AS c$i" { return false }
+    }
+    for i in 0..side.keys.len() {
+        let k = plan.check_keys[i]
+        if k >= visible.len() || visible[k] != side.ids[side.keys[i]] { return false }
+    }
+    let names = exchange_names(side, "l")
+    for i in 0..calls.len() {
+        let c: view exec.WindowCall = calls[i]
+        let .Some((expr, wire)) = exchange_call(c, names) else { return false }
+        let pos = visible.len() + i
+        if plan.items[pos] != "$expr AS c$pos" { return false }
+        if c.args.len() == 1 {
+            let .Some(k) = place_in(side.ids, c.args[0]) else { return false }
+            if c.kind is .Aggregate(kind) {
+                if exchange_aggregate_type(kind, side.types[k]) != .Some(plan.types[pos]) { return false }
+            } else if plan.types[pos] != side.types[k] { return false }
+        } else if plan.types[pos] != wire { return false }
+        for id in c.reads() { if !visible.contains(id) { return false } }
+        if c.order.len() == 0 && !is_whole_total(c) { return false }
+    }
+    true
+}
+
+priv fn verified_group(input: Plan, agg: AggInfo, plan: ExchangePlan) -> bool {
+    let side: view ExchangeInput = plan.inputs[0]
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || side.keys.len() != agg.keys.len() || plan.check_keys.len() != agg.keys.len() { return false }
+    let visible = input.outputs()
+    for i in 0..side.keys.len() {
+        let k = side.keys[i]
+        let (id, e) = agg.keys[i]
+        if plan.check_keys[i] != i || plan.types[i] != side.types[k] || e.typ != side.types[k] ||
+            !e.within(visible) { return false }
+        // Scan producers compute the bound grouping expressions. A relay
+        // can only address an existing column, possibly under an alias.
+        if side.producers.len() > 0 && side.ids[k] == id { continue }
+        if e.op != .Col || side.ids[k] != e.v.to_u64() { return false }
+    }
+    let keys = [side.ids[k] for k in side.keys]
+    plan.tail == "GROUP BY ${std.text.join(["${i + 1}" for i in 0..keys.len()], ", ")}" &&
+        verified_group_items(agg, visible, keys, side, "l", plan.items, plan.types)
+}
+
+priv fn verified_set(p: Plan, plan: ExchangePlan, distinct: bool = false) -> bool {
+    let .Set { ids, left_ids, right_ids, left, right, kind } = p else { return false }
+    if plan.inputs.len() != 2 || plan.ids.len() != ids.len() || plan.check_keys.len() != ids.len() ||
+        left_ids.len() != ids.len() || right_ids.len() != ids.len() { return false }
+    if !covers_outputs(plan.inputs[0], left) || !covers_outputs(plan.inputs[1], right) { return false }
+    let op: str = match kind {
+        .UnionAll => if distinct { "UNION" } else { "UNION ALL" },
+        .Except => "EXCEPT", .ExceptAll => "EXCEPT ALL", .Intersect => "INTERSECT", .IntersectAll => "INTERSECT ALL",
+    }
+    if op != plan.tail { return false }
+    for side in plan.inputs {
+        if side.keys.len() != ids.len() { return false }
+        for i in 0..ids.len() {
+            if side.keys[i] != i || plan.check_keys[i] != i || side.types[i] != plan.types[i] || plan.items[i] != "c$i" { return false }
+        }
+    }
+    for i in 0..ids.len() {
+        if plan.inputs[0].ids[i] != left_ids[i] || plan.inputs[1].ids[i] != right_ids[i] { return false }
+    }
+    true
+}
+
+/// Trace a grouped key through each projection. A dropped column cannot
+/// become visible again just because its slot is still in the join result.
+priv fn routing_origin(p: Plan, id: u64, typ: exec.Type) -> Option<u64> {
+    if p is .Project { input, items } {
+        for (out, e) in items {
+            if out != id { continue }
+            if e.op != .Col || e.typ != typ { return .None }
+            return routing_origin(input, e.v.to_u64(), typ)
+        }
+        return .None
+    }
+    if !p.outputs().contains(id) { return .None }
+    .Some(id)
+}
+
+priv fn routing_equality(p: Plan, kind: JoinType, l: u64, r: u64, typ: exec.Type) -> bool {
+    match p {
+        .Project { input, .. } => routing_equality(input, kind, l, r, typ),
+        .Join { join, .. } => join.kind == kind && routes_match(join.on, l, r, typ),
+        .Region { inner } => {
+            if inner.hung.len() == 0 { return kind == .Inner && routes_match(inner.all, l, r, typ) }
+            let join: view JoinInfo = inner.hung[0].join
+            inner.hung.len() == 1 && join.kind == kind && routes_match(join.on, l, r, typ)
+        }
+        _ => false,
+    }
+}
+
+priv fn routes_match(on: Vec<exec.Ex>, l: u64, r: u64, typ: exec.Type) -> bool {
+    for e in on {
+        if !(e.op is .Eq | .Same) || e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Col ||
+            e.args[0].typ != typ || e.args[1].typ != typ { continue }
+        let (a, b) = (e.args[0].v.to_u64(), e.args[1].v.to_u64())
+        if (a == l && b == r) || (a == r && b == l) { return true }
+    }
+    false
+}
+
+/// Only the partitioned pair establishes ownership. Broadcast dimensions
+/// supply neither routing keys nor evidence that a group is complete.
+priv fn verified_join(p: Plan, plan: ExchangePlan, source: ExchangeSource) -> bool {
+    if plan.inputs.len() < 2 || plan.join == .Mark || source == .Relay ||
+        (source == .Graph && (plan.inputs.len() != 2 || plan.null_aware)) ||
+        (plan.inputs.len() > 2 && plan.join != .Inner) { return false }
+    let left: view ExchangeInput = plan.inputs[0]
+    let right: view ExchangeInput = plan.inputs[1]
+    if left.keys.len() != right.keys.len() || left.keys.len() != plan.check_keys.len() { return false }
+    for i in 0..left.keys.len() {
+        let (a, b) = (left.keys[i], right.keys[i])
+        let (l, r) = (left.ids[a], right.ids[b])
+        let k = plan.check_keys[i]
+        let typ = left.types[a]
+        if l == r || typ != right.types[b] || typ != plan.types[k] { return false }
+        if p is .Aggregate { input, agg } {
+            if plan.join == .Full || plan.by != agg.keys.len() || k >= plan.by ||
+                !routing_equality(input, plan.join, l, r, typ) { return false }
+            let e: view exec.Ex = agg.keys[k].1
+            if e.op != .Col || e.typ != typ { return false }
+            let .Some(id) = routing_origin(input, e.v.to_u64(), typ) else { return false }
+            if id != l && !(plan.join == .Inner && id == r) { return false }
+        } else {
+            if !routing_equality(p, plan.join, l, r, typ) { return false }
+            if plan.join == .Full {
+                if k != plan.ids.len() + i { return false }
+            } else if k >= plan.ids.len() || (plan.ids[k] != l && !(plan.join == .Inner && plan.ids[k] == r)) { return false }
+        }
+    }
+    true
+}
+
+/// The stage must produce complete rows. Only terminal ranking, applied
+/// later by chain_top, can truncate them. Range order cannot cross a hash
+/// exchange. Hidden counts and coalesced keys have exact, disjoint layouts.
+priv fn verified_exchange_stage(p: Plan, plan: ExchangePlan, source: ExchangeSource) -> bool {
+    let draws = Draws {}
+    if (plan.graph && source != .Graph) || visit_own(p, mut draws) || plan.inputs.len() == 0 || plan.combine is .Some(_) || plan.means.len() != 0 || plan.reuse ||
+        plan.order is .Some(_) || plan.top != 0 || plan.ranking.len() != 0 || plan.types.len() > 64 ||
+        plan.ids.len() > plan.types.len() || has_twice(plan.ids) || has_twice(plan.check_keys) { return false }
+    for side in plan.inputs { if !verified_input(side, source) { return false } }
+    for k in plan.check_keys { if k >= plan.types.len() { return false } }
+    let out = p.outputs()
+    let reduced = plan.reduction.len() > 0
+    let join = plan.kind is "join" | "joined_group"
+    if join && !reduced {
+        if plan.ids.len() < out.len() || !forwarded_schema(plan) { return false }
+        for i in 0..out.len() { if plan.ids[i] != out[i] { return false } }
+        for i in out.len()..plan.ids.len() { if !plan.check_keys.contains(i) { return false } }
+    } else if plan.ids != out { return false }
+    let group = plan.kind == "group" || reduced
+    let hidden: u64 = if group { 1 } else if join && plan.join == .Full { plan.check_keys.len() } else { 0 }
+    if plan.types.len() != plan.ids.len() + hidden || (group && plan.types[plan.ids.len()] != .Int) { return false }
+    if reduced {
+        if !join || !(p is .Aggregate { .. }) || plan.reduction.len() != plan.types.len() { return false }
+    } else if plan.kind != "scan" && plan.items.len() != plan.types.len() { return false }
+    if join && reduced != (p is .Aggregate { .. }) { return false }
+    if !reduced && (plan.by != 0 || counted_join(plan) || plan.kind == "joined_group") { return false }
+    if !join && (plan.join != .Inner || plan.null_aware) { return false }
+    if plan.kind == "scan" && !(p is .Scan { .. }) { return false }
+    if join { return verified_join(p, plan, source) && verified_join_schema(p, plan) }
+    if plan.kind == "set" {
+        if p is .Aggregate { input, agg } {
+            let .Set { kind: .UnionAll, ids, .. } = input else { return false }
+            if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() > 0 ||
+                agg.keys.len() != ids.len() || !verified_set(input, plan, true) { return false }
+            for i in 0..ids.len() {
+                let e: view exec.Ex = agg.keys[i].1
+                if e.op != .Col || e.v.to_u64() != ids[i] || e.typ != plan.types[i] { return false }
+            }
+            return true
+        }
+        return verified_set(p, plan)
+    }
+    plan.inputs.len() == 1 && verified_unary(p, plan, source, out)
+}
+
+priv fn verified_unary(p: Plan, plan: ExchangePlan, source: ExchangeSource, out: Vec<u64>) -> bool {
+    match p {
+        .Aggregate { input, agg } => plan.kind == "group" && verified_group(input, agg, plan),
+        .Window { input, calls } => verified_window(input, calls, plan),
+        .Scan { table, .. } => plan.kind == "scan" && source == .Graph && plan.check_keys.len() == 0 &&
+            plan.items.len() == 0 && plan.tail.len() == 0 && plan.inputs[0].prior is .None &&
+            plan.inputs[0].table == table && plan.inputs[0].ids == out && plan.inputs[0].types == plan.types,
+        .Project { input, items } => {
+            let ids = input.outputs()
+            let names = exchange_names(plan.inputs[0], "l")
+            for i in 0..items.len() {
+                let e: view exec.Ex = items[i].1
+                let .Some(term) = projected_value(e, names) else { return false }
+                if plan.items[i] != "$term AS c$i" || e.typ != plan.types[i] || !e.within(ids) || !wire_expression(e, plan.inputs[0], true) { return false }
+            }
+            plan.kind == "project" && plan.tail.len() == 0 && plan.check_keys.len() == 0 && covers_outputs(plan.inputs[0], input)
+        }
+        .Filter { all, .. } => {
+            let names = exchange_names(plan.inputs[0], "l")
+            let terms: Vec<str> = []
+            for e in all {
+                if !e.within(out) || !wire_expression(e, plan.inputs[0]) { return false }
+                let .Some(term) = partial_predicate(e, names) else { return false }
+                terms.push(move term)
+            }
+            for i in 0..out.len() {
+                let .Some(col) = names.lookup(out[i]) else { return false }
+                if plan.items[i] != "$col AS c$i" { return false }
+            }
+            plan.kind == "filter" && plan.check_keys.len() == 0 && forwarded_schema(plan) &&
+                covers_outputs(plan.inputs[0], p) && plan.tail == "WHERE ${std.text.join(terms, " AND ")}"
+        }
+        _ => false,
+    }
+}

@@ -1,0 +1,197 @@
+namespace engine
+
+test "the broadcast charge includes the hash table and saturates on large inputs" {
+    assert broadcast_charge(10, 100) == 580
+    assert broadcast_charge(std.u64.MAX, 1) == std.u64.MAX
+    assert broadcast_charge(1, std.u64.MAX) == std.u64.MAX
+    let routes: Vec<Vec<Destination>> = [
+        [Destination {}, Destination { rows: 12, files: ["/a"] }],
+        [Destination {}, Destination { rows: 17, files: ["/b", "/c"] }],
+    ]
+    let all = combined_input(routes, 1)
+    assert all.rows == 29 && all.files == ["/a", "/b", "/c"]
+    assert combined_input(routes, 0).rows == 0
+}
+
+test "decimal bounds are exact and an owner sum can use 38 digits" {
+    let t = exec.Type.Decimal { precision: 3, scale: 2 }
+    assert bound_literal(t, -5) == .Some("CAST('-0.05' AS DECIMAL(3,2))")
+    assert bound_literal(t, 1000) is .None
+    assert bound_literal(t, std.i64.MIN) is .None
+    assert !exchange_value_type(.Decimal { precision: 19, scale: 4 })
+    assert exchange_aggregate_type(.Sum, t) == .Some(.Decimal { precision: 38, scale: 2 })
+    assert exchange_aggregate_type(.Avg, t) == .Some(.Double)
+    assert exchange_aggregate_type(.Sum, .Date) is .None
+}
+
+test "multiset operations route the whole tuple and bound each destination separately" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let a = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+        let b = Plan.Scan { table: 1, ids: [3, 4], fields: [0, 1], filter: [], extra: [] }
+        let full = Destination { files: ["/left.parquet"], rows: 17 }
+        let few = Destination { files: ["/right.parquet"], rows: 5 }
+        let routes: Vec<Vec<Destination>> = [[full.clone(), few.clone()], [full.clone(), Destination {}], [Destination {}, few.clone()]]
+        for kind in [exec.SetKind.Intersect, .IntersectAll, .Except, .ExceptAll, .UnionAll] {
+            let p = Plan.Set { kind: kind, left: a.clone(), right: b.clone(), left_ids: [0, 1], right_ids: [4, 3], ids: [6, 7] }
+            let by: Vec<(u64, exec.Ex)> = []
+            if kind == .UnionAll {
+                assert exchange_set(r, p, 2) is .None
+                by = [(8, exec.Ex.col(6, .Int)), (9, exec.Ex.col(7, .Int))]
+            }
+            let .Some(plan) = exchange_set(r, p, 2, by) else { assert false; return }
+            assert plan.inputs[1].ids == [4, 3] && plan.check_keys == [0, 1]
+            let tasks = owner_tasks(plan, routes)?
+            let limits: Vec<u64> = [t.max_rows for t in tasks]
+            if kind == .UnionAll { assert limits == [22, 17, 5] && plan.ids == [8, 9] }
+            else if kind is .Intersect | .IntersectAll { assert limits == [5] }
+            else { assert limits == [17, 17] }
+            for task in tasks { let _ = sql.parse(task.sql)? }
+        }
+    }
+}
+
+test "only an absolute literal directory and a finite positive spill budget enable the exchange" {
+    let .Some(w) = WorkerPool.new(["https://a", "https://b"], "") else { assert false; return }
+    for dir in ["", "/", "relative", "//remote", "/tmp/with*/more", "/tmp/[abc]", "/tmp/escape\\*", "/tmp/zero\0"] {
+        assert !w.exchange(dir, 100)
+    }
+    assert !w.exchange("/tmp", 0)
+    assert !w.exchange("/tmp", std.u64.MAX)
+    assert w.exchange("/trusted/worker's directory", 1)
+    assert w.exchange_bytes == 1_048_576
+}
+
+test "only complete key ownership allows mixed distinct and non-distinct aggregation" {
+    let arg: Vec<exec.Ex> = [exec.Ex.col(2, .Int)]
+    let aggs: Vec<exec.Agg> = [
+        exec.Agg { id: 3, kind: .Count, arg: [], filter: [exec.Ex.call1(.IsNull, .Bool, arg[0].clone())] },
+        exec.Agg { id: 4, kind: .Count, arg: arg.clone(), distinct: true },
+        exec.Agg { id: 5, kind: .Avg, arg: arg.clone() },
+        exec.Agg { id: 6, kind: .Sum, arg: arg.clone(), distinct: true },
+    ]
+    let names: Map<u64, str> = Map.new()
+    names.insert(0, "l.c0")
+    names.insert(2, "l.c1")
+    assert partial_items([0], aggs, names) is .None
+    let .Some((items, ids, wire)) = partial_items([0], aggs, names, true) else { assert false; return }
+    assert ids == [0, 3, 4, 5, 6] && wire == [exec.Type.Int, exec.Type.Int, exec.Type.Int, exec.Type.Double, exec.Type.Whole(.I128)]
+    assert items == ["l.c0 AS c0", "count(*) FILTER (WHERE (l.c1 IS NULL)) AS c1", "count(DISTINCT l.c1) AS c2", "avg(l.c1) AS c3", "sum(DISTINCT l.c1) AS c4"]
+    let _ = sql.parse("SELECT ${std.text.join(items, ", ")} FROM t AS l GROUP BY 1")?
+}
+
+test "an empty destination differs from an absent producer or an incomplete attempt" {
+    let task = ExchangeTask { sql: "", worker: 0, input: .Some(0), types: [.Int], max_rows: 0 }
+    let map = exchange_buckets(2)
+    assert (try destinations([task.clone()], [], 2, 1, map)) is .Err(_)
+    let s = exchange_spill("/attempt", [0], 1, 2, 256)?
+    assert (try destinations([task.clone()], [ExchangeReply { spill: .Some(s.clone()) }], 2, 1, map)) is .Err(_)
+    provide { std.sys.SystemFs } { finish_spill(mut s)? }
+    let reply = ExchangeReply { spill: .Some(s.clone()) }
+    assert (try destinations([task.clone()], [reply.clone()], 2, 1, exchange_buckets(3))) is .Err(_)
+    let routes = destinations([task.clone()], [reply.clone()], 2, 1, map)?
+    assert routes.len() == 2 && routes[0][0].rows == 0 && routes[1][0].files.len() == 0
+    reply.rows = 1
+    assert (try destinations([task], [reply], 2, 1, map)) is .Err(_)
+}
+
+test "partition paths are quoted and hive discovery cannot replace payload columns" {
+    let d = Destination { files: ["/work/c0=99/o'ne.parquet"], rows: 1 }
+    let from = partition_source(d, "l", [.Int])
+    assert from == "read_parquet(['/work/c0=99/o''ne.parquet'], hive_partitioning=false) AS l"
+    let _ = sql.parse("SELECT l.c0 FROM $from")?
+}
+
+test "an owner cannot report someone else's key or more contributing rows than it got" {
+    provide { std.sys.SystemFs } {
+        let task = ExchangeTask { sql: "", worker: 0, types: [.Int, .Int], max_rows: 3 }
+        let plan = ExchangePlan { inputs: [], items: [], tail: "", ids: [5], types: task.types.clone(), kind: "group", check_keys: [0] }
+        let batch = exec.Rows.of(1, [exec.Col { typ: .Int, vals: [10] }, exec.Col { typ: .Int, vals: [4] }])
+        let cx = exec.Context.new(1)
+        let reply = ExchangeReply {}
+        assert (try accept_exchange(mut reply, batch.clone(), task, plan, Vec.filled<u64>(256, 1), cx)) is .Err(.Query { what: "distributed exchange key reached the wrong owner", .. })
+        reply = ExchangeReply {}
+        assert (try accept_exchange(mut reply, move batch, task, plan, Vec.filled<u64>(256, 0), cx)) is .Err(.Query { what: "invalid distributed group count", .. })
+    }
+}
+
+test "a scalar distinct route requires one shared argument and keeps the distinct average's denominator" {
+    let a = exec.Agg { id: 4, kind: .Avg, arg: [exec.Ex.col(2, .Int)], distinct: true }
+    let n = exec.Agg { id: 5, kind: .Count, arg: [exec.Ex.col(1, .Int)] }
+    assert distinct_route([a.clone(), n.clone()]) == .Some(2)
+    let end = exec.Finish.Aggregate { keys: [], aggs: [a.clone(), n.clone()], sets: [], grouping: [] }
+    let .Some((.Aggregate { aggs, .. }, counts)) = average_parts(end, 12, true) else { assert false; return }
+    assert counts == [(4, 12)] && aggs.len() == 3
+    assert aggs[0].distinct && aggs[1].distinct && !aggs[2].distinct
+    n.distinct = true
+    assert distinct_route([a, n]) is .None
+}
+
+test "an empty build preserves probe rows only for the appropriate join types" {
+    provide { std.tasks.PoolTasks } {
+        let a = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+        let b = Plan.Scan { table: 1, ids: [3], fields: [0], filter: [], extra: [] }
+        let join = JoinInfo { kind: .Anti, on: [level(0, 3, .Int)] }
+        let r = exchange_runner()
+        let left = Destination { files: ["/left.parquet"], rows: 17 }
+        let right = Destination {}
+        let routes: Vec<Vec<Destination>> = [[left.clone(), right.clone()]]
+        for kind in [JoinType.Inner, JoinType.Semi, JoinType.Left, JoinType.Anti, JoinType.Full] {
+            join.kind = kind
+            let .Some(p) = exchange_pair(r, a, b, join, [0, 1], 2) else { assert false; return }
+            let tasks = owner_tasks(p, routes)?
+            if kind is .Inner | .Semi { assert tasks.len() == 0; continue }
+            assert tasks.len() == 1 && tasks[0].max_rows == 17
+            assert tasks[0].sql.contains("CAST(NULL AS BIGINT) AS c0 WHERE false")
+            let _ = sql.parse(tasks[0].sql)?
+            assert owner_tasks(p, [[right.clone(), left.clone()]])?.len() == (if kind == .Full { 1 } else { 0 })
+        }
+        join.kind = .Anti
+        join.null_aware = true
+        let .Some(anti) = exchange_pair(r, a, b, join, [0], 2) else { assert false; return }
+        assert owner_tasks(anti, routes, true)?.len() == 0
+        let empty = owner_tasks(anti, routes)?
+        assert empty.len() == 1 && !empty[0].sql.contains("l.c0 IS NOT NULL")
+        routes.push([right.clone(), left.clone()])
+        let nonempty = owner_tasks(anti, routes)?
+        assert nonempty.len() == 1 && nonempty[0].sql.ends_with(" WHERE l.c0 IS NOT NULL")
+        join.on.push(level(1, 3, .Int))
+        assert exchange_pair(r, a, b, join, [0], 2) is .None
+    }
+}
+
+test "an unpublished owner's retry gets its temporary file budget back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cx = exec.Context.new(1)
+        cx.limit_memory(1_048_576, tmp.path())
+        cx.make_dir()?
+        defer cx.close()
+        let rows = exec.Rows.of(4, [exec.Col { typ: .Int, vals: [0, 93, -178, 3333] }])
+        let chunks: Vec<exec.Chunk> = []
+        cx.spill_batch(rows, mut chunks)?
+        let (bytes, _) = cx.spilled()
+        assert bytes > 0 && chunks.len() == 1
+        cx.limit_files(bytes)
+        assert std.sys.Fs.list(cx.temporary())?.len() == 1
+        cx.discard_batch(move chunks)?
+        assert std.sys.Fs.list(cx.temporary())?.len() == 0
+        let retry: Vec<exec.Chunk> = []
+        cx.spill_batch(rows, mut retry)?
+        assert (try cx.spill_batch(rows, mut retry)) is .Err(.Disk { .. })
+    }
+}
+
+test "more requests than cores wait at the same time, and answers keep their order" {
+    provide { std.tasks.PoolTasks } {
+        let many: u64 = 4 * std.tasks.Tasks.width() + 3
+        let (arrived, all) = (std.sync.Atomic.new(0u64), std.sync.WaitFlag.new())
+        // Each waits until the last has come, which it doesn't if they take turns.
+        let got = all_at_once<(u64, bool)>([i for i in 0..many], |i: u64| -> (u64, bool) {
+            if arrived.fetch_add(1, .AcqRel) + 1 == many { all.notify_all(); return (i * 2, true) }
+            (i * 2, all.wait_timeout(20_000_000_000))
+        })
+        assert got == [(i * 2, true) for i in 0..many]
+    }
+}

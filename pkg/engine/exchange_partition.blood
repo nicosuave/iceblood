@@ -1,0 +1,205 @@
+/// Worker-side materialization. The worker chooses the root and the query protocol
+/// supplies the attempt ID.
+namespace engine
+
+pub const EXCHANGE_MARKER: str = "ICEBLOOD_EXCHANGE_V1 "
+
+@derive(std.Json)
+priv struct PartitionRequest {
+    pub query: str,
+    pub index: u64,
+    pub owners: u64,
+    pub quota: u64,
+    pub max_rows: u64,
+    pub keys: Vec<u64>,
+    pub types: Vec<str>,
+    pub bounds: Vec<i64>,
+    pub prefix: Vec<u8>,
+    pub descending: bool,
+    pub nulls_first: bool,
+    pub statement: str,
+    @std.Json(omit_empty: true) pub operators: Option<OperatorFragment> = .None,
+    @std.Json(omit_empty: true) pub fragment: Option<ScanFragment> = .None,
+    @std.Json(omit_empty: true) pub route: Option<ExchangeRoute> = .None,
+    @std.Json(omit_empty: true) pub retain: Option<u64> = .None,
+    pub partial_groups: bool = false,
+    pub collect_domain: bool = false,
+    pub keep: bool = false,
+    @std.Json(omit_empty: true) pub relay: Option<RelayCheck> = .None,
+}
+
+priv fn partition_request(w: WorkerPool, root: str, index: u64, task: ExchangeTask, s: ExchangeSpill, plan: ExchangePlan) -> str fails { exec.Error } {
+    let query = std.text.strip_prefix(root, "${w.exchange_dir}/iceblood-exchange-") catch { _ => fail wrong("invalid exchange root") }
+    let request = PartitionRequest {
+        keep: task.keep,
+        partial_groups: task.partial_groups, collect_domain: task.collect_domain, query: move query, index: index, owners: w.urls.len(), quota: task.quota, max_rows: task.max_rows,
+        keys: s.keys.clone(), types: [t.name() for t in task.types], statement: task.sql.clone(), relay: task.relay.clone(),
+        bounds: [], prefix: [], descending: false, nulls_first: false,
+    }
+    request.route = s.route.clone()
+    if s.retained is .Some(_) { request.retain = .Some(RETAIN_VERSION) }
+    if s.order is .Some(order) {
+        request.bounds = order.bounds.clone()
+        request.prefix = order.prefix.clone()
+        request.descending = order.keys[0].descending
+        request.nulls_first = order.keys[0].nulls_first
+    }
+    if w.typed_fragments && task.relay is .None {
+        let .Some(side) = task.input else { fail wrong("missing bound scan fragment") }
+        bind_fragment(mut request, plan.inputs[side])?
+        if w.native_fragments { select_operators(mut request, plan.inputs[side], task) }
+    }
+    "$EXCHANGE_MARKER${std.json.encode(request)}"
+}
+
+pub fn partition_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for b in std.bytes.of_str(id) {
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+/// Both modes require an exclusive attempt under an existing query directory.
+pub fn execute_partition(root: str, id: str, text: str, mut l: Lake, pool: objstore.Pool, most: Limits) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let body = std.text.strip_prefix(text, EXCHANGE_MARKER) catch { _ => fail said("invalid partition request") }
+    // Only the receipt is an HTTP result. Intermediate rows are charged
+    // to the partition's row and byte quotas in every execution mode.
+    let task_limits = Limits { max_result: 0, ..most.clone() }
+    let p = std.json.decode<PartitionRequest>(body) catch { _ => fail said("invalid partition request") }
+    decode_fragment(mut p)?
+    if !root.starts_with("/") || !partition_id(id) || !partition_id(p.query) || p.owners < 2 || p.owners > 32 ||
+        p.types.len() == 0 || p.types.len() > WORKER_COLUMNS || p.keys.len() == 0 || p.keys.len() > p.types.len() ||
+        (p.bounds.len() > 0 && p.bounds.len() != p.owners - 1) || p.prefix.len() > 4096 ||
+        (p.operators is .None && (!p.statement.starts_with("SELECT ") || p.statement.len() > WORKER_STATEMENT || may_change(p.statement))) {
+        fail said("invalid distributed partition plan")
+    }
+    if p.partial_groups && (p.collect_domain || p.retain is .Some(_) ||
+        p.relay is .Some(_) || p.bounds.len() != 0 || p.keys != [0] || p.types.len() < 2 ||
+        !p.types.all(|t: str| -> bool { t == "BIGINT" })) { fail said("invalid partial group request") }
+    let width = relay_width(p)?
+    for k in p.keys { if k >= width { fail said("invalid distributed partition key") } }
+    if p.route is .Some(way) {
+        if way.at >= width || (way.starts.len() != 0 && way.starts.len() != p.owners - 1) || p.bounds.len() > 0 || p.retain is .Some(_) ||
+            (way.starts.len() > 0 && p.types[way.at] != "BIGINT") { fail said("invalid distributed partition route") }
+    }
+    if p.retain is .Some(_) { return retain_partition(root, p, id, width, mut l, pool, task_limits)? }
+    let dir: str = "$root/iceblood-exchange-${p.query}/p${p.index}-$id/runs"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail said("cannot claim distributed exchange attempt: $e") }
+    let keeps = p.keep && p.relay is .None && !p.partial_groups && !p.collect_domain && p.operators is .None
+    if keeps && find_kept(mut l, p.statement) {
+        let s = partition_layout(p, dir, width, l.sent[l.sent.len() - 1].types.clone())?
+        let decoded = write_kept(l, mut s, p.max_rows, pool)?
+        return partition_receipt(s, decoded)
+    }
+    if can_pour(p, pool) && execute_poured(p, dir, width, mut l, pool, task_limits)? is .Some(done) { return done }
+    let a = execute_task(p.statement, [], mut l, pool, task_limits, .None, p.operators)?
+    defer a.close()
+    if keeps && kept_rows(mut l, p.statement, mut a, task_limits.memory)? {
+        let s = partition_layout(p, dir, width, a.types)?
+        let decoded = write_kept(l, mut s, p.max_rows, pool)?
+        return partition_receipt(s, decoded)
+    }
+    let s = partition_layout(p, dir, width, a.types)?
+    let decoded = write_exchange_answer(mut a, mut s, p.max_rows, pool, p.relay)?
+    partition_receipt(s, decoded)
+}
+
+priv fn partition_layout(p: PartitionRequest, dir: str, width: u64, types: Vec<exec.Type>) -> ExchangeSpill fails { Error } {
+    if types.len() != p.types.len() { fail said("unexpected distributed partition width") }
+    for i in 0..types.len() {
+        if types[i].name() != p.types[i] { fail said("unexpected distributed partition type for c$i") }
+    }
+    let visible: Vec<exec.Type> = [types[i] for i in 0..width]
+    let s = exchange_spill(dir, p.keys, width, p.owners, p.quota, visible) catch { e => fail located("", e) }
+    s.route = p.route.clone()
+    if p.partial_groups { s.original_rows = Vec.filled<u64>(p.owners, 0) }
+    if p.collect_domain {
+        if visible[p.keys[0]] != .Int || p.relay is .Some(_) {
+            fail said("invalid exchange domain input")
+        }
+        s.domain = .Some(JoinDomain {})
+    }
+    if p.bounds.len() > 0 {
+        let key = exec.SortKey { id: p.keys[0], descending: p.descending, nulls_first: p.nulls_first }
+        s.order = .Some(ExchangeOrder { bounds: p.bounds.clone(), prefix: p.prefix.clone(), keys: [key] })
+    }
+    move s
+}
+
+priv fn partition_receipt(s: ExchangeSpill, decoded: u64) -> Answer {
+    let rows: Vec<Vec<i64>> = []
+    for d in 0..s.rows.len() {
+        let row: Vec<i64> = [d.to_i64(), s.rows[d].to_i64(), s.paths[d].len().to_i64(), s.bytes.to_i64(), if s.null_key { 1 } else { 0 }, decoded.to_i64()]
+        if s.domain is .Some(keys) {
+            row.push(keys.count.to_i64())
+            row.push(keys.low)
+            row.push(keys.high)
+        }
+        if s.retained is .Some(_) { for k in 0..4 { row.push(retained_word(s.retained_id, k)) } }
+        if s.original_rows.len() > 0 { row.push(s.original_rows[d].to_i64()) }
+        rows.push(move row)
+    }
+    exchange_receipt(rows)
+}
+
+priv fn receipt_columns(s: ExchangeSpill) -> u64 {
+    let base: u64 = 6
+    if s.original_rows.len() > 0 { base += 1 }
+    if s.domain is .Some(_) { base += 3 }
+    if s.retained is .Some(_) { base += 4 }
+    base
+}
+
+/// Checks a receipt against the files.
+priv fn accept_receipt(mut reply: ExchangeReply, batch: exec.Rows, task: ExchangeTask)
+    needs { std.sys.Fs } fails { exec.Error }
+{
+    let .Some(s) = std.mem.take(mut reply.spill) else { fail wrong("unexpected exchange receipt") }
+    let expected = receipt_columns(s)
+    if s.closed || batch.n != s.rows.len() || batch.cols.len() != expected { fail wrong("invalid exchange receipt size") }
+    let fields = if s.domain is .Some(_) { expected - 3 } else { expected }
+    for k in 0..batch.cols.len() {
+        let c: view exec.Col = batch.cols[k]
+        for d in 0..batch.n {
+            if !c.has(d) || (k <= fields && c.vals[d] < 0) { fail wrong("invalid exchange receipt value") }
+        }
+    }
+    s.dir = "${s.dir}/runs"
+    let bytes = batch.cols[3].vals[0].to_u64()
+    if bytes > task.quota || batch.cols[4].vals[0] > 1 { fail wrong("invalid exchange receipt totals") }
+    s.null_key = batch.cols[4].vals[0] == 1
+    reply.decoded = batch.cols[5].vals[0].to_u64()
+    for d in 0..batch.n {
+        for k in 3..6 {
+            if batch.cols[k].vals[d] != batch.cols[k].vals[0] { fail wrong("inconsistent exchange receipt totals") }
+        }
+        let n = batch.cols[1].vals[d].to_u64()
+        let runs = batch.cols[2].vals[d].to_u64()
+        if s.retained is .Some(owner) {
+            if d != owner && n != 0 { fail wrong("retained partition changed owner") }
+            for k in 0..4 {
+                if batch.cols[expected - 4 + k].vals[d] != retained_word(s.retained_id, k) { fail wrong("stale retained partition receipt") }
+            }
+        }
+        if batch.cols[0].vals[d].to_u64() != d || n > task.max_rows - reply.rows || runs > n || runs > 8192 || (runs == 0) != (n == 0) {
+            fail wrong("invalid exchange receipt partition")
+        }
+        if s.original_rows.len() > 0 { s.original_rows[d] = batch.cols[expected - 1].vals[d].to_u64() }
+        reply.rows += n
+        s.rows[d] = n
+        for run in 0..runs {
+            let path: str = "${s.dir}/$d-$run.parquet"
+            let st = std.sys.Fs.stat(path) catch { e => fail .Disk { what: "missing exchange run: $e" } }
+            if st.len == 0 || st.len > bytes - s.bytes { fail wrong("invalid exchange run size") }
+            s.bytes += st.len
+            s.paths[d].push(move path)
+        }
+    }
+    if s.domain is .Some(_) { s.domain = .Some(read_join_domain(batch, fields, reply.rows, s.null_key)?) }
+    if s.bytes != bytes { fail wrong("incomplete exchange receipt") }
+    finish_spill(mut s)?
+    reply.spill = .Some(move s)
+}

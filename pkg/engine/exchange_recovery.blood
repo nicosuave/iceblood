@@ -1,0 +1,66 @@
+/// Retry a task only if its worker was lost, never after a semantic or storage error.
+namespace engine
+
+/// A remote refusal forbids replay but must not hide a primary SQL error.
+priv fn exchange_failure_rank(e: exec.Error) -> u64 {
+    if e is .Scan { error: .Cancelled } { return 0 }
+    if e is .Remote { error: cause, .. } && cause.kind == .Cancelled { return 1 }
+    2
+}
+
+priv fn exchange_failure(current: Option<exec.Error>, e: exec.Error) -> Option<exec.Error> {
+    if current is .Some(first) && exchange_failure_rank(first) >= exchange_failure_rank(e) {
+        return .Some(first.clone())
+    }
+    .Some(e.clone())
+}
+
+/// Only the delivery address changes. A worker reading a shared input
+/// can recompute any partition, including an intermediate or final owner.
+priv fn movable_exchange(w: WorkerPool) -> bool { w.retry_exchange }
+
+priv fn exchange_peer(w: WorkerPool, worker: u64, retries: u64) -> u64 {
+    if movable_exchange(w) { return (worker + retries) % exchange_peers(w).len() }
+    worker
+}
+
+/// Only a connection or transport failure without a server answer qualifies.
+/// Client-side query deadlines, server refusals and SQL errors are terminal.
+priv fn unreachable_worker(w: WorkerPool, e: client.Error) -> bool {
+    retry_worker(e) || (movable_exchange(w) && e.status == 0 && e.kind == .Timeout && e.sqlstate is "08001" | "08006")
+}
+
+/// A single lost dependency must not send every task round the entire pool.
+/// At most two alternate workers, or one retry at the same pinned address.
+priv fn retry_exchange_task(w: WorkerPool, retries: u64, e: client.Error) -> bool {
+    let limit: u64 = if movable_exchange(w) { std.num.min(2, std.u64.saturating_sub(exchange_peers(w).len(), 1)) } else { 1 }
+    retries < limit && unreachable_worker(w, e)
+}
+
+/// How long a worker may say nothing at all before the coordinator asks whether it still
+/// runs the query, see [[client.QueryOptions.quiet_ns]]. A task itself has no time limit,
+/// as a query on one node has none: only a worker that is gone ends it.
+priv const WORKER_QUIET_NS: u64 = 15_000_000_000
+
+priv fn exchange_going(stop: client.Cancellation) fails { exec.Error } {
+    if stop.stopped() { fail .Scan { error: .Cancelled } }
+}
+
+/// A peer stopped by its sibling is secondary. A cancellation returned by
+/// the server is a terminal answer, even when a sibling lost its connection.
+priv fn exchange_retry(w: WorkerPool, reply: ExchangeReply, e: client.Error,
+    stop: client.Cancellation) fails { exec.Error }
+{
+    if e.status != 0 && e.kind == .Cancelled { fail .Remote { server: "distributed worker", error: e.clone() } }
+    if e.kind != .Cancelled && !unreachable_worker(w, e) { fail remote_error(e) }
+    exchange_going(stop)?
+    if e.kind == .Cancelled { fail remote_error(e) }
+    if !retry_exchange_task(w, reply.retries, e) { fail remote_error(e) }
+}
+
+/// Half to full jitter, using the lost attempt's random id. Neither wait
+/// exceeds the client's 20 ms cancellation polling interval.
+priv fn exchange_backoff(attempt: str, retries: u64) -> u64 {
+    let half: u64 = if retries == 0 { 5_000_000 } else { 10_000_000 }
+    half + std.hash.xxh64(std.bytes.of_str(attempt), retries) % half
+}

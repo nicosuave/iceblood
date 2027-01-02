@@ -1,0 +1,95 @@
+namespace engine
+
+test "distributed row groups give SQL and native workers the same surviving rows across boundaries" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d = objstore.slashed(tmp.path())
+        told_in(d, "create table t (id bigint) with ('format-version' = '2', 'write.parquet.row-group-limit' = '4', 'write.delete.mode' = 'merge-on-read')")?
+        told_in(d, "insert into t select i from range(10) r(i)")?
+        told_in(d, "delete from t where id in (3, 4, 8)")?
+        let path = "$d/t/metadata/v3.metadata.json"
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        let tables = open_tables([[path.clone()]], mut lake, pool)?
+        let s = Statement { plan: .Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] },
+            output: [0], names: ["id"], columns: [ColumnInfo { typ: .Int, name: "id" }], shared: [], params: [] }
+        let stats = read_stats(s, tables, pool)?
+        assert stats[0].deletes && stats[0].files.len() == 1 && stats[0].files[0].rows == 10
+        let r = new_runner(s, tables, move stats, exec.Context.new(1), scan.ScanOptions { workers: 1 })
+        defer r.ctx.close()
+        r.distributed = .Some(Box.new(WorkerPool { urls: ["https://a", "https://b", "https://c"], token: "", native_fragments: true }))
+        r.worker_groups = worker_groups(s, r, 3, pool)
+        let .Some(side) = exchange_side(r, s.plan, [0], 3) else { assert false; return }
+        assert side.producers.len() == 3
+        let expected: Vec<Vec<str>> = [["0", "1", "2"], ["5", "6", "7"], ["9"]]
+        for i in 0..side.producers.len() {
+            let task: view Producer = side.producers[i]
+            let .Some(op) = task.operators else { assert false; return }
+            let lo = i * 4
+            let hi = std.num.min(lo + 4, 10)
+            assert op.start == lo && op.end == hi && task.max_rows == hi - lo
+            for native in [false, true] {
+                let a = if native { execute_task("", [], mut lake, pool, Limits {}, .None, task.operators)? }
+                    else { execute(task.sql, [], mut lake, pool, Limits {})? }
+                defer a.close()
+                let rows = [a.show(j, 0) for j in 0..a.rows()]
+                rows.sort()
+                assert rows == expected[i]
+            }
+        }
+    }
+}
+
+test "distributed row groups keep one owner per group and preserve file ordinals with a warm footer" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let r = exchange_runner()
+        defer r.ctx.close()
+        let s = Statement { plan: .Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] },
+            output: [0], names: ["id"], columns: r.columns.clone(), shared: [], params: [] }
+        let first = tabular.Entry { url: "s3://bucket/a/first", ..file_of(21, 1024) }
+        let second = tabular.Entry { url: "s3://bucket/a/second", ..file_of(10, 2000) }
+        filter_footer(pool, first.url, [(0, 20)], 21)?
+        filter_footer(pool, second.url, [(1, 5), (6, 10)], 5)?
+        r.stats[0].files = [move first, move second]
+        let groups = worker_groups(s, r, 8, pool)
+        let files: view Vec<tabular.Entry> = r.stats[0].files
+        let t: view tabular.Table = r.tables[0].table
+        let .Some(b) = scan_batches(t, files, 8, [], false, groups) else { assert false; return }
+        assert b.len() == 3 && b[0].span is .None && b[0].rows == 21 && b[0].paths == [files[0].url.clone()]
+        assert b[1].span == .Some((0, 5)) && b[2].span == .Some((5, 10)) && b[1].paths == b[2].paths
+        assert scan_batches(t, [files[0].clone()], 8, [], false, groups) is .None
+        assert scan_batches(t, [files[0].clone()], 8, [], true, groups) is .Some(single) && single.len() == 1 && single[0].span is .None
+        let wrong = tabular.Entry { rows: 9, ..files[1].clone() }
+        assert scan_batches(t, [move wrong], 8, [], false, groups) is .None
+    }
+}
+
+test "distributed row groups coalesce uneven groups and never fetch a footer over budget" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = "${objstore.slashed(tmp.path())}/uneven.parquet"
+        write_sorted_int_parquet(path, [
+            [.Some(1), .Some(2)], [.Some(3), .Some(4), .Some(5), .Some(6), .Some(7), .Some(8)],
+            [.Some(9)], [.Some(10), .Some(11), .Some(12), .Some(13)],
+        ], [])?
+        let stat = std.sys.Fs.stat(path)?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let groups = WorkerGroups {}
+        pool.fs_log_start()
+        read_split_footers(mut groups, [path.clone()], [stat.len], 8, SPLIT_GROUPS, pool)
+        let reads = [(e.pos, e.bytes) for e in pool.fs_log_stop() if e.op == "READ"]
+        assert reads == [(stat.len - 8, 8)] && groups.files.len() == 0
+        read_split_footers(mut groups, [path.clone()], [stat.len], stat.len, SPLIT_GROUPS, pool)
+        let f = tabular.Entry { url: move path, groups: 4, ..file_of(13, stat.len) }
+        let .Scan { rel: .Listed { table, .. }, .. } = worker_fixture("x").source else { assert false; return }
+        let .Some(b) = scan_batches(table, [move f], 2, [], false, groups) else { assert false; return }
+        assert b.len() == 2 && b[0].span == .Some((0, 8)) && b[1].span == .Some((8, 13))
+    }
+}

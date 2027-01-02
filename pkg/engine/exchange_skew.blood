@@ -1,0 +1,297 @@
+/// Split only sealed, terminal joins. Probe-only slices own all decisions
+/// about existence and unmatched rows. An inner join can also partition the
+/// build because each pair of run occurrences belongs to exactly one tile.
+namespace engine
+
+priv fn skew_candidates(plan: ExchangePlan, routes: Vec<Vec<Destination>>) -> Vec<u64> {
+    if plan.kind != "join" || plan.inputs.len() != 2 || plan.null_aware || plan.order is .Some(_) ||
+        !(plan.join is .Inner | .Left | .Semi | .Anti) || plan.reduction.len() > 0 ||
+        routes.len() < 2 || routes.len() > 32 || plan.inputs[1].types.contains(.Text) { return [] }
+    let sizes: Vec<u64> = [s[0].rows for s in routes]
+    sizes.sort()
+    let threshold = std.u64.saturating_mul(sizes[(sizes.len() - 1) / 2], 2)
+    let hot: Vec<u64> = []
+    for i in 0..routes.len() {
+        let rows = routes[i][0].rows
+        if rows < EXCHANGE_ROWS || rows <= threshold { continue }
+        if routes[i][1].rows == 0 && (plan.join is .Inner | .Semi) { continue }
+        hot.push(i)
+    }
+    hot.sort_by(|a: u64, b: u64| -> std.Ordering { routes[b][0].rows.cmp(routes[a][0].rows) })
+    move hot
+}
+
+priv struct SkewSplit {
+    priv owners: Vec<u64>,
+    priv parts: Vec<Vec<u64>>,
+    priv peak: u64,
+    priv extra: u64,
+}
+
+/// Balance whole runs by estimated work, largest first. Each new part
+/// requires one more complete read of the opposite axis.
+priv fn skew_split(sizes: Vec<u64>, move load: Vec<u64>, hot: u64, charge: u64, budget: u64) -> Option<SkewSplit> {
+    let order: Vec<u64> = [i for i in 0..sizes.len() if sizes[i] > 0]
+    if order.len() < 2 || charge > budget { return .None }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { sizes[b].cmp(sizes[a]) })
+    let before = load[hot]
+    load[hot] = 0
+    let out = SkewSplit { owners: [hot], parts: [[]], peak: 0, extra: 0 }
+    for i in order {
+        let least = hot
+        for j in out.owners { if load[j] < load[least] { least = j } }
+        if budget - out.extra >= charge {
+            for j in 0..load.len() { if load[j] < load[least] { least = j } }
+        }
+        if !out.owners.contains(least) {
+            out.owners.push(least)
+            out.parts.push([])
+            out.extra += charge
+        }
+        let slot = place_in(out.owners, least)?
+        out.parts[slot].push(i)
+        load[least] = std.u64.saturating_add(load[least], sizes[i])
+    }
+    for rows in load { out.peak = std.num.max(out.peak, rows) }
+    if out.owners.len() < 2 || out.peak > before - before / 8 { return .None }
+    .Some(move out)
+}
+
+priv fn skew_destination(d: Destination, axis: SkewAxis, i: u64) -> Destination {
+    Destination { rows: axis.loads[i].rows, files: [d.files[k].clone() for k in axis.parts[i]] }
+}
+
+/// Keep the original join statement including all residual and post-join
+/// predicates. Validate results on helpers against the logical hash owner.
+priv fn skew_tasks(plan: ExchangePlan, route: Vec<Destination>, hot: u64, p: SkewAxis, b: SkewAxis, c: SkewChoice)
+    -> Vec<ExchangeTask> fails { exec.Error }
+{
+    if c.build > 1 && plan.join != .Inner { fail wrong("cannot split a preserved join's build") }
+    let slices: Vec<Vec<Destination>> = []
+    for i in 0..c.probe {
+        for j in 0..c.build {
+            slices.push([skew_destination(route[0], p, i), skew_destination(route[1], b, j)])
+        }
+    }
+    let tasks = owner_tasks(plan, slices)?
+    if tasks.len() != c.owners.len() { fail wrong("incomplete skew partition") }
+    for i in 0..tasks.len() {
+        tasks[i].logical_owner = .Some(hot)
+        tasks[i].worker = c.owners[i]
+    }
+    move tasks
+}
+
+/// Rehashing preserves the complete physical schema. Readers may reorder,
+/// omit or repeat columns, so charge at least the larger of the two widths.
+@derive(Copy)
+priv struct SkewInput {
+    priv columns: u64,
+    priv width: u64,
+    priv fixed: bool,
+    priv key: Option<u64> = .None,
+}
+
+priv fn skew_input(side: ExchangeInput, tables: Vec<ExchangeTable>) -> Option<SkewInput> {
+    let types: view Vec<exec.Type> = if side.prior is .Some(i) {
+        if i >= tables.len() { return .None }
+        tables[i].types
+    } else { side.types }
+    let .Ok(keys) = try physical_keys(side) else { return .None }
+    for k in keys { if k >= types.len() { return .None } }
+    let input = SkewInput { columns: types.len(), width: std.num.max(types.len(), side.types.len()), fixed: !types.contains(.Text) }
+    if keys.len() == 1 && types[keys[0]] == .Int { input.key = .Some(keys[0]) }
+    .Some(move input)
+}
+
+priv fn skew_measures(join: JoinType, route: Vec<Destination>, left: SkewInput, right: SkewInput, mut sample: SkewSample)
+    -> Option<(Vec<SkewRun>, Vec<SkewRun>)> needs { std.sys.Fs }
+{
+    // Only a fixed-width probe can be replicated. Restrict pair estimates
+    // to one BIGINT equality. All other shapes keep the entire build.
+    if join == .Inner && route[1].files.len() > 1 && left.fixed && left.key is .Some(_) && right.key is .Some(_) {
+        sample.keys = Vec.filled<Option<i64>>(64, .None)
+    }
+    let build = skew_runs(route[1], right, true, mut sample)?
+    let probe = skew_runs(route[0], left, false, mut sample)?
+    .Some((move probe, move build))
+}
+
+/// The barrier has already validated all producer receipts. Only replace its
+/// original tasks after finding a complete, cheaper assignment.
+priv fn split_skew(plan: ExchangePlan, routes: Vec<Vec<Destination>>, producers: Vec<ExchangeTask>,
+    made: Vec<ExchangeReply>, room: u64, mut owners: Vec<ExchangeTask>, mut trace: Vec<str>) needs { std.sys.Fs } fails { exec.Error }
+{
+    let hot = skew_candidates(plan, routes)
+    if hot.len() == 0 { return }
+    if producers.len() != made.len() { fail wrong("missing skew partition") }
+    for reply in made {
+        let .Some(s) = reply.spill else { fail wrong("missing skew partition") }
+        if !s.closed || s.failed { return }
+    }
+    split_sealed_skew(plan, routes, hot, [], room, mut owners, mut trace)?
+}
+
+/// remote_routes has joined and validated every scan and rehash. Keep the
+/// routed inventory intact for retention until all terminal tiles finish.
+priv fn remote_terminal_owners(w: WorkerPool, run: RemoteRun, plan: ExchangePlan, routes: Vec<Vec<Destination>>,
+    room: u64, mut trace: Vec<str>) -> Vec<ExchangeTask> needs { std.sys.Fs } fails { exec.Error }
+{
+    let owners = owner_tasks(plan, routes)?
+    if w.skew && w.worker_writes {
+        let hot = skew_candidates(plan, routes)
+        split_sealed_skew(plan, routes, hot, run.tables, room, mut owners, mut trace)?
+    }
+    move owners
+}
+
+priv struct SkewTarget {
+    priv owner: u64,
+    priv probe: Vec<SkewRun>,
+    priv build: Vec<SkewRun>,
+    priv before: u64,
+    priv pairs: u64,
+    priv minimum: u64,
+    priv sampled: u64,
+    priv sampling: u64,
+}
+
+/// The file and sample limits cover the entire barrier. Reset the key slots
+/// between destinations while carrying forward the bytes and rows read.
+priv fn skew_targets(plan: ExchangePlan, routes: Vec<Vec<Destination>>, hot: Vec<u64>, left: SkewInput, right: SkewInput,
+    room: u64, mut loads: Vec<SkewOwner>, mut sample: SkewSample, mut trace: Vec<str>) -> Vec<SkewTarget> needs { std.sys.Fs }
+{
+    let targets: Vec<SkewTarget> = []
+    let remaining = std.num.min(1024, room / 2048)
+    for i in hot {
+        let route: view Vec<Destination> = routes[i]
+        let files = route[0].files.len() + route[1].files.len()
+        // Without measurements the original task can run, but the worker
+        // cannot safely accept a second build.
+        loads[i].resident = std.u64.MAX
+        if files > remaining {
+            trace.push("exchange skew skipped: owner $i, $files runs exceed planning budget")
+            continue
+        }
+        remaining -= files
+        sample.keys.clear()
+        let bytes = sample.bytes
+        let rows = sample.rows
+        let .Some((probe, build)) = skew_measures(plan.join, route, left, right, mut sample) else {
+            trace.push("exchange skew skipped: owner $i, unavailable run measurements")
+            continue
+        }
+        let p = skew_sum(probe, [k for k in 0..probe.len()])
+        let b = skew_sum(build, [k for k in 0..build.len()])
+        let before = skew_work(p, b)
+        let pairs = skew_pairs(p, b)
+        let minimum = if probe.len() > 1 { b.charge } else { std.u64.MAX }
+        if pairs > 0 && build.len() > 1 { minimum = std.num.min(minimum, p.charge) }
+        loads[i] = SkewOwner { rows: p.rows, work: before, resident: b.charge, pending: minimum <= room }
+        if minimum > room {
+            trace.push("exchange skew skipped: owner $i, $before work, $pairs observed pairs, $room byte limit, no cheaper feasible split")
+            continue
+        }
+        targets.push(SkewTarget {
+            owner: i, probe: move probe, build: move build, before: before, pairs: pairs, minimum: minimum,
+            sampled: sample.bytes - bytes, sampling: sample.rows - rows + (sample.bytes - bytes) / 8,
+        })
+    }
+    if targets.len() > 0 {
+        for i in 0..routes.len() {
+            if hot.contains(i) || loads[i].resident == 0 { continue }
+            let encoded = skew_build_bytes(routes[i][1], mut remaining)
+            loads[i].resident = std.u64.saturating_add(loads[i].resident, encoded)
+        }
+    }
+    targets.sort_by(|a: SkewTarget, b: SkewTarget| -> std.Ordering { b.before.cmp(a.before) })
+    move targets
+}
+
+priv struct SkewSchedule {
+    priv replaced: Vec<u64> = [],
+    priv tasks: Vec<ExchangeTask> = [],
+    priv trace: Vec<str> = [],
+    priv charged: u64 = 0,
+    priv extra: u64 = 0,
+}
+
+/// Reserve enough replication for one split of every remaining destination
+/// when possible. A replica consumes the stage budget once, while all tiles
+/// on a worker compete for that worker's original headroom.
+priv fn skew_schedule(plan: ExchangePlan, routes: Vec<Vec<Destination>>, targets: Vec<SkewTarget>,
+    room: u64, mut loads: Vec<SkewOwner>, mut trace: Vec<str>) -> SkewSchedule fails { exec.Error }
+{
+    let out = SkewSchedule {}
+    for i in 0..targets.len() {
+        let t: view SkewTarget = targets[i]
+        let hot = t.owner
+        let left = room - out.charged
+        let reserve: u64 = 0
+        for j in i + 1..targets.len() { reserve = std.u64.saturating_add(reserve, targets[j].minimum) }
+        let budget = if t.minimum <= left && reserve <= left - t.minimum { left - reserve } else { left }
+        let pending = targets.len() - i
+        let free = std.u64.saturating_sub(routes.len(), out.tasks.len())
+        let width = std.num.max(2, (free + pending - 1) / pending)
+        let b = skew_sum(t.build, [k for k in 0..t.build.len()])
+        let probes = skew_axes(t.probe, b, width, budget)
+        let p: view SkewRun = probes[0].loads[0]
+        let builds = skew_axes(t.build, p, if t.pairs > 0 { width } else { 1 }, budget)
+        loads[hot].pending = false
+        let original = std.mem.replace(mut loads[hot], SkewOwner {})
+        let limits = SkewLimits { budget: budget, width: width, joint: targets.len() > 1 }
+        let .Some(c) = skew_choose(probes, builds, loads, hot, room, t.sampling, limits) else {
+            loads[hot] = move original
+            trace.push("exchange skew skipped: owner $hot, ${t.before} work, ${t.pairs} observed pairs, $budget byte limit, no cheaper feasible split")
+            continue
+        }
+        let a: view SkewAxis = probes[c.probe - 1]
+        let z: view SkewAxis = builds[c.build - 1]
+        skew_reserve(mut loads, c, a.loads, z.loads)
+        out.replaced.push(hot)
+        out.charged += c.charge
+        out.extra = std.u64.saturating_add(out.extra, c.extra_work)
+        let tasks = skew_tasks(plan, routes[hot], hot, a, z, c)?
+        for task in move tasks { out.tasks.push(move task) }
+        if c.build == 1 {
+            out.trace.push("exchange skew: owner $hot, ${p.rows} probe rows, ${c.probe} slices, ${c.peak_rows} peak probe rows, ${c.charge} extra build bytes charged")
+        }
+        out.trace.push("exchange skew cost: owner $hot, ${c.probe} x ${c.build} tiles, ${t.pairs} observed pairs, ${t.before} work, ${c.peak} peak work, ${c.extra_work} extra work, ${c.extra_bytes} replicated bytes, ${c.charge} charged of $room, ${t.sampled} sampled bytes")
+    }
+    move out
+}
+
+/// Replace only original hash tasks, after the complete assignment beats
+/// the old peak. A helper's physical worker can itself own another grid.
+priv fn split_sealed_skew(plan: ExchangePlan, routes: Vec<Vec<Destination>>, hot: Vec<u64>, tables: Vec<ExchangeTable>,
+    room: u64, mut owners: Vec<ExchangeTask>, mut trace: Vec<str>) needs { std.sys.Fs } fails { exec.Error }
+{
+    if hot.len() == 0 { return }
+    let .Some(left) = skew_input(plan.inputs[0], tables) else { return }
+    let .Some(right) = skew_input(plan.inputs[1], tables) else { return }
+    if !right.fixed { return }
+    let loads = skew_owners(plan.join, routes, left.width, right.width)
+    let sample = SkewSample { limit: std.num.min(4_194_304, room / 4) }
+    let targets = skew_targets(plan, routes, hot, left, right, room, mut loads, mut sample, mut trace)
+    if targets.len() == 0 { return }
+    let schedule = skew_schedule(plan, routes, targets, room, mut loads, mut trace)?
+    if schedule.replaced.len() == 0 { return }
+    let before = targets[0].before
+    let peak: u64 = 0
+    for o in loads { peak = std.num.max(peak, o.work) }
+    let cost = std.u64.saturating_add(schedule.extra, sample.rows + sample.bytes / 8)
+    if std.u64.saturating_add(peak, cost) > before - before / 8 {
+        trace.push("exchange skew skipped: $before work, $peak peak work, $cost extra work across all owners")
+        return
+    }
+    let kept: Vec<ExchangeTask> = []
+    for task in move std.mem.take(mut owners) {
+        if !schedule.replaced.contains(task.worker) { kept.push(move task) }
+    }
+    for task in move std.mem.take(mut schedule.tasks) { kept.push(move task) }
+    owners = move kept
+    for line in move std.mem.take(mut schedule.trace) { trace.push(move line) }
+    if schedule.replaced.len() > 1 {
+        trace.push("exchange skew total: ${schedule.replaced.len()} owners, $peak peak work, ${schedule.charged} charged of $room")
+    }
+}

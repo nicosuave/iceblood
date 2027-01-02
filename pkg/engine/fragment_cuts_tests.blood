@@ -1,0 +1,70 @@
+namespace engine
+
+priv fn cut_file(url: str, size: u64, groups: u64) -> tabular.Entry { tabular.Entry { url: url.clone(), groups: groups, format: "parquet", ..file_of(1000, size) } }
+
+test "files are cut between row groups where whole ones leave a worker with more" {
+    let big: u64 = 100_000_000
+    let files: Vec<tabular.Entry> = [cut_file("/$i", big, 10) for i in 0..6]
+    let costs: Vec<u64> = [big for _ in files]
+    let whole: Vec<ScanBatch> = [ScanBatch { paths: ["/0", "/1"], rows: 2000 }, ScanBatch { paths: ["/2", "/3"], rows: 2000 }, ScanBatch { paths: ["/4"], rows: 1000 }, ScanBatch { paths: ["/5"], rows: 1000 }]
+    let even = even_batches(whole.clone(), files, costs, 4)
+    assert even.len() == 4 && busiest_part(even, files, costs) < 0.26
+    // Each row group of each file is read once.
+    for f in files {
+        let read: u64 = 0
+        for b in even {
+            for path in b.paths { if path == f.url { read += if b.cuts.any(|c: GroupCut| -> bool { c.path == path }) { 0 } else { 10 } } }
+            for c in b.cuts { if c.path == f.url { read += std.num.min(c.to, 10) - c.from } }
+            assert b.cuts.all(|c: GroupCut| -> bool { b.paths.contains(c.path) })
+        }
+        assert read == 10
+    }
+    // Nobody knows how many rows a row group has, so no share may be held to less than its files have.
+    for b in even { assert b.rows == 1000 * b.paths.len() }
+    // One row group can't be shared, and little isn't worth it.
+    let single: Vec<tabular.Entry> = [cut_file("/$i", big, 1) for i in 0..6]
+    assert !even_batches(whole.clone(), single, costs, 4).any(|b: ScanBatch| -> bool { b.cuts.len() > 0 })
+    assert !even_batches(whole.clone(), files, [1000u64 for _ in files], 4).any(|b: ScanBatch| -> bool { b.cuts.len() > 0 })
+}
+
+test "a scan of some row groups takes nothing from what is known of the whole file" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table t (a int, b varchar) with ('write.parquet.row-group-limit' = '1000')")?
+        told_in(d, "insert into t select i, 'n' || i % 7 from range(5000) r(i)")?
+        told_in(d, "insert into t select i, 'n' || i % 7 from range(5000, 9000) r(i)")?
+        let files = told_in(d, "select distinct filename from t order by min(a) over (partition by filename)")?
+        assert files.len() == 2
+        assert told_in(d, "select file_row_group_number, count(*) from t where filename = '${files[0]}' group by 1 order by 1")?.len() == 5
+        let parts: Vec<str> = ["filename = '${files[0]}' and (filename <> '${files[0]}' or (file_row_group_number >= 0 and file_row_group_number < 2))",
+            "filename in ('${files[0]}', '${files[1]}') and (filename <> '${files[0]}' or (file_row_group_number >= 2 and file_row_group_number < 9223372036854775807)) and (filename <> '${files[1]}' or (file_row_group_number >= 0 and file_row_group_number < 1))",
+            "filename in ('${files[1]}') and (filename <> '${files[1]}' or (file_row_group_number >= 1 and file_row_group_number < 9223372036854775807))"]
+        for (what, all) in [("count(*)", "2000;4000;3000"), ("count(a)", "2000;4000;3000"), ("min(a)", "0;2000;6000"), ("max(a)", "1999;5999;8999"), ("sum(a)", "1999000;15998000;22498500"), ("count(distinct b)", "7;7;7"), ("max(b)", "n6;n6;n6")] {
+            let got: Vec<str> = []
+            for x in parts { got.append_cloned(told_in(d, "select $what from t where $x")?) }
+            assert std.text.join(got, ";") == all
+        }
+        // What several conditions on one file leave, however many there are and in whatever order.
+        let other: str = "filename <> '${files[0]}' or file_row_group_number"
+        for (also, n) in [("($other >= 1) and ($other < 3)", "6000"), ("($other < 3) and ($other >= 1) and ($other < 2)", "5000"), ("($other < 1) and ($other >= 3)", "4000"),
+            ("($other >= 1) and (filename <> '${files[1]}' or file_row_group_number >= 3) and ($other < 2)", "2000")] {
+            assert told_in(d, "select count(*) from t where $also")? == [n.clone()]
+        }
+        // The same where the scan hands out its own positions, which takes another way through lowering.
+        let placed = told_in(d, "select filename, file_row_group_number from t where ($other >= 1) and ($other < 2)")?
+        assert placed.len() == 5000
+        assert placed.filter(|x: str| -> bool { x.contains(files[0]) }).len() == 1000
+        assert told_in(d, "select a from t where ${parts[1]} order by a desc limit 2")? == ["5999", "5998"]
+        assert told_in(d, "select count(*) from (select a from t where ${parts[0]} limit 4000)")? == ["2000"]
+        assert told_in(d, "select count(*) from t where ${parts[1]} and a >= 4500 and b = 'n1'")? == told_in(d, "select count(*) from t where a >= 4500 and a < 6000 and b = 'n1'")?
+        assert told_in(d, "select count(*) from t x join t y on x.a = y.a where ${parts[1].replace("filename", "x.filename").replace("file_row", "x.file_row")} and y.a < 3000")? == ["1000"]
+        told_in(d, "delete from t where a % 1000 = 7")?
+        assert told_in(d, "select count(*) from t where ${parts[1]}")? == ["3996"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "braces in the names of files aren't taken for the alias of a scan" {
+    assert with_alias("{}.filename IN ('/a/part-{}.parquet', '/it''s {}', '{}') AND {}.x >= 1", "t3") == "t3.filename IN ('/a/part-{}.parquet', '/it''s {}', '{}') AND t3.x >= 1"
+    assert with_alias("", "t") == "" && with_alias("{}", "t") == "t"
+}

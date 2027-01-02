@@ -1,0 +1,163 @@
+namespace engine
+
+priv fn revision_pool(native: bool) -> WorkerPool {
+    WorkerPool { urls: ["https://a", "https://b"], token: "", worker_writes: true,
+        typed_fragments: true, native_fragments: native, exchange_dir: "/runs" }
+}
+
+priv fn revision_request(plan: ExchangePlan, task: ExchangeTask, native: bool) -> PartitionRequest
+    fails { exec.Error, std.json.Bad }
+{
+    let side: view ExchangeInput = plan.inputs[0]
+    let s = exchange_spill("/runs", side.keys, side.types.len(), 2, task.quota, side.types)?
+    let root = "/runs/iceblood-exchange-0123456789abcdef0123456789abcdef"
+    let wire = partition_request(revision_pool(native), root, 0, task, s, plan)?
+    std.json.decode<PartitionRequest>(wire[EXCHANGE_MARKER.len()..wire.len()])?
+}
+
+priv fn revision_plan() -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    let r = exchange_runner()
+    r.distributed = .Some(Box.new(revision_pool(true)))
+    let input = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+    let side = exchange_side(r, input, [1], 2)?
+    .Some(ExchangePlan { inputs: [move side], kind: "group", ids: [], types: [], items: [], tail: "" })
+}
+
+test "late projection, SQL, row and state changes never revive the original native fragment" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(base) = revision_plan() else { assert false; return }
+        let first = producer_tasks(base, 1024)
+        let original = revision_request(base, first[0], true)?
+        let .Some(bound) = original.fragment else { assert false; return }
+        assert original.operators is .Some(_) && bound.sql == "" && bound.revision.len() == 64
+        for i in 0..7 {
+            let plan = base.clone()
+            let t = first[0].clone()
+            match i {
+                0 => { plan.inputs[0].ids.reverse() }
+                1 => { t.sql = "SELECT * FROM (${t.sql}) AS probe WHERE c0 = 1" }
+                2 => {
+                    // A rewrite before producer_tasks changes both SQL copies.
+                    t.sql = "SELECT c1 AS c0, c0 AS c1 FROM (${t.sql}) AS src"
+                    plan.inputs[0].producers[0].sql = t.sql.clone()
+                }
+                3 => { t.max_rows += 1; plan.inputs[0].producers[0].max_rows = t.max_rows }
+                4 => { t.partial_groups = true }
+                5 => { t.types[1] = .Text; plan.inputs[0].types[1] = .Text }
+                _ => {
+                    let .Some(op) = std.mem.take(mut plan.inputs[0].producers[0].operators) else { assert false; return }
+                    op.snapshot += 1
+                    plan.inputs[0].producers[0].operators = .Some(move op)
+                }
+            }
+            let p = revision_request(plan, t, true)?
+            assert p.operators is .None
+            let .Some(f) = p.fragment.clone() else { assert false; return }
+            assert f.native_decline.len() > 0 && f.sql == t.sql && f.sql_digest == ""
+            if i != 6 { assert f.revision != bound.revision }
+            decode_fragment(mut p)?
+            assert p.statement == t.sql && p.max_rows == t.max_rows && p.types == [typ.name() for typ in t.types]
+        }
+    }
+}
+
+test "the worker rejects a changed native split, filter, physical key or SQL after dispatch" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(plan) = revision_plan() else { assert false; return }
+        let tasks = producer_tasks(plan, 1024)
+        for i in 0..6 {
+            let p = revision_request(plan, tasks[0], i < 3)?
+            let .Some(f) = std.mem.take(mut p.fragment) else { assert false; return }
+            if i == 0 || i == 1 {
+                let .Some(op) = std.mem.take(mut p.operators) else { assert false; return }
+                if i == 0 { op.files[0] = "/a/other.parquet" }
+                else { op.ranges.push(OperatorRange { col: 0, lo: 1, hi: 9, except: .None }) }
+                p.operators = .Some(move op)
+            } else if i == 2 { f.partition_by = [f.columns[1].id] }
+            else if i == 3 { f.sql.push(" LIMIT 1") }
+            else if i == 4 { p.max_rows += 1 }
+            else { f.sql = ""; f.revision = "" }
+            p.fragment = .Some(move f)
+            assert (try decode_fragment(mut p)).is_err()
+        }
+    }
+}
+
+test "native preflight rejects ambiguous fields, erased SQL types and conflicting output declarations" {
+    let .Scan { rel: .Listed { table, .. }, .. } = worker_fixture("x").source else { assert false; return }
+    let op = operator_fixture()
+    let declared = op.types.clone()
+    op.types[0] = "VARCHAR"
+    assert operator_statement(op, table, declared) is .None
+    op.types = declared.clone()
+    for typ in [tabular.Type.TimeNs, tabular.Type.TimeTz] {
+        let changed = table.clone()
+        changed.fields[0].typ = typ
+        assert operator_statement(op, changed, declared) is .None
+    }
+    let ambiguous = table.clone()
+    ambiguous.fields.push(table.fields[0].clone())
+    assert operator_statement(op, ambiguous, declared) is .None
+    op.start = 10
+    op.end = 12
+    assert operator_statement(op, table, declared) is .None
+}
+
+test "native and typed SQL share a scan revision and execute the final filter over the same pinned rows" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d = objstore.slashed(tmp.path())
+        told_in(d, "create table t (id bigint)")?
+        told_in(d, "insert into t values (0), (1), (2), (3), (4), (5)")?
+        let path = "$d/t/metadata/v2.metadata.json"
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        let tables = open_tables([[path.clone()]], mut lake, pool)?
+        let table: view tabular.Table = tables[0].table
+        let files = scan.data_files(table, pool)?
+        assert files.len() == 1
+        let spec = scan.ScanSpec { columns: [scan.Column { field_id: table.fields[0].id, kind: .Int, name: "id" }],
+            ranges: [scan.IntRange { col: 0, lo: 1, hi: 5 }] }
+        let source = exec.Source.Scan { rel: .Listed { table: table.to_owned(), files: move files, seen: 1 },
+            spec: move spec, ids: [.Some(7)], types: [.Int] }
+        let parity = exec.Ex.call2(.Mod, .Int, exec.Ex.col(7, .Int), exec.Ex.int(2))
+        let pipe = exec.Pipeline { source: move source, steps: [.Compute { items: [(11, move parity)] }],
+            finish: .Collect { ids: [11, 7] } }
+        let r = exchange_runner()
+        r.distributed = .Some(Box.new(revision_pool(true)))
+        r.tables[0] = tables[0].clone()
+        let .Some(side) = exchange_input(r, pipe, 0, [11], 2, true) else { assert false; return }
+        let plan = ExchangePlan { inputs: [move side], kind: "group", ids: [], types: [], items: [], tail: "" }
+        let tasks = producer_tasks(plan, 1024)
+        assert tasks.len() == 1 && tasks[0].max_rows == 6
+        let revision: str = ""
+        for i in 0..3 {
+            let t = tasks[0].clone()
+            if i == 2 { t.sql = "SELECT * FROM (${t.sql}) AS probe WHERE ${domain_sql(JoinDomain { count: 1, low: 1, high: 1 })}" }
+            let p = revision_request(plan, t, i != 0)?
+            let .Some(f) = p.fragment.clone() else { assert false; return }
+            if i == 0 { revision = f.revision.clone() }
+            if i == 1 {
+                assert f.revision == revision && f.sql == ""
+                let .Some(op) = p.operators else { assert false; return }
+                let .Some(s) = operator_statement(op, table, op.types) else { assert false; return }
+                assert s.kinds == s.types && s.said == op.types && s.collations == [[], []] && s.declared == [[], []]
+            } else {
+                assert p.operators is .None && f.sql == t.sql
+                if i == 2 { assert f.revision != revision && f.native_decline == "rewritten scan SQL" }
+            }
+            decode_fragment(mut p)?
+            let a = execute_task(p.statement, [], mut lake, pool, Limits {}, .None, p.operators)?
+            defer a.close()
+            assert a.names == ["c0", "c1"] && a.types == [.Int, .Int] && p.keys == [0]
+            let rows = ["${a.show(j, 0)}|${a.show(j, 1)}" for j in 0..a.rows()]
+            rows.sort()
+            if i == 2 { assert rows == ["1|1", "1|3", "1|5"] }
+            else { assert rows == ["0|2", "0|4", "1|1", "1|3", "1|5"] }
+        }
+    }
+}

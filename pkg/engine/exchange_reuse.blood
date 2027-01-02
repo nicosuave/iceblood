@@ -1,0 +1,94 @@
+/// A retained edge reuses a partition's physical hash, even when the next
+/// operator needs a finer grouping. Only closed attempts under the same
+/// query and static owner map are eligible. The query owns their lifetime.
+namespace engine
+
+priv const RETAIN_VERSION: u64 = 1
+
+priv struct RetainedLayout {
+    priv ids: Vec<u64>,
+    priv types: Vec<exec.Type>,
+    priv keys: Vec<u64>,
+    priv owners: u64,
+    priv version: u64 = RETAIN_VERSION,
+    priv window: bool,
+}
+
+priv fn retained_layout(p: ExchangePlan, owners: u64) -> Option<RetainedLayout> {
+    if p.top > 0 || p.order is .Some(_) || p.combine is .Some(_) || p.inputs.len() > 2 ||
+        p.ids.len() > p.types.len() || p.check_keys.len() == 0 || has_twice(p.ids) || has_twice(p.check_keys) { return .None }
+    // Hidden COALESCE columns of a full join are discarded after validation.
+    for key in p.check_keys { if key >= p.ids.len() { return .None } }
+    .Some(RetainedLayout {
+        ids: p.ids.clone(), types: [p.types[i] for i in 0..p.ids.len()], keys: p.check_keys.clone(),
+        owners: owners, window: p.kind == "window",
+    })
+}
+
+/// Equal consumer keys must imply equal physical keys. Preserve hash order
+/// through aliases and projection. The window itself still sorts its input.
+priv fn retained_keys(layout: RetainedLayout, next: ExchangePlan, owners: u64) -> Option<Vec<u64>> {
+    if layout.owners != owners || layout.version != RETAIN_VERSION || next.inputs.len() != 1 ||
+        !(next.kind is "group" | "window") || next.order is .Some(_) { return .None }
+    let input: view ExchangeInput = next.inputs[0]
+    if layout.ids != input.ids || layout.types != input.types || input.keys.len() != next.check_keys.len() ||
+        input.producers.len() > 0 || has_twice(input.keys) || has_twice(next.check_keys) { return .None }
+    let out: Vec<u64> = []
+    for key in layout.keys {
+        let offset = place_in(input.keys, key)?
+        let dest = next.check_keys[offset]
+        if key >= layout.types.len() || dest >= next.ids.len() || dest >= next.types.len() ||
+            layout.types[key] != next.types[dest] { return .None }
+        out.push(dest)
+    }
+    .Some(move out)
+}
+
+priv fn plan_reuse(mut chain: ExchangeChain, owners: u64) {
+    let layout = retained_layout(chain.first, owners)
+    for next in mut chain.stages {
+        if layout is .Some(previous) && retained_keys(previous, next, owners) is .Some(keys) {
+            // An exact window fusion already avoids the materialization too.
+            next.reuse = !previous.window || previous.keys != next.inputs[0].keys
+            next.check_keys = keys.clone()
+        }
+        layout = retained_layout(next, owners)
+    }
+}
+
+/// Relay validation checks every original key and count before dropping
+/// hidden columns. Retention can then write one local file per batch.
+priv fn retain_owner(p: PartitionRequest, width: u64) -> u64 fails { Error } {
+    let .Some(r) = p.relay else { fail said("retention requires an owner") }
+    if p.collect_domain || p.retain != .Some(RETAIN_VERSION) || r.owners != p.owners || r.owner >= p.owners ||
+        p.bounds.len() != 0 || r.keys.len() == 0 || has_twice(r.keys) || has_twice(p.keys) {
+        fail said("invalid retained partition layout")
+    }
+    for key in r.keys {
+        if key >= width || !p.keys.contains(key) { fail said("retained partition key mismatch") }
+    }
+    r.owner
+}
+
+priv fn retain_partition(root: str, p: PartitionRequest, id: str, width: u64, mut l: Lake, pool: objstore.Pool,
+                         most: Limits) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let owner = retain_owner(p, width)?
+    let attempt = "p${p.index}-$id/runs"
+    let dir = "$root/iceblood-exchange-${p.query}/$attempt"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail said("cannot claim retained partition: $e") }
+    let a = execute(p.statement, [], mut l, pool, most)?
+    defer a.close()
+    let s = partition_layout(p, dir, width, a.types)?
+    s.retained = .Some(owner)
+    s.retained_id = id.clone()
+    let decoded = write_exchange_answer(mut a, mut s, p.max_rows, pool, p.relay)?
+    partition_receipt(s, decoded)
+}
+
+/// Every ID consists of 32 lowercase hex digits, so four little-endian
+/// words preserve the ID exactly, each fitting a positive BIGINT.
+priv fn retained_word(id: str, index: u64) -> i64 {
+    std.bytes.load_u64_le(std.bytes.of_str(id), 8 * index).to_i64()
+}

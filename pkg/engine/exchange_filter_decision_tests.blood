@@ -1,0 +1,161 @@
+namespace engine
+
+priv fn filter_fixture() -> ExchangePlan {
+    let l = remote_target([1], [.Int], [0])
+    let r = remote_target([2], [.Int], [0])
+    l.producers = [Producer { sql: "SELECT 1 AS c0", max_rows: 100 }]
+    r.producers = [Producer { sql: "SELECT 2 AS c0", max_rows: 2 }]
+    ExchangePlan { inputs: [move l, move r], items: ["l.c0"], ids: [1], types: [.Int], kind: "join", tail: "ON (l.c0 = r.c0)" }
+}
+
+test "a runtime filter needs a mandatory comparison on this occurrence and preserves outer and anti probes" {
+    let p = filter_fixture()
+    let tasks = producer_tasks(p, 1024)
+    assert filter_tasks(p, tasks)
+    tasks[1].input = .Some(0)
+    assert !filter_tasks(p, tasks)
+    tasks[1].input = .Some(1)
+    tasks[0].sql = "SELECT 3 AS c0"
+    assert !filter_tasks(p, tasks)
+    assert filter_comparison(p) == .Some(.Eq)
+    p.tail = "ON (l.c0 < r.c0) AND (r.c0 IS NOT DISTINCT FROM l.c0) WHERE l.c0 = r.c0"
+    assert filter_comparison(p) == .Some(.Same)
+    p.tail = "ON (l.c0 = r.c0 OR l.c0 IS NULL)"
+    assert filter_comparison(p) is .None
+    p.tail = "ON l.c0 < r.c0 WHERE l.c0 = r.c0"
+    assert filter_comparison(p) is .None
+    p.tail = "ON (l.c0 = r.c0)"
+    for kind in [JoinType.Inner, .Semi, .Left, .Anti] {
+        p.join = kind
+        let build: u64 = if kind is .Inner | .Semi { 1 } else { 0 }
+        assert filter_build(p, [.None, .None], false) == .Some(build)
+    }
+    p.null_aware = true
+    assert filter_comparison(p) is .None
+    p.null_aware = false
+    p.join = .Full
+    assert filter_comparison(p) is .None
+    p.join = .Inner
+    p.inputs[1].prior = .Some(3)
+    assert filter_comparison(p) is .None
+    p.inputs[1].prior = .None
+    p.graph = true
+    assert filter_comparison(p) is .None
+}
+
+test "runtime probe SQL keeps duplicate matches and admits nulls only for null-safe equality" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let probe = "SELECT * FROM (VALUES (NULL), (1), (1), (2)) AS x(c0)"
+        let build = "SELECT * FROM (VALUES (NULL), (1), (1)) AS y(c0)"
+        let d = JoinDomain { low: 1, high: 1, count: 2, nulls: true }
+        for same in [false, true] {
+            let keys = JoinDomain { nulls: same, ..d }
+            let .Some(term) = filter_terms([keys]) else { assert false; return }
+            let filtered = "SELECT * FROM ($probe) AS probe WHERE $term"
+            let comparison: str = if same { "IS NOT DISTINCT FROM" } else { "=" }
+            let join = "JOIN ($build) AS r ON l.c0 $comparison r.c0"
+            assert told_in(tmp.path(), "SELECT count(*) FROM ($filtered) AS l $join")? ==
+                told_in(tmp.path(), "SELECT count(*) FROM ($probe) AS l $join")?
+            let .Some(only) = filter_terms([JoinDomain { nulls: same }]) else { assert false; return }
+            let count: str = if same { "1" } else { "0" }
+            assert told_in(tmp.path(), "SELECT count(*) FROM ($probe) AS probe WHERE $only")? == [count]
+            assert filter_terms([JoinDomain {}]) == .Some("false")
+            assert filter_terms([]) is .None
+        }
+    }
+}
+
+test "an exchange domain requires every selected attempt including empty writers and the current routing map" {
+    let .Some(w) = WorkerPool.new(["https://a", "https://b"], "") else { assert false; return }
+    let p = filter_fixture()
+    p.inputs[0].producers.push(Producer { sql: "SELECT 2 AS c0", max_rows: 1 })
+    let side: view ExchangeInput = p.inputs[0]
+    let buckets = exchange_buckets(2)
+    let id = "0123456789abcdef0123456789abcdef"
+    let a = exchange_spill("/query/p0-$id", [0], 1, 2, 100)?
+    a.domain = .Some(JoinDomain {})
+    a.closed = true
+    let b = a.clone()
+    b.dir = "/query/p1-$id"
+    let first = ExchangeReply { spill: .Some(a.clone()) }
+    let last = ExchangeReply { spill: .Some(b.clone()) }
+    let replies: Vec<ExchangeReply> = [first.clone(), last.clone()]
+    assert scoped_domain(w, "/query", side, buckets, replies)? is .Some(d) && d.count == 0
+    assert (try scoped_domain(w, "/other", side, buckets, replies)).is_err()
+    assert (try scoped_domain(w, "/query", side, buckets, [first.clone(), first.clone()])).is_err()
+    assert (try scoped_domain(w, "/query", side, buckets, [last.clone(), first.clone()])).is_err()
+    assert (try scoped_domain(w, "/query", side, exchange_buckets(3), replies)).is_err()
+    b.domain = .None
+    replies[1].spill = .Some(b.clone())
+    assert scoped_domain(w, "/query", side, buckets, replies)? is .None
+    b.domain = .Some(JoinDomain { low: 1, high: 1 })
+    replies[1].spill = .Some(move b)
+    assert (try scoped_domain(w, "/query", side, buckets, replies)).is_err()
+}
+
+test "a stale or malformed range cannot exclude probe rows" {
+    let rows = exec.Rows.of(2, [exec.Col { typ: .Int, vals: [v, v] } for v in [1i64, 0, 0]])
+    rows.cols[0].vals = [-1, -1]
+    assert (try read_join_domain(rows, 0, std.u64.MAX, false)).is_err()
+    rows.cols[0].vals = [1, 1]
+    rows.cols[1].nulls = true
+    rows.cols[1].valid = [1]
+    assert (try read_join_domain(rows, 0, 1, false)).is_err()
+    assert (try read_join_domain(rows, std.u64.MAX, 1, false)).is_err()
+}
+
+priv fn filter_footer(pool: objstore.Pool, path: str, bounds: Vec<(u8, u8)>, rows: u64) fails { parquet.Error } {
+    let m = parquet.make_metadata([parquet.schema_group("t", .Required, 1, .None),
+        parquet.schema_leaf("k", .Optional, .Int64, .None, .Some(9))])?
+    for (low, high) in bounds {
+        let g = parquet.make_group(m, rows)
+        let st = parquet.Statistics { has_min_value: true, has_max_value: true, null_count: .Some(0),
+            min_value: [low, 0, 0, 0, 0, 0, 0, 0], max_value: [high, 0, 0, 0, 0, 0, 0, 0], ..parquet.Statistics.empty() }
+        let .Some(c) = std.mem.take(mut g.columns[0].meta_data) else { return }
+        g.columns[0].meta_data = .Some(parquet.ColumnMetaData { total_compressed_size: rows.to_i64(), statistics: .Some(move st), ..move c })
+        m.num_rows += g.num_rows
+        m.row_groups.push(move g)
+    }
+    let kept = std.sync.Shared.new<parquet.FileMetaData>(move m)
+    pool.keep_footer(path, kept)
+    std.sync.Shared.release<parquet.FileMetaData>(move kept)
+}
+
+test "a sparse build spanning every probe group does not earn a barrier but a disjoint group does" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let p = filter_fixture()
+        for i in 0..2 {
+            let id = p.inputs[i].ids[0]
+            let key = OperatorInput { field: 9, name: "k", kind: "BIGINT", id: .Some(id), one_of: [], filled: false }
+            let rows = p.inputs[i].producers[0].max_rows
+            let op = OperatorFragment {
+                metadata: "/v.metadata.json", snapshot: 1, files: ["/$i.parquet"], rows: rows,
+                inputs: [move key], ranges: [], sets: [], code: [], outputs: [id], types: ["BIGINT"],
+            }
+            op.binding = operator_binding(op, text_hash(p.inputs[i].producers[0].sql))
+            p.inputs[i].producers[0].operators = .Some(move op)
+        }
+        let tasks = producer_tasks(p, 1024)
+        filter_footer(pool, "/0.parquet", [(0, 49), (50, 99)], 50)?
+        filter_footer(pool, "/1.parquet", [(0, 99)], 2)?
+        assert filter_scan(p.inputs[0], pool) is .Some(scan) && scan.groups.len() == 2 && scan.bytes == 100
+        assert choose_filter(p, tasks, pool) is .None
+        filter_footer(pool, "/1.parquet", [(3, 7)], 2)?
+        let .Some(choice) = choose_filter(p, tasks, pool) else { assert false; return }
+        assert choice.build == 1
+        // Ten disjoint intervals save the same one group as the estimate,
+        // but the additional comparisons on every surviving row lose.
+        let ranges = [JoinDomain { count: 1, low: 2 * i.to_i64(), high: 2 * i.to_i64() } for i in 0..10]
+        let trace: Vec<str> = []
+        assert !place_filter(mut tasks[0], choice, ranges, mut trace)
+        assert tasks[0].sql == p.inputs[0].producers[0].sql
+        p.join = .Left
+        assert choose_filter(p, tasks, pool) is .None
+        filter_footer(pool, "/1.parquet", [(9, 2)], 2)?
+        assert filter_scan(p.inputs[1], pool) is .Some(bad) && !bad.readers[0].eligible
+    }
+}

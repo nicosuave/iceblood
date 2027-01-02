@@ -1,0 +1,437 @@
+/// Shares of a grouping by ranges of a join key. Each worker reads the same range of the key from every table that is joined on
+/// it, so tables that are written in that key's order are split together: none is read twice. Any plan in which the rows
+/// below the grouping have one value of the key each can be split so, whatever the order of its files. That only decides the cost.
+namespace engine
+
+/// Files whose ranges, laid end to end, are longer than this times the whole are taken to be in no order.
+priv const LOOSE_ORDER: f64 = 1.5
+
+/// One scan that reads a range: its own number, and the column that the range is of.
+@derive(Copy)
+priv struct RangedScan {
+    priv key: u64,
+    priv id: u64,
+}
+
+/// A way to split by ranges, and what its busiest worker costs.
+priv struct RangeShares {
+    priv scans: Vec<RangedScan>,
+    /// Where the second and each further range begins.
+    priv starts: Vec<i64>,
+    priv cost: WayCost,
+    /// Whether no group has rows in two ranges.
+    priv whole: bool,
+    /// The keys of those scans whose tables aren't in order and that are moved into the ranges first, in the order of `scans`.
+    priv moved: Vec<u64> = [],
+    /// How many shares there are if they are made by the hash of the key instead. No file can be skipped then.
+    priv hashed: u64 = 0,
+    /// What is hashed, where `{}` is the column.
+    priv of: str = "{}",
+}
+
+/// What a hash of a key costs, in bytes of scan. Measured with 60 million part keys and 17 million comments of TPC-H's line items.
+priv const HASH_ROW: u64 = 70
+priv const HASH_TEXT: u64 = 400
+
+priv fn hash_cost(t: exec.Type) -> u64 { if t == .Text { HASH_TEXT } else { HASH_ROW } }
+
+/// Keys that are equal in SQL and have the same hash.
+priv fn hashes_alike(t: exec.Type) -> bool { exchange_value_type(t) && t != .Double }
+
+/// `a` and `b` of each condition `a = b` between two integer columns.
+priv fn integer_pairs(r: Runner, all: Vec<exec.Ex>, mut out: Vec<(u64, u64)>) {
+    for e in all {
+        if e.op != .Eq || e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Col { continue }
+        let (a, b) = (e.args[0].v.to_u64(), e.args[1].v.to_u64())
+        if r.columns[a].typ == .Int && r.columns[b].typ == .Int { out.push((a, b)) }
+    }
+}
+
+/// All such conditions of a plan.
+priv fn all_integer_pairs(r: Runner, p: Plan, mut out: Vec<(u64, u64)>) {
+    if p is .Region { inner } {
+        integer_pairs(r, inner.all, mut out)
+        for h in inner.hung { integer_pairs(r, h.join.on, mut out) }
+    }
+    if p is .Join { join, .. } { integer_pairs(r, join.on, mut out) }
+    for q in p.inputs() { all_integer_pairs(r, q, mut out) }
+}
+
+priv fn with_equals(pairs: Vec<(u64, u64)>, mut same: Vec<u64>) {
+    let i: u64 = 0
+    while i < same.len() {
+        for (a, b) in pairs {
+            if a == same[i] && !same.contains(b) { same.push(b) }
+            if b == same[i] && !same.contains(a) { same.push(a) }
+        }
+        i += 1
+    }
+}
+
+/// Finds the scans that may leave out their rows with `id` outside a range when `p` is to give only rows with `id` in it.
+/// False if no scan does that for all rows of `p`. With `inside`, `id` may be a column that `p` reads and doesn't deliver, which
+/// is right only where each row of `p` comes from one row that has it.
+priv fn narrowed(r: Runner, p: Plan, id: u64, inside: bool, mut out: Vec<RangedScan>) -> bool {
+    match p {
+        .Scan { ids, extra, .. } => {
+            if !ids.contains(id) && !extra.any(|x: (u64, u64)| -> bool { x.0 == id }) { return false }
+            let key = if ids.len() > 0 { ids[0] } else { extra[0].0 }
+            if !out.any(|s: RangedScan| -> bool { s.key == key }) { out.push(RangedScan { key: key, id: id }) }
+            true
+        }
+        .Filter { input, .. } => narrowed(r, input, id, inside, mut out),
+        .Project { input, items } => {
+            if computed_as(items, id) is .Some(e) {
+                if e.op != .Col || r.columns[e.v.to_u64()].typ != r.columns[id].typ { return false }
+                return narrowed(r, input, e.v.to_u64(), inside, mut out)
+            }
+            inside && narrowed(r, input, id, true, mut out)
+        }
+        .Aggregate { input, agg } => {
+            if agg.sets.len() > 0 || agg.grouping.len() > 0 { return false }
+            let .Some(e) = computed_as(agg.keys, id) else {
+                // Each group has one value of a column that it is grouped by.
+                return inside && agg.keys.any(|k: (u64, exec.Ex)| -> bool { k.1.op == .Col && k.1.v.to_u64() == id }) && narrowed(r, input, id, false, mut out)
+            }
+            if e.op != .Col || r.columns[e.v.to_u64()].typ != r.columns[id].typ { return false }
+            narrowed(r, input, e.v.to_u64(), false, mut out)
+        }
+        .Join { left, right, join } => {
+            let pairs: Vec<(u64, u64)> = []
+            integer_pairs(r, join.on, mut pairs)
+            let same: Vec<u64> = [id]
+            let done = false
+            let (mine, theirs) = (left.outputs(), right.outputs())
+            if join.kind == .Inner {
+                with_equals(pairs, mut same)
+                for k in same {
+                    if mine.contains(k) { if narrowed(r, left, k, false, mut out) { done = true } }
+                    if theirs.contains(k) { if narrowed(r, right, k, false, mut out) { done = true } }
+                }
+                return done || (inside && (narrowed(r, left, id, true, mut out) || narrowed(r, right, id, true, mut out)))
+            }
+            if !mine.contains(id) { return inside && !theirs.contains(id) && narrowed(r, left, id, true, mut out) }
+            if !narrowed(r, left, id, false, mut out) { return false }
+            narrow_right(r, right, join, pairs, same, mut out)
+            true
+        }
+        .Region { inner } => {
+            let pairs: Vec<(u64, u64)> = []
+            integer_pairs(r, inner.all, mut pairs)
+            let same: Vec<u64> = [id]
+            with_equals(pairs, mut same)
+            let done = false
+            for part in inner.parts {
+                let own = part.outputs()
+                for k in same { if own.contains(k) { if narrowed(r, part, k, false, mut out) { done = true } } }
+            }
+            if !done {
+                if !inside || inner.hung.any(|h: Hung| -> bool { h.plan.outputs().contains(id) }) { return false }
+                for part in inner.parts { if narrowed(r, part, id, true, mut out) { return true } }
+                return false
+            }
+            for h in inner.hung {
+                let on: Vec<(u64, u64)> = []
+                integer_pairs(r, h.join.on, mut on)
+                narrow_right(r, h.plan, h.join, on, same, mut out)
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Rows of a right side that equal no left row of the range match nothing. NOT IN asks of all its rows whether one is NULL.
+priv fn narrow_right(r: Runner, right: Plan, join: JoinInfo, pairs: Vec<(u64, u64)>, same: Vec<u64>, mut out: Vec<RangedScan>) {
+    if join.null_aware { return }
+    let own = right.outputs()
+    for (a, b) in pairs {
+        let k = if same.contains(a) && own.contains(b) { b } else if same.contains(b) && own.contains(a) { a } else { continue }
+        let _ = narrowed(r, right, k, false, mut out)
+    }
+}
+
+/// The table and field that a scan anywhere in `p` reads as `id`.
+priv fn range_field(p: Plan, id: u64) -> Option<(u64, u64)> {
+    if p is .Scan { .. } { return fragment_field(p, id) }
+    for q in p.inputs() { if range_field(q, id) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// Whether no row of the scan that gives `id` has a NULL there, which would be in no range.
+priv fn range_holds_all(r: Runner, input: Plan, id: u64) -> bool {
+    let .Some((table, field)) = range_field(input, id) else { return false }
+    field != PLACE && field < r.tables[table].table.fields.len() && never_null(r.tables[table].table, r.stats[table], r.tables[table].table.fields[field])
+}
+
+/// The ranges of a column in the files of its scan, each with its part of `weight`, and whether the files are in its order.
+priv fn file_ranges_with(r: Runner, s: FragmentScan, field: u64, weight: f64) -> (Vec<(i64, i64, f64)>, bool) {
+    let fields: view Vec<tabular.Field> = r.tables[s.table].table.fields
+    let files: view Vec<tabular.Entry> = r.stats[s.table].files
+    if field >= fields.len() { return ([], false) }
+    let out: Vec<(i64, i64, f64)> = []
+    let rows: f64 = 0.0
+    for f in files { rows = rows + f.rows.to_f64() }
+    let (lo, hi, length): (i64, i64, f64) = (std.i64.MAX, std.i64.MIN, 0.0)
+    for f in files {
+        if f.rows == 0 { continue }
+        let .Some((a, b)) = file_bounds(f, fields[field]) else { return ([], false) }
+        lo = std.num.min(lo, a)
+        hi = std.num.max(hi, b)
+        length = length + b.to_f64() - a.to_f64()
+        out.push((a, b, weight * f.rows.to_f64() / rows))
+    }
+    let ordered = out.len() > 1 && length <= (hi.to_f64() - lo.to_f64()) * LOOSE_ORDER
+    (move out, ordered)
+}
+
+/// The ranges of a column in the files of its scan, each with its part of `s.local`, and whether the files are in its order.
+priv fn file_ranges(r: Runner, s: FragmentScan, field: u64) -> (Vec<(i64, i64, f64)>, bool) {
+    file_ranges_with(r, s, field, s.local.to_f64())
+}
+
+/// How much of `ranges` lies below `at`.
+priv fn range_below(ranges: Vec<(i64, i64, f64)>, at: i64) -> f64 {
+    let out: f64 = 0.0
+    for (a, b, cost) in ranges {
+        if b < at { out = out + cost } else if a < at { out = out + cost * (at.to_f64() - a.to_f64()) / (b.to_f64() - a.to_f64() + 1.0) }
+    }
+    out
+}
+
+/// What it costs the busiest worker to move its part of a scan and to read a range of it again, if that is less than that every
+/// worker reads all of it and leaves out the other ranges.
+priv fn moving_cost(s: FragmentScan, scans: Vec<FragmentScan>, moved: Vec<u64>, sent: Vec<u64>, workers: u64, always: bool) -> Option<WayCost> {
+    let cost = busiest_scan_cost(s)
+    cost.after = s.moves? / workers
+    for x in s.by { for from in scans { if from.key == x.from { way_add(mut cost, partners_cost(from, moved.contains(x.from) || sent.contains(x.from))) } } }
+    if s.batches.len() < 2 || (way_total(cost) >= way_total(local_scan_cost(s)) && !always) { .None } else { .Some(cost) }
+}
+
+/// Whether the scan `s`, whose table is in order, is cheaper moved all the same: every worker would else read all of it to find out which
+/// rows of a larger table, which has to move, have a partner.
+priv fn reduces_moved(r: Runner, input: Plan, s: FragmentScan, found: Vec<RangedScan>, scans: Vec<FragmentScan>, workers: u64) -> bool {
+    let .Some(moves) = s.moves else { return false }
+    let moved = partners_cost(s, true)
+    moved.after = std.u64.saturating_add(moved.after, moves / workers)
+    if s.groups || way_total(moved) >= way_total(local_scan_cost(s)) { return false }
+    for x in scans {
+        if x.key == s.key || !x.by.any(|y: Reduced| -> bool { y.from == s.key }) { continue }
+        for one in found {
+            if one.key != x.key { continue }
+            let .Some(node) = fragment_scan_node(input, x.key) else { continue }
+            let .Some((_, field)) = fragment_field(node, one.id) else { continue }
+            if !file_ranges(r, x, field).1 { return true }
+        }
+    }
+    false
+}
+
+/// The split by ranges of `id`, if some table is in its order or worth moving.
+priv fn range_shares(r: Runner, input: Plan, id: u64, scans: Vec<FragmentScan>, workers: u64) -> Option<RangeShares> {
+    let found: Vec<RangedScan> = []
+    if !narrowed(r, input, id, true, mut found) { return .None }
+    if !hashes_alike(r.columns[id].typ) { return .None }
+    if r.columns[id].typ != .Int || !range_holds_all(r, input, id) { return hash_shares(r, input, move found, scans, workers) }
+    // What the boundaries even out, and what of it is read in order (decode, download units, compressed bytes).
+    let (ranges, read): (Vec<(i64, i64, f64)>, Vec<(i64, i64, f64)>) = ([], [])
+    let (read_dl, read_dl_bytes): (Vec<(i64, i64, f64)>, Vec<(i64, i64, f64)>) = ([], [])
+    let fixed = WayCost {}
+    let sent = sent_scans(scans, [one.key for one in found])
+    let moved: Vec<u64> = []
+    let stage: u64 = 0
+    let moved_remote = false
+    // The smaller first, because they reduce the larger.
+    let order: Vec<u64> = [i for i in 0..scans.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { if scans[a].rows < scans[b].rows { .Less } else if scans[a].rows > scans[b].rows { .Greater } else { a.cmp(b) } })
+    for i in order {
+        let s: view FragmentScan = scans[i]
+        let of: Option<u64> = .None
+        for one in found { if one.key == s.key { of = .Some(one.id) } }
+        let .Some(c) = of else { way_add(mut fixed, whole_cost(s)); continue }
+        let node = fragment_scan_node(input, s.key)?
+        let .Some((_, field)) = fragment_field(node, c) else { return .None }
+        let (mine, ordered) = file_ranges(r, s, field)
+        if ordered && !reduces_moved(r, input, s, found, scans, workers) {
+            read.append_copy(mine)
+            if s.download > 0 {
+                read_dl.append_copy(file_ranges_with(r, s, field, s.download_cost.to_f64()).0)
+                read_dl_bytes.append_copy(file_ranges_with(r, s, field, s.download.to_f64()).0)
+            }
+            ranges.append_copy(mine)
+            continue
+        }
+        if mine.len() > 0 && node is .Scan { ids, .. } && ids.contains(c) && moving_cost(s, scans, moved, sent, workers, r.distributed is .Some(w) && w.view().always) is .Some(cost) {
+            way_add(mut fixed, cost)
+            stage = STAGE_BYTES
+            if s.download > 0 { moved_remote = true }
+            ranges.append_copy(mine)
+            moved.push(s.key)
+            continue
+        }
+        // Each worker reads all of it then, and still groups and joins only its range.
+        ranges.append_copy(mine)
+        way_add(mut fixed, local_scan_cost(s))
+    }
+    if moved_remote { stage = std.u64.saturating_add(stage, remote_wait_cost(r, true)) }
+    fixed.after = std.u64.saturating_add(fixed.after, stage)
+    moved = [one.key for one in found if moved.contains(one.key)]
+    if ranges.len() == 0 { return .None }
+    let (least, last, all): (i64, i64, f64) = (std.i64.MAX, std.i64.MIN, 0.0)
+    for (a, b, cost) in ranges { least = std.num.min(least, a); last = std.num.max(last, b); all = all + cost }
+    let starts: Vec<i64> = []
+    for k in 1..workers {
+        let want = all * k.to_f64() / workers.to_f64()
+        let (lo, hi) = (least, last)
+        while lo < hi {
+            let mid = lo + ((hi.to_f64() - lo.to_f64()) / 2.0).to_i64()
+            if mid >= hi { break }
+            if range_below(ranges, mid) < want { lo = mid + 1 } else { hi = mid }
+        }
+        if starts.len() > 0 && lo <= starts[starts.len() - 1] { return .None }
+        starts.push(lo)
+    }
+    let busiest = fixed
+    for k in 0..workers {
+        let end: i64 = if k + 1 == workers { std.i64.MAX } else { starts[k] }
+        let dec: f64 = range_below(read, end) - (if k == 0 { 0.0 } else { range_below(read, starts[k - 1]) })
+        let dlc: f64 = range_below(read_dl, end) - (if k == 0 { 0.0 } else { range_below(read_dl, starts[k - 1]) })
+        let dlb: f64 = range_below(read_dl_bytes, end) - (if k == 0 { 0.0 } else { range_below(read_dl_bytes, starts[k - 1]) })
+        let cand = fixed
+        way_add(mut cand, WayCost { decode: rounded(dec), download: rounded(dlc), downloaded: rounded(dlb), after: 0 })
+        if k == 0 || way_total(cand) > way_total(busiest) { busiest = cand }
+    }
+    .Some(RangeShares { scans: move found, starts: move starts, cost: busiest, whole: false, moved: move moved })
+}
+
+/// The split by the hash of a column that `found` read, for one whose values say nothing of where its rows are. Every worker reads all
+/// rows of each table, and groups and joins only its own.
+priv fn hash_shares(r: Runner, input: Plan, move found: Vec<RangedScan>, scans: Vec<FragmentScan>, workers: u64) -> Option<RangeShares> {
+    let cost = WayCost {}
+    for s in scans { way_add(mut cost, local_scan_cost(s)) }
+    for one in found {
+        let node = fragment_scan_node(input, one.key)?
+        let .Scan { table, .. } = node else { return .None }
+        // Rows in the key's order meet their group at once. Every second of them missing costs more than half of the groups saves.
+        if !(r.distributed is .Some(w) && w.view().always) && fragment_field(node, one.id) is .Some((_, field)) {
+            for s in scans { if s.key == one.key && file_ranges(r, s, field).1 { return .None } }
+        }
+        cost.after = std.u64.saturating_add(cost.after, std.u64.saturating_mul(rounded(r.stats[table].rows), hash_cost(r.columns[one.id].typ)))
+    }
+    .Some(RangeShares { scans: move found, starts: [], cost: cost, whole: false, hashed: workers })
+}
+
+/// `e` over the columns of the only scan that `p` reads. Nothing if rows of `p` don't come from single rows or groups of it.
+priv fn over_scan(p: Plan, e: exec.Ex) -> Option<exec.Ex> {
+    match p {
+        .Scan { .. } => .Some(e.clone()),
+        .Filter { input, .. } => over_scan(input, e),
+        .Project { input, items } => over_scan(input, inline_project_expr(e, items)),
+        .Aggregate { input, agg } => if agg.sets.len() > 0 || agg.grouping.len() > 0 || !e.within([k.0 for k in agg.keys]) { .None } else { over_scan(input, inline_project_expr(e, agg.keys)) },
+        _ => .None,
+    }
+}
+
+/// The key expressions of `agg` and of every grouping below it, over the scan's columns. False if there is more than one scan.
+priv fn scan_level_keys(p: Plan, agg: AggInfo, mut out: Vec<Vec<exec.Ex>>) -> bool {
+    let mine: Vec<exec.Ex> = []
+    if agg.sets.len() == 0 && agg.grouping.len() == 0 { for (_, e) in agg.keys { if over_scan(p, e) is .Some(x) { mine.push(move x) } } }
+    out.push(move mine)
+    let at: Plan = p.clone()
+    loop {
+        let next: Plan = match at {
+            .Scan { .. } => { return true }
+            .Filter { input, .. } | .Project { input, .. } => input.clone()
+            .Aggregate { input, agg: inner } => { return scan_level_keys(input, inner, mut out) }
+            _ => { return false }
+        }
+        at = move next
+    }
+}
+
+/// The split by the hash of a key that is computed from one column. It is a key of every grouping on the way to the scan, so those
+/// groups are whole too.
+@cold
+priv fn computed_shares(r: Runner, input: Plan, agg: AggInfo, scans: Vec<FragmentScan>, workers: u64) -> Option<RangeShares> {
+    if scans.len() != 1 { return .None }
+    let keys: Vec<Vec<exec.Ex>> = []
+    if !scan_level_keys(input, agg, mut keys) { return .None }
+    for at in 0..keys.len() { for e in keys[at] {
+        let ids: Vec<u64> = e.column_list()
+        if e.op == .Col || ids.len() == 0 || ids.any(|x: u64| -> bool { x != ids[0] }) || !hashes_alike(e.typ) { continue }
+        // Those of the top may have parts in several shares, which the coordinator unites.
+        if keys[1..].any(|k: Vec<exec.Ex>| -> bool { !k.contains(e) }) { continue }
+        let why: str = ""
+        let text: str = ""
+        // A text in it that looks like the place of the column would be replaced too.
+        for name in ["", "{}"] {
+            let cols: Map<u64, str> = Map.new()
+            cols.insert(ids[0], name.clone())
+            text = ex_to_sql(e, cols, Map.new(), 0, mut why)?
+            if name == "" && text.contains("{}") { return .None }
+        }
+        // The share that it fails in fails when it makes the key. A filter may leave out that row.
+        if e.risky() { text = "TRY($text)" }
+        let .Scan { ids: read, extra, .. } = fragment_scan_node(input, scans[0].key)? else { return .None }
+        if !read.contains(ids[0]) && !extra.any(|x: (u64, u64)| -> bool { x.0 == ids[0] }) { continue }
+        let one = hash_shares(r, input, [RangedScan { key: scans[0].key, id: ids[0] }], scans, workers) ?? continue
+        // Every worker computes it for all rows, which costs about as much as the hash of a text: two workers hardly gain.
+        let again: u64 = std.u64.saturating_mul(rounded(r.stats[scans[0].table].rows), HASH_TEXT)
+        let total = one.cost
+        total.after = std.u64.saturating_add(total.after, again)
+        return .Some(RangeShares { of: move text, whole: keys[0].contains(e), cost: total, ..move one })
+    } }
+    .None
+}
+
+/// The columns that groupings below `p` group by. Those groups are whole where they are split by one of them.
+priv fn inner_keys(p: Plan, mut out: Vec<u64>) {
+    if p is .Aggregate { agg, .. } { for (_, e) in agg.keys { if e.op == .Col && !out.contains(e.v.to_u64()) { out.push(e.v.to_u64()) } } }
+    for q in p.inputs() { inner_keys(q, mut out) }
+}
+
+/// The splits by ranges, one for each column that makes a difference. Groups that have the column as a key, or one equal to it, are
+/// whole in their range. Which costs the least depends on what is joined in those ranges too, so that is for the caller to say.
+priv fn ways_by_range(r: Runner, input: Plan, agg: AggInfo, scans: Vec<FragmentScan>, workers: u64) -> Vec<RangeShares> {
+    let out: Vec<RangeShares> = []
+    for (_, e) in agg.keys {
+        if e.op != .Col { continue }
+        let .Some(one) = range_shares(r, input, e.v.to_u64(), scans, workers) else { continue }
+        one.whole = true
+        add_way(mut out, move one)
+    }
+    let pairs: Vec<(u64, u64)> = []
+    all_integer_pairs(r, input, mut pairs)
+    let others: Vec<u64> = []
+    for (a, b) in pairs { for id in [a, b] { if !others.contains(id) { others.push(id) } } }
+    inner_keys(input, mut others)
+    for id in others {
+        let .Some(one) = range_shares(r, input, id, scans, workers) else { continue }
+        add_way(mut out, move one)
+    }
+    if out.len() == 0 { if computed_shares(r, input, agg, scans, workers) is .Some(one) { out.push(move one) } }
+    move out
+}
+
+/// Of two that split the same scans, only the one with whole groups or the cheaper one is worth a look.
+priv fn add_way(mut out: Vec<RangeShares>, move one: RangeShares) {
+    for i in 0..out.len() {
+        let same = out[i].scans.len() == one.scans.len() && one.scans.all(|y: RangedScan| -> bool { out[i].scans.any(|x: RangedScan| -> bool { y.key == x.key && y.id == x.id }) })
+        if !same { continue }
+        if (one.whole && !out[i].whole) || (one.whole == out[i].whole && way_total(one.cost) < way_total(out[i].cost)) { out[i] = move one }
+        return
+    }
+    out.push(move one)
+}
+
+/// What each worker's scans read, for [[SqlWriter.splits]].
+priv fn range_splits(s: RangeShares) -> Vec<Vec<SplitScan>> {
+    let out: Vec<Vec<SplitScan>> = []
+    for k in 0..s.hashed { out.push([SplitScan { key: one.key, rows: "hash(${s.of}) % ${s.hashed} = $k", column: .Some(one.id) } for one in s.scans]) }
+    if s.hashed > 0 { return move out }
+    for k in 0..s.starts.len() + 1 {
+        let text: str = if k == 0 { "{} < ${s.starts[0]}" } else if k == s.starts.len() { "{} >= ${s.starts[k - 1]}" } else { "{} >= ${s.starts[k - 1]} AND {} < ${s.starts[k]}" }
+        out.push([SplitScan { key: one.key, rows: text.clone(), column: .Some(one.id) } for one in s.scans])
+    }
+    move out
+}

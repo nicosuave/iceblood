@@ -1,0 +1,103 @@
+/// Only the first mandatory hash equality of a two-scan join is eligible.
+/// SQL producers name that pair l.c0 and r.c0 on the owner.
+namespace engine
+
+priv fn filter_equality(e: sql.Expr, depth: u64 = 0) -> Option<sql.BinaryOp> {
+    if depth > 64 { return .None }
+    let .Binary { op, left, right } = e else { return .None }
+    if op == .And {
+        if filter_equality(left, depth + 1) is .Some(found) { return .Some(found) }
+        return filter_equality(right, depth + 1)
+    }
+    if !(op is .Eq | .Same) { return .None }
+    let .Column { path: a, .. } = left else { return .None }
+    let .Column { path: b, .. } = right else { return .None }
+    if (a == ["l", "c0"] && b == ["r", "c0"]) || (a == ["r", "c0"] && b == ["l", "c0"]) {
+        return .Some(op)
+    }
+    .None
+}
+
+/// Read the generated ON clause only. WHERE on a null-extended side,
+/// disjunctions and equalities in string literals cannot justify exclusion.
+priv fn filter_comparison(plan: ExchangePlan) -> Option<sql.BinaryOp> {
+    if plan.kind != "join" || plan.inputs.len() != 2 || plan.null_aware || plan.graph || plan.reuse ||
+        plan.order is .Some(_) || plan.join is .Full | .Mark { return .None }
+    for side in plan.inputs {
+        // A prior stage may have other consumers with different demands.
+        if side.prior is .Some(_) || side.positions.len() != 0 || side.producers.len() == 0 ||
+            side.producers.len() > 32 || side.keys.len() == 0 || side.keys[0] != 0 || side.types.len() == 0 ||
+            has_twice(side.keys) || has_twice(side.ids) || side.keys.len() != plan.inputs[0].keys.len() ||
+            side.types[0] != .Int || side.ids.len() != side.types.len() { return .None }
+        for k in side.keys { if k >= side.types.len() { return .None } }
+    }
+    for j in 0..plan.inputs[0].keys.len() {
+        let a: view ExchangeInput = plan.inputs[0]
+        let b: view ExchangeInput = plan.inputs[1]
+        if a.types[a.keys[j]] != b.types[b.keys[j]] { return .None }
+    }
+    let .Ok(q) = try sql.parse("SELECT * FROM a AS l JOIN b AS r ${plan.tail}") else { return .None }
+    let .Select { select } = q.body else { return .None }
+    if select.from.len() != 1 { return .None }
+    let .Join { on, .. } = select.from[0] else { return .None }
+    if on.len() != 1 { return .None }
+    filter_equality(on[0])
+}
+
+/// Check the pristine task inventory before dividing it into waves. Only a
+/// task for this consumer occurrence may have its SQL replaced.
+priv fn filter_tasks(plan: ExchangePlan, tasks: Vec<ExchangeTask>) -> bool {
+    let at: u64 = 0
+    for i in 0..plan.inputs.len() {
+        let side: view ExchangeInput = plan.inputs[i]
+        for j in 0..side.producers.len() {
+            if at >= tasks.len() { return false }
+            let t: view ExchangeTask = tasks[at]
+            let p: view Producer = side.producers[j]
+            if t.input != .Some(i) || t.worker != j || t.types != side.types || t.max_rows != p.max_rows ||
+                t.sql != p.sql || t.collect_domain ||
+                t.relay is .Some(_) || t.partial_groups || t.original_rows is .Some(_) ||
+                t.logical_owner is .Some(_) || t.owner_offset != 0 { return false }
+            at += 1
+        }
+    }
+    at == tasks.len()
+}
+
+/// Check the selected attempt and routing before using its
+/// evidence, even for a producer with no runs.
+priv fn filter_attempt(w: WorkerPool, root: str, index: u64, reply: ExchangeReply, s: ExchangeSpill) -> bool {
+    if s.retained is .Some(_) || s.order is .Some(_) { return false }
+    let prefix = "$root/p$index-"
+    let suffix: str = if w.worker_writes { "/runs" } else { "" }
+    if !s.dir.starts_with(prefix) || !s.dir.ends_with(suffix) || s.dir.len() != prefix.len() + 32 + suffix.len() { return false }
+    partition_id(s.dir[prefix.len()..prefix.len() + 32])
+}
+
+priv fn scoped_domain(w: WorkerPool, root: str, side: ExchangeInput, buckets: Vec<u64>, made: Vec<ExchangeReply>)
+    -> Option<JoinDomain> fails { exec.Error }
+{
+    if made.len() != side.producers.len() { fail wrong("missing distributed filter builder") }
+    let seen: Vec<str> = []
+    let available = true
+    for i in 0..made.len() {
+        let reply: view ExchangeReply = made[i]
+        let .Some(s) = reply.spill else { fail wrong("missing distributed filter receipt") }
+        if !s.closed || s.failed || !filter_attempt(w, root, i, reply, s) || seen.contains(s.dir) ||
+            s.keys != side.keys || s.buckets != buckets || s.rows.len() != w.urls.len() ||
+            s.paths.len() != s.rows.len() || reply.rows > side.producers[i].max_rows {
+            fail wrong("wrong distributed filter inventory")
+        }
+        seen.push(s.dir.clone())
+        let left = reply.rows
+        for d in 0..s.rows.len() {
+            if s.rows[d] > left || (s.rows[d] == 0) != (s.paths[d].len() == 0) { fail wrong("invalid distributed filter partition") }
+            left -= s.rows[d]
+        }
+        if left != 0 { fail wrong("incomplete distributed filter receipt") }
+        if s.domain is .None { available = false }
+    }
+    // A missing advisory summary does not invalidate a complete data run.
+    if !available { return .None }
+    .Some(global_domain(made, side.producers.len())?)
+}

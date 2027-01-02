@@ -1,0 +1,280 @@
+namespace engine
+
+test "exchange admission leaves room for state growth and bounds the coordinator gather before dispatch" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let a = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+        let b = Plan.Scan { table: 1, ids: [3], fields: [0], filter: [], extra: [] }
+        let join = JoinInfo { kind: .Left, on: [level(0, 3, .Int)] }
+        let .Some(plan) = exchange_pair(r, a, b, join, [0, 1], 2) else { assert false; return }
+        let frame = exchange_memory(frame_budget(plan.types))
+        r.ctx.limit_memory(frame, "/runs")
+        assert !exchange_fits(r.ctx, plan)
+        let admitted = exchange_transition(plan) + r.ctx.held()
+        r.ctx.limit_memory(admitted, "/runs")
+        assert exchange_fits(r.ctx, plan)
+        plan.inputs[1].producers[0].max_rows = std.u64.MAX
+        assert !exchange_fits(r.ctx, plan)
+        assert replica_state(std.u64.MAX, 1) == std.u64.MAX
+        assert replica_state(1, std.u64.MAX) == std.u64.MAX
+
+        let call = exec.WindowCall { id: 2, kind: .Aggregate(.Count), args: [], partition: [0], order: [], from: .Start, to: .Peers }
+        let .Some(window) = exchange_window(r, a, [], [call], .None, 2) else { assert false; return }
+        r.ctx.limit_memory(268_435_456, "/runs")
+        window.inputs[0].producers[0].max_rows = std.u64.MAX
+        assert !exchange_fits(r.ctx, window)
+        assert exchange_fits(r.ctx, window, false)
+        let order = exec.SortKey { id: 2, descending: true, nulls_first: false }
+        let .Some(top) = rank_owner(move window, [], [order], 50) else { assert false; return }
+        assert exchange_fits(r.ctx, top)
+    }
+}
+
+test "exchange grants cover all producers and charge retained runs" {
+    let small = ExchangeTask { sql: "", worker: 0, max_rows: 1, types: [.Int], input: .Some(0) }
+    let large = ExchangeTask { sql: "", worker: 1, max_rows: std.u64.MAX, types: [.Int, .Text], input: .Some(0) }
+    let tasks: Vec<ExchangeTask> = [move small, move large]
+    divide_exchange_quota(mut tasks, std.u64.MAX)
+    assert tasks[0].quota > 0 && tasks[0].quota < tasks[1].quota
+    assert tasks[0].quota <= std.u64.MAX - tasks[1].quota
+    let total = tasks[0].quota + tasks[1].quota
+    check_wave_quota(tasks, [], total)?
+    assert (try check_wave_quota(tasks, [], total - 1)) is .Err(_)
+    // What owners send goes to the coordinator's spill store and needs no grant, however much it is.
+    for task in mut tasks { task.input = .None }
+    check_wave_quota(tasks, [ExchangeReply { ipc: 2 * EXCHANGE_GATHER_BYTES }], 0)?
+}
+
+test "a terminal partial join reads each probe once and can keep the hash routes after a late wide build" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let a = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+        let b = Plan.Scan { table: 1, ids: [3], fields: [0], filter: [], extra: [] }
+        let join = JoinInfo { kind: .Left, on: [level(0, 3, .Int)] }
+        let input = Plan.Join { left: move a, right: move b, join: move join }
+        let agg = AggInfo { keys: [], aggs: [exec.Agg { id: 6, kind: .Count, arg: [] }] }
+        let .Some(plan) = reduce_join(exchange_runner(), input, agg, 2) else { assert false; return }
+        let tasks = producer_tasks(plan, 4_194_304)
+        assert tasks.len() == 4
+        let made: Vec<ExchangeReply> = []
+        for i in 0..tasks.len() {
+            let path = "$dir/p$i"
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            let spill = exchange_spill(path, [0], 1, 2, tasks[i].quota)?
+            let n: u64 = if tasks[i].input == .Some(0) { 1024 } else { 1 }
+            tasks[i].max_rows = n
+            let batch = exec.Rows.of(n, [exec.Col { typ: .Int, vals: [k.to_i64() for k in 0..n] }])
+            spill_exchange(mut spill, batch)?
+            finish_spill(mut spill)?
+            made.push(ExchangeReply { rows: n, decoded: 8 * n, spill: .Some(move spill) })
+        }
+        let routes = destinations(tasks, made, 2, 2, exchange_buckets(2))?
+        let .Some((owners, build, charge)) = broadcast_join(plan, routes, tasks, made, 1024) else { assert false; return }
+        assert build == 1 && charge == 128 && owners.len() == 2
+        for owner in owners {
+            // Both build copies of key zero match. The other 1023 rows survive once.
+            assert told_in(dir, owner.sql)? == ["1025|1025"]
+        }
+        made[3].decoded = 4096
+        assert broadcast_join(plan, routes, tasks, made, 1024) is .None
+        let hash = owner_tasks(plan, routes)?
+        assert hash.len() == 2
+        let together = "select sum(c0) from (${hash[0].sql} union all ${hash[1].sql}) as partials"
+        assert told_in(dir, together)? == ["2050"]
+        made[3].decoded = 8
+        plan.join = .Full
+        assert broadcast_join(plan, routes, tasks, made, 1024) is .None
+        plan.join = .Inner
+        plan.combine = .None
+        assert broadcast_join(plan, routes, tasks, made, 1024) is .None
+        assert !prefer_replica(700, 100, 8, 100, 100)
+        assert prefer_replica(701, 100, 8, 100, 100)
+        assert !prefer_replica(701, 100, 8, 101, 100)
+    }
+}
+
+test "coordinator exchange lanes match receipt producers, row-bounded owners and unlimited text owners" {
+    let .Some(w) = WorkerPool.new(["https://a", "https://b", "https://c", "https://d"], "") else { assert false; return }
+    assert w.exchange("/runs", 256, true)
+    let types: Vec<exec.Type> = [.Int, .Text, .Decimal { precision: 18, scale: 2 }, .Text]
+    let side = ExchangeInput {
+        producers: [Producer { sql: "SELECT 1", max_rows: 1_000_000 } for _ in 0..4u64],
+        table: 0, stats: scan.ScanStats {}, ids: [0, 1, 2, 3], types: types.clone(), keys: [0],
+    }
+    let plan = ExchangePlan {
+        inputs: [move side], items: ["l.c0 AS c0"], tail: "GROUP BY 1",
+        ids: [0, 1, 2, 3], types: types.clone(), kind: "group", check_keys: [0],
+    }
+    // 4 receipt producers at 256 MB must all run concurrently in one wave.
+    let producers = producer_tasks(plan, w.exchange_bytes)
+    assert producers.len() == 4
+    assert wave_width(w, producers, plan, 256_000_000) == 4
+    // Collecting a join domain adds its bounded reserve while still fitting 4 producers at 256 MB.
+    let plain_lane = task_lane(w, producers[0], plan)
+    producers[0].collect_domain = true
+    assert task_lane(w, producers[0], plan) == plain_lane + DOMAIN_BUFFER
+    assert wave_width(w, producers, plan, 256_000_000) == 4
+
+    // Owner with top 20 uses 20-row frames instead of 65,536-row frames, keeping the 8 MiB text bound.
+    let numeric: Vec<exec.Type> = [.Decimal { precision: 18, scale: 2 } for _ in 0..16u64]
+    let top_plan = ExchangePlan {
+        inputs: [], items: [], tail: "", ids: [i for i in 0..16u64], types: numeric.clone(), kind: "sort", top: 20,
+    }
+    let top_owners: Vec<ExchangeTask> = [ExchangeTask { sql: "SELECT 1", worker: i, max_rows: 1_000_000, types: numeric.clone() } for i in 0..8u64]
+    assert task_frame(w, top_owners[0], top_plan) == frame_budget(numeric, 20)
+    assert task_frame(w, top_owners[0], top_plan) < frame_budget(numeric)
+    assert wave_width(w, top_owners, top_plan, 256_000_000) == 8
+    // Text owner with top 20 keeps the 8 MiB text bound.
+    let text_top_plan = ExchangePlan { inputs: [], items: [], tail: "", ids: [0, 1], types: [.Int, .Text], kind: "sort", top: 20 }
+    let text_top_task = ExchangeTask { sql: "SELECT 1", worker: 0, max_rows: 1_000_000, types: [.Int, .Text] }
+    assert task_frame(w, text_top_task, text_top_plan) == 20 * 18 + RECEIPT_CAP + 8_388_608
+
+    // Unlimited text owner stays unchanged (full 65,536-row frame + 8 MiB text bound).
+    let text_plan = ExchangePlan { inputs: [], items: [], tail: "", ids: [0, 1], types: [.Int, .Text], kind: "group" }
+    let text_task = ExchangeTask { sql: "SELECT 1", worker: 0, max_rows: 1_000_000, types: [.Int, .Text] }
+    assert task_frame(w, text_task, text_plan) == 65_536 * 19 + 8_388_608
+    assert task_lane(w, text_task, text_plan) == exchange_memory(65_536 * 19 + 8_388_608)
+    assert wave_width(w, [text_task.clone() for _ in 0..8u64], text_plan, 256_000_000) == 256_000_000 / exchange_memory(65_536 * 19 + 8_388_608)
+
+    // Gather of 4 x 100 text rows (e.g. Q18 LIMIT 100) at 256 MB runs all 4 workers concurrently.
+    let q18_types: Vec<exec.Type> = [.Text, .Int, .Int, .Date, .Decimal { precision: 18, scale: 2 }, .Decimal { precision: 38, scale: 2 }]
+    let gather_plan = ExchangePlan { inputs: [], items: [], tail: "", ids: [0, 1, 2, 3, 4, 5], types: q18_types.clone(), kind: "scan" }
+    let bounded_gathers: Vec<ExchangeTask> = [ExchangeTask { sql: "SELECT 1", worker: i, max_rows: 100, types: q18_types.clone() } for i in 0..4u64]
+    assert task_frame(w, bounded_gathers[0], gather_plan) == frame_budget(q18_types, 100)
+    assert wave_width(w, bounded_gathers, gather_plan, 256_000_000) == 4
+    // Without a LIMIT, the gather keeps the full lane.
+    let unbounded_gathers: Vec<ExchangeTask> = [ExchangeTask { sql: "SELECT 1", worker: i, max_rows: 1u64 << 40, types: q18_types.clone() } for i in 0..4u64]
+    assert task_lane(w, unbounded_gathers[0], gather_plan) == exchange_memory(frame_budget(q18_types))
+    assert wave_width(w, unbounded_gathers, gather_plan, 256_000_000) < 4
+}
+
+priv layer OversizedWorker(door: i32, body: Vec<u8>): std.sys.Net needs { std.sys.Net, std.sim.NetCtrl, std.sim.ClockCtrl } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if from + n < tx.len() { return n }
+        let now = std.sim.ClockCtrl.peek_ns()
+        let peer = std.sim.NetCtrl.accept(door, true, now, false)?
+        let req = std.sim.NetCtrl.recv_chunk(peer, 65536, now, std.sim.NetDecision {})?
+        let info = "{\"name\":\"iceblood\",\"version\":\"${version.NUMBER}\",\"protocol\":1}"
+        let reply = if std.bytes.starts_with(req, "GET /v1/server ") {
+            std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${info.len()}\r\n\r\n$info")
+        } else if std.bytes.starts_with(req, "POST /v1/query ") {
+            let out = std.bytes.Bytes.new()
+            out.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.apache.arrow.stream\r\nIceblood-Query-Id: lane-test\r\nContent-Length: ${body.len()}\r\n\r\n")
+            out.push_bytes(body)
+            out.into_vec()
+        } else {
+            std.bytes.of_str("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        }
+        let _ = std.sim.NetCtrl.send_chunk(peer, reply, now, std.sim.NetDecision {})?
+        std.sim.NetCtrl.close(peer, now)?
+        n
+    }
+    ..
+}
+
+priv fn run_oversized_exchange(door: i32, body: Vec<u8>, w: WorkerPool, task: ExchangeTask, plan: ExchangePlan, cx: exec.Context) -> Result<(), ExchangeError>
+    needs { std.sys.Fs, objstore.Host, std.sim.NetCtrl, std.sim.ClockCtrl }
+{
+    provide { OversizedWorker(door, body) } {
+        let stop_flag = std.sync.Atomic.new(false)
+        let stop = client.Cancellation { query: stop_flag, stage: stop_flag }
+        let reply = ExchangeReply {}
+        try exchange_request(w, 0, "/runs", 0, "lane-test", task, plan, [], cx, stop, mut reply)
+    }
+}
+
+test "a reply larger than its reserved lane is refused before decoding" {
+    let .Some(w) = WorkerPool.new(["http://127.0.0.1:8123", "http://127.0.0.1:8124"], "") else { assert false; return }
+    assert w.exchange("/runs", 256, true)
+    let plan = ExchangePlan { inputs: [], items: [], tail: "", ids: [0], types: [.Int], kind: "sort", top: 20 }
+    let producer = ExchangeTask { sql: "SELECT 1", worker: 0, max_rows: 1000, types: [.Int], input: .Some(0) }
+    let owner = ExchangeTask { sql: "SELECT 1", worker: 0, max_rows: 1000, types: [.Int] }
+    let receipt_limit = lane_message_limit(w, producer, plan, 256_000_000)
+    assert receipt_limit == RECEIPT_CAP
+    check_lane_frame(receipt_limit, receipt_limit)?
+    assert (try check_lane_frame(receipt_limit + 1, receipt_limit)) is .Err(.Query { what, .. }) && what.contains("exceeds its reserved lane")
+    let owner_limit = lane_message_limit(w, owner, plan, 256_000_000)
+    assert owner_limit == frame_budget([.Int], 20)
+    assert (try check_lane_frame(owner_limit + 1, owner_limit)) is .Err(.Query { what, .. }) && what.contains("exceeds its reserved lane")
+    // Reduced text lane stays capped at its reservation when a normal lane does not fit in free memory.
+    let wide_plan = ExchangePlan { inputs: [], items: [], tail: "", ids: [0, 1], types: [.Int, .Text], kind: "sort", top: 20 }
+    let wide_owner = ExchangeTask { sql: "SELECT 1", worker: 0, max_rows: 1000, types: [.Int, .Text] }
+    let tight = lane_message_limit(w, wide_owner, wide_plan, exchange_memory(frame_budget([.Int, .Text])) - 1)
+    assert tight == frame_budget([.Int, .Text], 20)
+    assert (try check_lane_frame(tight + 1, tight)) is .Err(.Query { what, .. }) && what.contains("exceeds its reserved lane")
+
+    // Wire-level test: a 10,000-row BIGINT batch (~80 KB) exceeds both a top-20 owner lane and a receipt lane.
+    let schema = arrow.Schema.new([arrow.Field.new("c0", .Int64, true)])
+    let b = arrow.Int64Builder.new()
+    for i in 0..10_000u64 { b.append(i.to_i64()) }
+    let batch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+    let stream = arrow.write_stream(schema, [move batch])?
+    assert stream.len() > owner_limit && stream.len() > receipt_limit
+    let cx = exec.Context.new(1)
+    provide { std.sys.SystemFs, std.sys.SystemProcess, objstore.NoFiles, rowsource.NoRuntime, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, std.sys.TlsRoots.Empty } {
+        cx.limit_memory(256_000_000, "/runs")
+        std.sim.Env.seed(1)
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let door = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(8123), std.sys.ListenOptions {})?
+        let got_owner = run_oversized_exchange(door, stream.view_of().to_vec(), w, owner, plan, cx)
+        assert got_owner is .Err(.Stage(.Query { what, .. })) && what.contains("exceeds its reserved lane")
+        let got_prod = run_oversized_exchange(door, stream.view_of().to_vec(), w, producer, plan, cx)
+        assert got_prod is .Err(.Stage(.Query { what, .. })) && what.contains("exceeds its reserved lane")
+        std.sim.NetCtrl.close(door, std.sim.ClockCtrl.peek_ns())?
+    }
+}
+
+test "worker state admission uses advertised worker memory and smallest of unequal workers" {
+    let big = client.ServerInfo { name: "iceblood", version: "t", protocol: 1, max_streams: 1, parameters: true, worker_memory_bytes: .Some(1_000_000_000), worker_threads: .Some(4) }
+    let small = client.ServerInfo { name: "iceblood", version: "t", protocol: 1, max_streams: 1, parameters: true, worker_memory_bytes: .Some(96_000_000), worker_threads: .Some(1) }
+    let silent = client.ServerInfo { name: "iceblood", version: "t", protocol: 1, max_streams: 1, parameters: true }
+    // Unequal workers keep the smallest memory and thread count.
+    let (u_mem, u_thr) = summarize_worker_caps([.Some(big.clone()), .Some(small)], 512_000_000, 8)
+    assert u_mem == .Some(96_000_000) && u_thr == .Some(1)
+    // A worker that advertises nothing falls back to the coordinator's own numbers.
+    let (none_mem, none_thr) = summarize_worker_caps([.Some(silent.clone()), .Some(silent.clone())], 96_000_000, 4)
+    assert none_mem is .None && none_thr is .None
+    let (mix_mem, mix_thr) = summarize_worker_caps([.Some(big.clone()), .Some(silent.clone())], 96_000_000, 2)
+    assert mix_mem == .Some(96_000_000) && mix_thr == .Some(2)
+
+    // Construct a 3-way join whose worker state (`exchange_transition`) needs ~300 MB while its
+    // coordinator output lane (`frame_budget([.Int], 65_536)`) fits easily inside 96 MB.
+    let probe = ExchangeInput { producers: [Producer { sql: "SELECT 1", max_rows: 100_000 }], table: 0, stats: scan.ScanStats {}, ids: [0], types: [.Int], keys: [0] }
+    let build = ExchangeInput { producers: [Producer { sql: "SELECT 1", max_rows: 100_000 }], table: 1, stats: scan.ScanStats {}, ids: [1], types: [.Int], keys: [0] }
+    let rep = ExchangeInput { producers: [Producer { sql: "SELECT 1", max_rows: 4_000_000 }], table: 2, stats: scan.ScanStats {}, ids: [2], types: [.Int], keys: [0] }
+    let plan = ExchangePlan {
+        inputs: [move probe, move build, move rep], items: ["t0.c0 AS c0"], tail: "",
+        ids: [0], types: [.Int], kind: "join", check_keys: [0],
+    }
+    let need = exchange_transition(plan)
+    assert need > 250_000_000 && need < 400_000_000
+
+    let cx = exec.Context.new(1)
+    provide { std.sys.SystemFs } {
+        // Coordinator 96 MB + workers 1 GB accepts the ~300 MB state plan.
+        cx.limit_memory(96_000_000, "/runs")
+        assert exchange_fits(cx, plan, true, .Some(1_000_000_000))
+        // Without worker advertisement, 96 MB coordinator refuses as before.
+        assert !exchange_fits(cx, plan)
+        // Coordinator 1 GB + workers 96 MB refuses the ~300 MB state plan and names bytes needed and free.
+        cx.limit_memory(1_000_000_000, "/runs")
+        assert !exchange_fits(cx, plan, true, .Some(96_000_000))
+        let .Some(issue) = exchange_fit_issue(cx, plan, 96_000_000) else { assert false; return }
+        assert issue.contains("$need") && issue.contains("96000000")
+        // Without worker advertisement on 1 GB coordinator, today's plan accepts.
+        assert exchange_fits(cx, plan)
+    }
+}
+
+test "a grouping is priced by the groups that are expected" {
+    let side = ExchangeInput { producers: [Producer { sql: "SELECT 1", max_rows: 1u64 << 40 } for _ in 0..4], table: 0, stats: scan.ScanStats {}, ids: [0, 1], types: [.Text, .Int], keys: [0] }
+    let unknown = ExchangePlan { inputs: [move side], items: ["c0", "c1"], tail: "GROUP BY 1", ids: [0, 1], types: [.Text, .Int], kind: "group", check_keys: [0] }
+    let few = ExchangePlan { expected: 1024, ..unknown.clone() }
+    let many = ExchangePlan { expected: 1u64 << 30, ..unknown.clone() }
+    assert exchange_transition(few) < 96_000_000
+    assert exchange_transition(few) < exchange_transition(unknown)
+    assert exchange_transition(many) == exchange_transition(unknown)
+}

@@ -1,0 +1,326 @@
+/// Compare critical-path bytes. Price a pass over projected compressed data
+/// and decoded columns, each materialization and read, and the coordinator's
+/// merge. Assume equal per-host capacity and use the busiest assignment.
+namespace engine
+
+priv struct PlacementWork {
+    priv local: u64 = 0,
+    priv busiest: u64 = 0,
+    priv tasks: u64 = 0,
+    priv trip: u64,
+    priv workers: u64,
+    priv worker_writes: bool,
+    priv quota: u64,
+    /// Coordinator free memory (for gathered results).
+    priv room: u64,
+    /// Worker free memory (for per-worker exchange state).
+    priv worker_room: u64 = 0,
+}
+
+/// Charge actual assignments after manifest pruning. A split can read a
+/// boundary group twice. With unknown group counts price the full file.
+priv fn placement_scan(mut work: PlacementWork, t: tabular.Table, st: TableStats, spec: scan.ScanSpec, groups: WorkerGroups) -> bool {
+    if st.partly || (st.unread.len() > 0 && scan.may_list(t, spec, st.unread)) { return false }
+    let files = scan.files_for(t, spec, st.files, st.scans)
+    let fields: Vec<i32> = []
+    let types: Vec<exec.Type> = []
+    for c in spec.columns {
+        if c.field_id > 0 && !fields.contains(c.field_id) { fields.push(c.field_id) }
+        types.push(if c.kind == .Str { .Text } else if c.wide { .Whole(.I128) } else { .Int })
+    }
+    let .Some(batches) = scan_batches(t, files, work.workers, fields, true, groups) else { return false }
+    let width = exchange_row_width(types)
+    let indices: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let f: view tabular.Entry = files[i]
+        if f.size == 0 { return false }
+        indices.insert(f.url.clone(), i)
+        let read = std.u64.saturating_add(split_bytes(f, fields), scan.foot_of(f).footer)
+        work.local = std.u64.saturating_add(work.local, std.u64.saturating_add(read, std.u64.saturating_mul(width, f.rows)))
+    }
+    let peak: u64 = 0
+    for b in batches {
+        let bytes = std.u64.saturating_mul(width, b.rows)
+        for path in b.paths {
+            let .Some(i) = indices.lookup(path) else { return false }
+            let f: view tabular.Entry = files[i]
+            let read = split_bytes(f, fields)
+            if b.span is .Some(_) && f.groups > 0 && f.rows > 0 {
+                let part = rounded(read.to_f64() * b.rows.to_f64() / f.rows.to_f64())
+                read = std.num.min(read, std.u64.saturating_add(part, read / f.groups))
+            }
+            bytes = std.u64.saturating_add(bytes, std.u64.saturating_add(read, scan.foot_of(f).footer))
+        }
+        peak = std.num.max(peak, bytes)
+    }
+    work.busiest = std.u64.saturating_add(work.busiest, peak)
+    work.tasks += batches.len()
+    true
+}
+
+priv fn placement_work(r: Runner, p: Plan, w: WorkerPool, net: objstore.TransportStats) -> Option<PlacementWork> {
+    let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in r.tables]
+    note_scans(p, r.tables, r.columns, mut wants)
+    for i in 0..r.shared.len() {
+        if i >= r.uses.len() || i >= r.made.len() { return .None }
+        if r.uses[i] > 0 && r.made[i] is .None { note_scans(r.shared[i], r.tables, r.columns, mut wants) }
+    }
+    // Storage RTT is a proxy, not a measurement of worker RPC latency.
+    // Use the same bounded byte equivalent as scan scheduling when cold.
+    let room = std.u64.saturating_sub(r.ctx.memory(), r.ctx.held())
+    let work = PlacementWork {
+        trip: objstore.round_trip_bytes(net.ttfb_ns, net.conn_bps), workers: w.urls.len(),
+        worker_writes: w.worker_writes, quota: w.exchange_bytes, room: room,
+        worker_room: pool_worker_memory(w, r.ctx),
+    }
+    for i in 0..wants.len() {
+        for spec in wants[i].specs {
+            if !placement_scan(mut work, r.tables[i].table, r.stats[i], spec, r.worker_groups) { return .None }
+        }
+    }
+    if work.tasks == 0 || work.local == std.u64.MAX { return .None }
+    .Some(move work)
+}
+
+/// The in-memory partial protocol cannot retry locally after accepting an
+/// oversized result. Bound integer key domains from every contributing file,
+/// including a NULL group. Otherwise the physical row count is the bound.
+priv fn placement_domain(p: exec.Pipeline, id: u64) -> Option<u64> {
+    let .Scan { rel: .Listed { table, files, .. }, spec, ids, .. } = p.source else { return .None }
+    let col = id
+    for k in 0..p.steps.len() {
+        if p.steps[p.steps.len() - 1 - k] is .Compute { items } {
+            for (key, e) in items {
+                if key != col { continue }
+                if e.op != .Col { return .None }
+                col = e.v.to_u64()
+                break
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        if ids[i] != .Some(col) { continue }
+        let field = table.field_by_id(spec.columns[i].field_id)?
+        if !(field.typ is .Int | .Long) { return .None }
+        let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+        for f in files {
+            let (a, b) = file_bounds(f, field)?
+            if a > b { return .None }
+            lo = std.num.min(lo, a)
+            hi = std.num.max(hi, b)
+        }
+        if hi < lo { return .None }
+        let span = (hi ^ std.i64.MIN).to_u64() - (lo ^ std.i64.MIN).to_u64()
+        return .Some(std.u64.saturating_add(span, 2))
+    }
+    .None
+}
+
+priv fn placement_partials(p: exec.Pipeline, batches: Vec<ScanBatch>, cap: u64) -> Option<u64> {
+    let .Aggregate { keys, aggs, sets, grouping } = p.finish else { return .None }
+    if sets.len() > 0 || grouping.len() > 0 { return .None }
+    let distinct = distinct_inputs(p.finish)
+    let unique = distinct is .Some(_)
+    let group: Vec<u64> = distinct ?? keys.clone()
+    // AVG occupies SUM and COUNT slots. Every value needs at most two
+    // words and a validity bit. Use the same IPC slack as raw gathers.
+    let columns = if unique { group.len() } else { keys.len() + aggs.len() + aggs.count(|a: exec.Agg| -> bool { a.kind == .Avg }) }
+    let domain: u64 = 1
+    for key in group { domain = std.u64.saturating_mul(domain, placement_domain(p, key) ?? std.u64.MAX) }
+    let total: u64 = 0
+    for b in batches {
+        let rows = if group.len() == 0 { 1 } else { std.num.min(b.rows, domain) }
+        if rows > PARTIAL_GROUPS || std.u64.saturating_mul(rows + 64, columns * 17) > cap { return .None }
+        total = std.u64.saturating_add(total, rows)
+    }
+    .Some(total)
+}
+
+priv struct PlacementPrices {
+    priv reduction: Option<u64> = .None,
+    priv exchange: Option<u64> = .None,
+    priv retained: Option<u64> = .None,
+    priv refusal: str = "no supported split",
+}
+
+/// A local continuation reads the intermediate and may spill it. Charge
+/// both the spill and the reread of the portion that exceeds available RAM.
+priv fn placement_pass(bytes: u64, room: u64) -> u64 {
+    std.u64.saturating_add(bytes, std.u64.saturating_mul(2, std.u64.saturating_sub(bytes, room)))
+}
+
+priv fn placement_reduction(r: Runner, input: Plan, agg: AggInfo, workers: u64) -> Option<u64> needs { std.tasks.Tasks } {
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
+    let from = exchange_pipe(r, input)?
+    let .Scan(d) = from.source else { return .None }
+    let items: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in agg.keys if e.op != .Col || e.v.to_u64() != id]
+    if items.len() > 0 { from.steps.push(.Compute { items: move items }) }
+    let end: exec.Finish = .Aggregate { keys: [id for (id, _) in agg.keys], aggs: agg.aggs.clone(), sets: [], grouping: [] }
+    let pipe = exec.Pipeline { source: source_of(r, from), steps: move from.steps, finish: move end }
+    let g = gather_plan(r, mut pipe, d.table, workers)?
+    if g.raw || g.limits.len() > 0 { return .None }
+    let (batches, _) = worker_batches(r, pipe, d.table, workers)?
+    let rows = placement_partials(pipe, batches, g.cap)?
+    .Some(std.u64.saturating_mul(rows, exchange_row_width(g.types)))
+}
+
+priv fn placement_owner(r: Runner, p: Plan, n: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    match p {
+        .Aggregate { input, agg } => {
+            if reduce_join(r, input, agg, n) is .Some(owner) { return .Some(move owner) }
+            if agg.keys.len() == 0 {
+                let from = exchange_pipe(r, input)?
+                let .Scan(d) = from.source else { return .None }
+                let end: exec.Finish = .Aggregate { keys: [], aggs: agg.aggs.clone(), sets: agg.sets.clone(), grouping: agg.grouping.clone() }
+                let pipe = exec.Pipeline { source: source_of(r, from), steps: move from.steps, finish: move end }
+                return exchange_distinct(r, pipe, d.table, n)
+            }
+            rankable_owner(r, p, n)
+        }
+        .Set { .. } => exchange_set(r, p, n),
+        .Sort { input, keys, limit: .None, offset: 0 } => exchange_sort(r, input, keys, n),
+        .Sort { input, keys, limit: .Some(k), offset } => .Some(exchange_top(r, input, keys, std.u64.saturating_add(k, offset), n)?.0),
+        _ => rankable_owner(r, p, n),
+    }
+}
+
+/// Count hidden columns on the wire, and all intermediate storage. Owner
+/// admission still uses the real frame grants and receipts at execution.
+priv fn placement_exchange(work: PlacementWork, stages: Vec<ExchangePlan>, rows: u64, output: u64,
+    mut prices: PlacementPrices) -> Option<u64>
+{
+    let spill: u64 = 0
+    let cost = work.busiest
+    let tasks = work.tasks
+    let previous: Vec<u64> = []
+    for i in 0..stages.len() {
+        let stage: view ExchangePlan = stages[i]
+        let wroom = if work.worker_room > 0 { work.worker_room } else { work.room }
+        let lanes = std.num.min(work.workers, wroom / std.num.max(1, exchange_transition(stage)))
+        if lanes == 0 { prices.refusal = "owner memory"; return .None }
+        let input: u64 = 0
+        let count: u64 = 0
+        for side in stage.inputs {
+            let n = if side.prior is .Some(k) {
+                if k >= previous.len() { return .None }
+                previous[k]
+            } else if side.producers.len() == 0 {
+                if i == 0 { return .None }
+                previous[i - 1]
+            } else { exchange_input_rows(side) }
+            count = std.u64.saturating_add(count, n)
+            input = std.u64.saturating_add(input, std.u64.saturating_mul(n, exchange_row_width(side.types)))
+        }
+        spill = std.u64.saturating_add(spill, input)
+        if spill > work.quota { prices.refusal = "projected spill exceeds exchange quota"; return .None }
+        // Coordinator-written runs gather every producer before the
+        // owners can read them. Only worker writers share that pass.
+        let writes = if work.worker_writes { input / lanes } else { std.u64.saturating_mul(2, input) }
+        cost = std.u64.saturating_add(cost, std.u64.saturating_add(writes, input / lanes))
+        tasks += work.workers
+        let terminal = i + 1 == stages.len()
+        let n = if terminal { output } else if i == 0 { rows } else { count }
+        previous.push(n)
+        if terminal {
+            let copies = if stage.combine is .Some(_) || stage.top > 0 { work.workers } else { 1 }
+            let gathered = std.u64.saturating_mul(std.u64.saturating_mul(n, copies), exchange_row_width(stage.types))
+            if gathered > EXCHANGE_GATHER_BYTES { prices.refusal = "projected result exceeds gather limit"; return .None }
+            cost = std.u64.saturating_add(cost, placement_pass(gathered, work.room))
+        }
+    }
+    .Some(std.u64.saturating_add(cost, std.u64.saturating_mul(tasks, work.trip)))
+}
+
+priv fn placement_stages(r: Runner, p: Plan) -> Option<Vec<ExchangePlan>> needs { std.tasks.Tasks } {
+    let n = chain_workers(r)?
+    if adaptive_enabled(r) && remote_graph(r, p) is .Some(g) { return .Some(move g.stages) }
+    let ExchangeChain { first, stages: later } = planned_chain(r, p, n)?
+    let stages: Vec<ExchangePlan> = [move first]
+    stages.append_move(move later)
+    .Some(move stages)
+}
+
+/// Compare the first complete operator with keeping its output on workers.
+/// Projections and a final coordinator sort need not be distributed.
+priv fn placement_prices(mut r: Runner, p: Plan, work: PlacementWork, mut prices: PlacementPrices) -> u64
+    needs { std.tasks.Tasks }
+{
+    if p is .Project { input, .. } { return placement_prices(mut r, input, work, mut prices) }
+    if p is .Aggregate { input, agg } {
+        if placement_reduction(r, input, agg, work.workers) is .Some(bytes) {
+            let dispatch = std.u64.saturating_mul(work.tasks, work.trip)
+            let merge = std.u64.saturating_add(bytes, placement_pass(bytes, work.room))
+            prices.reduction = .Some(std.u64.saturating_add(work.busiest, std.u64.saturating_add(dispatch, merge)))
+        } else { prices.refusal = "unsupported or unbounded partials" }
+    }
+    let output = rounded(quiet_guess(mut r, p))
+    if exchange_workers(r) is .Some(n) && placement_owner(r, p, n) is .Some(owner) {
+        if exchange_fits(r.ctx, owner, true, .Some(work.worker_room)) {
+            let price = placement_exchange(work, [move owner], output, output, mut prices)
+            prices.exchange = price
+        } else { prices.refusal = "owner memory or gather limit" }
+    } else if prices.reduction is .None {
+        if p is .Sort { input, .. } { return placement_prices(mut r, input, work, mut prices) }
+        let rows = match p {
+            .Aggregate { input, .. } | .Window { input, .. } => placement_prices(mut r, input, work, mut prices),
+            _ => output,
+        }
+        if placement_stages(r, p) is .Some(stages) {
+            let price = placement_exchange(work, stages, rows, output, mut prices)
+            prices.retained = price
+        }
+    }
+    output
+}
+
+priv fn placement_quote(price: Option<u64>) -> str {
+    if price is .Some(n) { return "$n" }
+    "unavailable"
+}
+
+/// Narrow only this runner's pool. A forced run bypasses the policy entirely.
+/// On equal costs prefer local, then a bounded reduction, then one exchange.
+priv fn select_placement(mut r: Runner, p: Plan, net: objstore.TransportStats) needs { std.tasks.Tasks } {
+    if r.placement_set { return }
+    let .Some(boxed) = r.distributed else { return }
+    if !boxed.view().auto_placement { return }
+    r.placement_set = true
+    let w: view WorkerPool = boxed.view()
+    if r.params.len() > 0 {
+        r.trace.push("placement: local, scalar subqueries require separate placement")
+        r.distributed = .None
+        return
+    }
+    let .Some(work) = placement_work(r, p, w, net) else {
+        r.trace.push("placement: local, no complete splittable scan or unknown input size")
+        r.distributed = .None
+        return
+    }
+    if work.busiest >= work.local {
+        r.trace.push("placement: local, no scan parallelism after split overlap, estimated bytes local=${work.local} busiest=${work.busiest}")
+        r.distributed = .None
+        return
+    }
+    let prices = PlacementPrices {}
+    let _ = placement_prices(mut r, p, work, mut prices)
+    let best = work.local
+    let mode: str = "local"
+    if prices.reduction is .Some(n) && n < best { best = n; mode = "reduction" }
+    if prices.exchange is .Some(n) && n < best { best = n; mode = "exchange" }
+    if prices.retained is .Some(n) && n < best { mode = "retained" }
+    let why = if prices.reduction is .None && prices.exchange is .None && prices.retained is .None {
+        prices.refusal.clone()
+    } else { "lowest estimated work" }
+    let proxy: str = if net.ttfb_ns > 0 && net.conn_bps > 0 { "measured storage" } else { "storage fallback" }
+    r.trace.push("placement: $mode, $why, estimated bytes local=${work.local} reduction=${placement_quote(prices.reduction)} exchange=${placement_quote(prices.exchange)} retained=${placement_quote(prices.retained)} busiest=${work.busiest} dispatch=${work.trip} ($proxy)")
+    if mode == "local" { r.distributed = .None; return }
+    if mode == "retained" { return }
+    if std.mem.take(mut r.distributed) is .Some(slot) {
+        let config: WorkerPool = slot.take()
+        config.chains = false
+        config.adaptive_stages = false
+        if mode == "reduction" { config.exchange_dir = "" }
+        slot.set(move config)
+        r.distributed = .Some(move slot)
+    }
+}

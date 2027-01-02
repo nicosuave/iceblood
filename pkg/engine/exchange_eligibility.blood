@@ -1,0 +1,138 @@
+/// Placement checks on the bound plan, after order and cardinality rewrites.
+/// A gather can reorder files even when all of the operators above it run here.
+namespace engine
+
+priv struct WorkerEligibility {
+    priv tables: view Vec<TableInfo>,
+    priv table_order: bool,
+    priv replay: bool,
+    priv issue: Option<str> = .None,
+}
+
+/// The caller may accept any one choice among peers. Independent readers and
+/// replacement tasks must agree on which rows were chosen and how they ranked.
+priv fn worker_operator_issue(s: Statement, r: Runner, replay: bool) -> Option<str> {
+    if s.sown || s.numbers is .Some(_) || s.used_caller || statement_draws(s) {
+        return .Some("has volatile or session-specific inputs")
+    }
+    let v = WorkerEligibility { tables: r.tables, table_order: r.opt.table_order, replay: replay }
+    if v.node(s.plan) { return move v.issue }
+    // A scalar is bound once. A shared definition can feed distinct exchange
+    // stages, even when neither reader itself contains a limit or window.
+    v.replay = true
+    for q in s.shared { if v.node(q) { return move v.issue } }
+    for q in s.params {
+        if q.inner { return .Some("requires a correlated scalar input") }
+        if v.node(q.plan) { return move v.issue }
+    }
+    .None
+}
+
+impl PlanVisitor for WorkerEligibility {
+    fn node(mut v: Self, p: Plan) -> bool {
+        v.issue = worker_node_issue(p, v.tables, v.table_order, v.replay)
+        v.issue is .Some(_) || visit_inputs(p, mut v)
+    }
+}
+
+/// Positions needed by SQL are in the original file inventory. This is before
+/// lowering introduces any private locators for late fetch on the workers.
+priv fn worker_needs_position(t: tabular.Table, field: u64) -> bool {
+    field == PLACE || (field < t.fields.len() && t.fields[field].id == tabular.COUNT_ID)
+}
+
+/// Test both forms of a bound join. The optimizer hangs non-inner joins
+/// off a region. A gather can already change the winner of an ASOF tie.
+/// SINGLE and MARK need one complete build for cardinality and null checks.
+/// For a single execution the coordinator can still join gathered inputs.
+priv fn worker_join_issue(j: JoinInfo, replay: bool) -> Option<str> {
+    if j.positional { return .Some("requires aligned positional join inputs") }
+    if j.nearest || j.lone { return .Some("requires local ASOF join inputs") }
+    if j.depend { return .Some("requires a correlated join input") }
+    if replay && j.single { return .Some("cannot replay a single join") }
+    if replay && j.kind == .Mark { return .Some("cannot replay a mark join") }
+    // A latest-pairs rewrite retains all ties. Its stopping predicates
+    // are distinct from ON and are outside the ordinary expression walk.
+    if j.latest is .Some(x) && x.until.any(|e: exec.Ex| -> bool { e.draws() }) {
+        return .Some("has volatile or session-specific inputs")
+    }
+    .None
+}
+
+priv fn worker_node_issue(p: Plan, tables: Vec<TableInfo>, table_order: bool, replay: bool) -> Option<str> {
+    match p {
+        .Secure { .. } => return .Some("cannot cross a secure view"),
+        .Scan { table, fields, extra, .. } => {
+            if table >= tables.len() { return .Some("requires a bound scan") }
+            let t: view tabular.Table = tables[table].table
+            // Seeded sampling hashes filename and file_row_number on every
+            // input. The binder expands the latter to a physical place.
+            if fields.any(|f: u64| -> bool { worker_needs_position(t, f) }) ||
+                extra.any(|x: (u64, u64)| -> bool { worker_needs_position(t, x.1) }) {
+                return .Some("requires stable source row positions")
+            }
+        }
+        .Join { join, .. } => return worker_join_issue(join, replay),
+        .Region { inner } => {
+            for h in inner.hung { if worker_join_issue(h.join, replay) is .Some(why) { return .Some(move why) } }
+        }
+        .Sort { input, keys, limit, offset } => {
+            // Includes the sentinel limit installed by with_small_order for
+            // visible small scans and order-sensitive aggregates.
+            if keys.len() == 0 && table_order && lone_scan(input) is .Some(_) {
+                return .Some("requires inherited table order")
+            }
+            // An uncorrelated NEAREST is an ordered LIMIT. For a correlated
+            // NEAREST, given() instead numbers the rows of each partition.
+            if replay && (limit is .Some(_) || offset > 0) && !all_differ(input, [k.id for k in keys]) {
+                return .Some("cannot replay a limit or offset without a unique order")
+            }
+        }
+        .Cut { .. } => return .Some("requires a global percentage or scalar limit"),
+        .Window { input, calls } => {
+            for c in calls {
+                if table_order && goes_by_place(c) && lone_scan(input) is .Some(_) {
+                    return .Some("requires inherited window order")
+                }
+                if replay && !repeatable_window(input, c) {
+                    return .Some("cannot replay a window that distinguishes tied rows")
+                }
+            }
+        }
+        .Aggregate { input, agg } if replay => {
+            for a in agg.aggs {
+                // A quantile sketch compacts successive batches and samples
+                // by input position, even though its random seed is fixed.
+                if (a.kind is .Any | .First | .Near(_) || a.kind.is_by()) && !repeatable_choice(input, agg, a) {
+                    return .Some("cannot replay an order-sensitive aggregate")
+                }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Peer ranks agree on ties. For commutative aggregates only a ROWS edge
+/// can split the peer group. Otherwise require uniqueness within a partition.
+priv fn repeatable_window(input: Plan, c: exec.WindowCall) -> bool {
+    if c.kind is .Rank | .DenseRank | .PercentRank | .CumeDist { return true }
+    if c.kind != .Aggregate(.Any) && minds_no_order(c) &&
+        !(c.from is .Row(_) | .Own { way: .Rows, .. }) && !(c.to is .Row(_) | .Own { way: .Rows, .. }) { return true }
+    let ids = c.partition.clone()
+    for k in c.order { ids.push(k.id) }
+    all_differ(input, ids)
+}
+
+/// Group keys plus every tie breaker must identify one input row. Grouping
+/// sets may drop any of those keys. Computed keys alone prove no uniqueness.
+priv fn repeatable_choice(input: Plan, agg: AggInfo, a: exec.Agg) -> bool {
+    let ids: Vec<u64> = []
+    if agg.sets.len() == 0 {
+        for (_, e) in agg.keys { if e.op == .Col { ids.push(e.v.to_u64()) } }
+    }
+    if a.kind.is_by() && a.arg.len() > 1 {
+        for e in a.arg[1..] { if e.op == .Col { ids.push(e.v.to_u64()) } }
+    }
+    all_differ(input, ids)
+}

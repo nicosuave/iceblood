@@ -1,0 +1,140 @@
+/// A complete build supplies a conservative range for one mandatory BIGINT
+/// equality. Owners still check all predicates and preserve duplicate matches.
+namespace engine
+
+@derive(Copy)
+priv struct JoinDomain {
+    priv count: u64 = 0,
+    priv low: i64 = 0,
+    priv high: i64 = 0,
+    priv nulls: bool = false,
+}
+
+priv fn include_keys(mut domain: JoinDomain, keys: exec.Col) {
+    for i in 0..keys.vals.len() {
+        if !keys.has(i) { domain.nulls = true; continue }
+        let k = keys.vals[i]
+        if domain.count == 0 || k < domain.low { domain.low = k }
+        if domain.count == 0 || k > domain.high { domain.high = k }
+        domain.count += 1
+    }
+}
+
+priv fn valid_domain(d: JoinDomain, rows: u64) -> bool {
+    if d.count > rows || d.nulls != (d.count < rows) || d.low > d.high { return false }
+    if d.count == 0 { return d.low == 0 && d.high == 0 }
+    d.count != 1 || d.low == d.high
+}
+
+priv fn read_join_domain(batch: exec.Rows, at: u64, rows: u64, nulls: bool) -> JoinDomain fails { exec.Error } {
+    if batch.n == 0 || at > batch.cols.len() || batch.cols.len() - at != 3 { fail wrong("missing distributed key range") }
+    for k in at..batch.cols.len() {
+        let c: view exec.Col = batch.cols[k]
+        if c.typ != .Int || c.vals.len() != batch.n || (c.nulls && c.valid.len() < (batch.n + 63) / 64) {
+            fail wrong("invalid distributed key column")
+        }
+        for d in 0..batch.n {
+            if !c.has(d) || c.vals[d] != c.vals[0] { fail wrong("inconsistent distributed key range") }
+        }
+    }
+    let count = batch.cols[at].vals[0]
+    if count < 0 { fail wrong("negative distributed key count") }
+    let domain = JoinDomain { count: count.to_u64(), low: batch.cols[at + 1].vals[0], high: batch.cols[at + 2].vals[0], nulls: nulls }
+    if !valid_domain(domain, rows) { fail wrong("invalid distributed key range") }
+    domain
+}
+
+/// No partial domain is ever used for exclusion. Worker attempts with no rows
+/// still have to publish a complete receipt.
+priv fn global_domain(made: Vec<ExchangeReply>, expected: u64) -> JoinDomain fails { exec.Error } {
+    if made.len() != expected || expected == 0 { fail wrong("missing distributed filter builder") }
+    let all = JoinDomain {}
+    for reply in made {
+        let .Some(s) = reply.spill else { fail wrong("missing distributed filter receipt") }
+        let .Some(d) = s.domain else { fail wrong("missing distributed key range") }
+        if !s.closed || s.failed || d.nulls != s.null_key || !valid_domain(d, reply.rows) {
+            fail wrong("incomplete distributed filter builder")
+        }
+        if d.nulls { all.nulls = true }
+        if d.count == 0 { continue }
+        if all.count == 0 || d.low < all.low { all.low = d.low }
+        if all.count == 0 || d.high > all.high { all.high = d.high }
+        all.count = std.u64.saturating_add(all.count, d.count)
+    }
+    move all
+}
+
+/// Only a null-safe comparison admits NULL. Avoid the unrepresentable
+/// positive literal 2^63.
+priv fn domain_sql(d: JoinDomain) -> str {
+    if d.count == 0 { return if d.nulls { "c0 IS NULL" } else { "false" } }
+    let range: str = if d.low == std.i64.MIN {
+        if d.high == std.i64.MIN { "c0 < -9223372036854775807" } else { "c0 <= ${d.high}" }
+    } else { "c0 BETWEEN ${d.low} AND ${d.high}" }
+    if d.nulls { return "($range OR c0 IS NULL)" }
+    move range
+}
+
+priv struct FilterChoice {
+    priv build: u64,
+    priv same: bool,
+    priv probe: Option<FilterScan>,
+}
+
+priv fn choose_filter(plan: ExchangePlan, tasks: Vec<ExchangeTask>, pool: objstore.Pool, room: u64 = std.u64.MAX,
+    direct: bool = false) -> Option<FilterChoice> {
+    let same = filter_comparison(plan)? == .Same
+    // Bound the extra state before changing dispatch order. Two sets of
+    // 4096 groups, vector growth, one decoded operator program, and the
+    // temporary SQL and JSON buffers used to verify the binding.
+    if room < 4 * 1_048_576 || !filter_tasks(plan, tasks) { return .None }
+    let scans = [filter_scan(side, pool) for side in plan.inputs]
+    let build = filter_build(plan, scans, same)?
+    let probe = 1u64 - build
+    for task in tasks {
+        if task.input == .Some(build) && (task.quota == 0 || (direct && task.max_ipc < 65_536)) { return .None }
+    }
+    if !tasks.any(|t: ExchangeTask| -> bool { t.input == .Some(probe) && t.quota > 0 }) { return .None }
+    .Some(FilterChoice { build: build, same: same, probe: std.mem.take(mut scans[probe]) })
+}
+
+priv fn produce_with_domains(w: WorkerPool, root: str, mut tasks: Vec<ExchangeTask>, plan: ExchangePlan,
+    buckets: Vec<u64>, cx: exec.Context, pool: objstore.Pool, mut trace: Vec<str>) -> Vec<ExchangeReply>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let selected: Option<FilterChoice> = if w.filters {
+        let available = pool_worker_memory(w, cx)
+        choose_filter(plan, tasks, pool, std.u64.saturating_sub(available, exchange_transition(plan)), w.worker_writes)
+    } else { .None }
+    let .Some(choice) = selected else { return exchange_wave(w, root, tasks, plan, buckets, cx, pool)? }
+    let build = choice.build
+    let probe: Vec<ExchangeTask> = []
+    let pending = std.mem.take(mut tasks)
+    for t in move pending {
+        if t.input == .Some(build) {
+            t.collect_domain = true
+            tasks.push(move t)
+        } else { probe.push(move t) }
+    }
+    let ready = exchange_wave(w, root, tasks, plan, buckets, cx, pool)?
+    let domain = scoped_domain(w, root, plan.inputs[build], buckets, ready)?
+    let ranges: Vec<JoinDomain> = if domain is .Some(_) { filter_ranges(ready, choice.same) } else { [] }
+    let applied: u64 = 0
+    let first = tasks.len()
+    for t in move probe {
+        if place_filter(mut t, choice, ranges, mut trace) { applied += 1 }
+        tasks.push(move t)
+    }
+    let made = exchange_wave(w, root, tasks, plan, buckets, cx, pool, move ready)?
+    let passed: u64 = 0
+    for i in first..made.len() {
+        passed = std.u64.saturating_add(passed, made[i].rows)
+        if made[i].spill is .Some(s) {
+            trace.push("exchange filter reader ${tasks[i].worker}: ${made[i].rows} rows returned, ${s.bytes} spill bytes")
+        }
+    }
+    if domain is .Some(keys) && applied > 0 {
+        trace.push("exchange filter: input $build, $first builders, ${keys.count} nonnull keys, $passed probe rows, $applied of ${made.len() - first} readers, ${ranges.len()} intervals")
+    } else { trace.push("exchange filter skipped: no useful complete domain") }
+    move made
+}
