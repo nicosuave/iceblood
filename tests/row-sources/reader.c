@@ -2465,7 +2465,7 @@ static void cb_read_done(void *job, uint64_t id, const uint8_t *data, uint64_t s
     }
     if (status != IB_RS_IO_OK) {
         check_and_release_into(s->hdr.ext, owned_into, owned_sz, 1);
-        if (!s->cancelled) {
+        if (status != IB_RS_IO_CANCELLED && !s->cancelled) {
             s->has_io_err = 1;
             snprintf(s->io_err, sizeof(s->io_err), "rsf: scan read failed (status %d)", status);
         }
