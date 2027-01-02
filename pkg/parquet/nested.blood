@@ -3,9 +3,14 @@
 /// follows: "Dremel: Interactive Analysis of Web-Scale Datasets" (2010).
 namespace parquet
 
+/// Extra elements reserved on large level/value buffers so a straddling row does not double capacity.
+priv const LEVEL_SLACK: u64 = 1024
+
 /// The levels of `n` values in `src`, none above `most`.
 priv fn read_levels(src: [u8], n: u64, most: u32, mut out: Vec<u32>) fails { Error } {
     out.clear()
+    let slack: u64 = if n >= 32_768 { LEVEL_SLACK } else { 0 }
+    if out.cap() < n + slack { out.reserve(n + slack) }
     let width: u64 = (32 - most.leading_zeros()).to_u64()
     let _ = decode_rle_u32(src, width, n, mut out)?
     if out.len() < n { fail .InvalidRle }
@@ -184,11 +189,71 @@ pub struct RowCursor {
     priv valid: Vec<u64>,
 }
 
+/// Reusable page, level, and entry buffers carried from one [[RowCursor]] to the next.
+pub struct RowRoom {
+    priv unpacker: Unpacker,
+    priv reps: Vec<u32> = [],
+    priv defs: Vec<u32> = [],
+    priv words: Vec<i64> = [],
+    priv high: Vec<i64> = [],
+    priv ids: Vec<u32> = [],
+    priv valid: Vec<u64> = [],
+}
+
+/// Total capacity bytes retained in `r`.
+pub fn RowRoom.bytes(r: RowRoom) -> u64 {
+    r.reps.cap() * 4 + r.defs.cap() * 4 + r.words.cap() * 8 + r.high.cap() * 8 + r.ids.cap() * 4 + r.valid.cap() * 8
+        + r.unpacker.page.cap() + r.unpacker.dict.cap() + r.unpacker.words.cap() * 8 + r.unpacker.ints.cap() * 4
+        + r.unpacker.delta.cap() * 8 + r.unpacker.level_codes.cap() * 4 + r.unpacker.repeat_codes.cap() * 4
+        + r.unpacker.def_bits.cap() * 8 + r.unpacker.starts.cap() * 4
+}
+
 /// Makes `c`, opened with a [[leveled_spec]], read rows.
 pub fn RowCursor.new(move c: ColumnCursor, rows: u64, want: Want) -> RowCursor {
     RowCursor {
         cur: move c, want: want, rows_left: rows,
         ids: Vec<u32> { items: std.buf.filled<u32>(BATCH, 0) }, valid: Vec<u64> { items: std.buf.filled<u64>(BATCH_WORDS, 0) },
+    }
+}
+
+/// Makes `c` read rows reusing the page, level, and entry buffers in `room`.
+pub fn RowCursor.new_with(move c: ColumnCursor, rows: u64, want: Want, move room: RowRoom) -> RowCursor {
+    let RowRoom { unpacker, reps, defs, words, high, ids, valid } = room
+    cursor_unpack_with(mut c, move unpacker)
+    reps.clear()
+    defs.clear()
+    words.clear()
+    high.clear()
+    if ids.len() < BATCH { ids = Vec<u32> { items: std.buf.filled<u32>(BATCH, 0) } }
+    if valid.len() < BATCH_WORDS { valid = Vec<u64> { items: std.buf.filled<u64>(BATCH_WORDS, 0) } }
+    RowCursor { cur: move c, want: want, rows_left: rows, reps: move reps, defs: move defs, words: move words, high: move high, ids: move ids, valid: move valid }
+}
+
+/// Takes back `c`'s reusable buffers within the remaining byte budget `left`, dropping buffers that exceed it.
+pub fn RowCursor.take_room(mut c: RowCursor, mut left: u64) -> RowRoom {
+    // Keep only one backing buffer for repetition levels and one for definition levels.
+    if c.cur.sc.repeat_codes.cap() > c.reps.cap() {
+        c.reps = std.mem.take(mut c.cur.sc.repeat_codes)
+    } else {
+        c.cur.sc.repeat_codes = []
+    }
+    if c.cur.sc.level_codes.cap() > c.defs.cap() {
+        c.defs = std.mem.take(mut c.cur.sc.level_codes)
+    } else {
+        c.cur.sc.level_codes = []
+    }
+    c.reps.clear()
+    c.defs.clear()
+    c.words.clear()
+    c.high.clear()
+    RowRoom {
+        reps: kept_room<u32>(mut c.reps, 4, mut left),
+        defs: kept_room<u32>(mut c.defs, 4, mut left),
+        words: kept_room<i64>(mut c.words, 8, mut left),
+        high: kept_room<i64>(mut c.high, 8, mut left),
+        ids: kept_room<u32>(mut c.ids, 4, mut left),
+        valid: kept_room<u64>(mut c.valid, 8, mut left),
+        unpacker: cursor_unpacker(mut c.cur, mut left),
     }
 }
 
@@ -272,7 +337,7 @@ pub fn RowCursor.read(mut c: RowCursor, file: Source, n: u64, mut names: StrTabl
         if i < c.reps.len() || (k == n && c.more == 0 && (c.cur.pages.len() > 0 || c.cur.rows_left == 0)) { break }
         let used: u64 = c.at
         c.next_page(file, mut names)?
-        i -= used
+        i -= used - c.at
     }
     c.end = i
     c.rows_left -= n
@@ -301,17 +366,41 @@ priv fn RowCursor.open_page(mut c: RowCursor, file: Source, first: bool) fails {
 /// Decodes one more page, or a piece of a large one, after dropping the entries that are used up.
 @overflow(wrap)
 priv fn RowCursor.next_page(mut c: RowCursor, file: Source, mut names: StrTable) fails { Error } {
-    if c.at > 0 {
-        drop_front(mut c.reps, c.at)
-        drop_front(mut c.defs, c.at)
-        drop_front(mut c.words, c.at)
-        if c.high.len() > 0 { drop_front(mut c.high, c.at) }
+    if c.at > 0 && compact_front(mut c.reps, c.at) {
+        let _ = compact_front(mut c.defs, c.at)
+        let _ = compact_front(mut c.words, c.at)
+        if c.high.len() > 0 { let _ = compact_front(mut c.high, c.at) }
         c.at = 0
         c.end = 0
     }
     if c.reps.len() == 0 { c.gaps = false }
+    let saved_n: u64 = 0
+    let saved_reps: [u32; 64] = [0u32; 64]
+    let saved_defs: [u32; 64] = [0u32; 64]
     if c.more == 0 {
         let first: bool = c.reps.len() == 0
+        // Stash a short straddling row on the stack so the level buffers can still be handed to
+        // QueryScratch and decoded in place without allocating a second copy.
+        if c.at == 0 && c.reps.len() > 0 && c.reps.len() <= 64 && c.reps.len() == c.defs.len() && (c.reps.cap() > c.cur.sc.repeat_codes.cap() || c.defs.cap() > c.cur.sc.level_codes.cap()) {
+            saved_n = c.reps.len()
+            for j in 0..saved_n {
+                saved_reps[j] = c.reps[j]
+                saved_defs[j] = c.defs[j]
+            }
+            c.reps.clear()
+            c.defs.clear()
+        }
+        // Hand empty level buffers back to QueryScratch so the next page decodes directly into them.
+        if c.reps.len() == 0 && c.reps.cap() > c.cur.sc.repeat_codes.cap() {
+            let tmp: Vec<u32> = std.mem.take(mut c.reps)
+            c.reps = std.mem.replace<Vec<u32>>(mut c.cur.sc.repeat_codes, move tmp)
+            c.reps.clear()
+        }
+        if c.defs.len() == 0 && c.defs.cap() > c.cur.sc.level_codes.cap() {
+            let tmp: Vec<u32> = std.mem.take(mut c.defs)
+            c.defs = std.mem.replace<Vec<u32>>(mut c.cur.sc.level_codes, move tmp)
+            c.defs.clear()
+        }
         c.open_page(file, first)?
     }
     let pieces: bool = c.cur.sc.runs is .Some(_) || c.cur.mode == .Absent
@@ -319,13 +408,15 @@ priv fn RowCursor.next_page(mut c: RowCursor, file: Source, mut names: StrTable)
     c.more -= n
     if c.cur.mode == .Absent {
         // Rows that nobody asks for, one entry each.
-        c.gaps = true
-        for _ in 0..n {
-            c.reps.push(0)
-            c.defs.push(0)
-            c.words.push(0)
-            if c.high.len() > 0 { c.high.push(0) }
+        if saved_n > 0 {
+            push_all<u32>(mut c.reps, saved_reps[0..saved_n])
+            push_all<u32>(mut c.defs, saved_defs[0..saved_n])
         }
+        c.gaps = true
+        push_zeros(mut c.reps, n)
+        push_zeros(mut c.defs, n)
+        push_i64_zeros(mut c.words, n)
+        if c.high.len() > 0 { push_i64_zeros(mut c.high, n) }
         c.cur.page_left -= n
         return
     }
@@ -334,8 +425,30 @@ priv fn RowCursor.next_page(mut c: RowCursor, file: Source, mut names: StrTable)
         r.next(n, mut c.cur.sc.repeat_codes, mut c.cur.sc.level_codes)?
         c.cur.sc.runs = .Some(move r)
     }
-    push_all<u32>(mut c.reps, c.cur.sc.repeat_codes[0..n])
-    push_all<u32>(mut c.defs, c.cur.sc.level_codes[0..n])
+    if !pieces && c.reps.len() == 0 && c.defs.len() == 0 && n > 0 {
+        let rbuf: Vec<u32> = std.mem.take(mut c.cur.sc.repeat_codes)
+        c.cur.sc.repeat_codes = std.mem.replace<Vec<u32>>(mut c.reps, move rbuf)
+        c.cur.sc.repeat_codes.clear()
+        c.reps.truncate(n)
+        let dbuf: Vec<u32> = std.mem.take(mut c.cur.sc.level_codes)
+        c.cur.sc.level_codes = std.mem.replace<Vec<u32>>(mut c.defs, move dbuf)
+        c.cur.sc.level_codes.clear()
+        c.defs.truncate(n)
+        if saved_n > 0 {
+            prepend_u32(mut c.reps, saved_reps[0..saved_n])
+            prepend_u32(mut c.defs, saved_defs[0..saved_n])
+        }
+    } else {
+        if saved_n > 0 {
+            push_all<u32>(mut c.reps, saved_reps[0..saved_n])
+            push_all<u32>(mut c.defs, saved_defs[0..saved_n])
+        }
+        push_all<u32>(mut c.reps, c.cur.sc.repeat_codes[0..n])
+        push_all<u32>(mut c.defs, c.cur.sc.level_codes[0..n])
+    }
+    let word_slack: u64 = if n >= 32_768 { LEVEL_SLACK } else { 0 }
+    if c.words.len() + n > c.words.cap() { c.words.reserve(n + word_slack) }
+    if c.high.len() > 0 && c.high.len() + n > c.high.cap() { c.high.reserve(n + word_slack) }
     let done: u64 = 0
     while done < n {
         let k: u64 = std.num.min(BATCH, n - done)
@@ -352,11 +465,32 @@ priv fn RowCursor.next_page(mut c: RowCursor, file: Source, mut names: StrTable)
             if c.want == .Reals { one_form(mut c.words.slice_mut(at, at + k)) }
             let high: [i64] = cursor_high(c.cur)
             if high.len() > 0 || c.high.len() > 0 {
+                if c.high.len() == 0 && at + (n - done) > c.high.cap() { c.high.reserve(at + (n - done)) }
                 while c.high.len() < at { c.high.push(c.words[c.high.len()] >> 63) }
                 for i in 0..k { c.high.push(if high.len() > 0 { high[i] } else { c.words[at + i] >> 63 }) }
             }
         }
         done += k
+    }
+}
+
+/// Shifts `xs` right by `head.len()` in place and writes `head` at the front.
+priv fn prepend_u32(mut xs: Vec<u32>, head: [u32]) {
+    let k: u64 = head.len()
+    let n: u64 = xs.len()
+    push_zeros(mut xs, k)
+    if n > 0 { xs.copy_within(k, 0, n) }
+    for i in 0..k { xs[i] = head[i] }
+}
+
+/// Adds `n` zero `i64`s in bulk, reserving once up front.
+priv fn push_i64_zeros(mut out: Vec<i64>, n: u64) {
+    if out.len() + n > out.cap() { out.reserve(n) }
+    let left: u64 = n
+    while left > 0 {
+        let k: u64 = std.num.min(left, ZEROS.len())
+        push_all<i64>(mut out, ZEROS[0..k])
+        left -= k
     }
 }
 
@@ -386,7 +520,15 @@ priv fn count_zeros(xs: [u32]) -> u64 {
     n.to_u64()
 }
 
-priv fn drop_front<T: Copy>(mut xs: Vec<T>, n: u64) {
-    let rest: Vec<T> = xs[n..xs.len()].to_vec()
-    xs = move rest
+/// Drops the first `n` items in place once at least half of `xs` has been consumed.
+priv fn compact_front<T: Copy>(mut xs: Vec<T>, n: u64) -> bool {
+    if n >= xs.len() {
+        xs.clear()
+        return true
+    }
+    let rest: u64 = xs.len() - n
+    if n < rest { return false }
+    xs.copy_within(0, n, rest)
+    xs.truncate(rest)
+    true
 }
