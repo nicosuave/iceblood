@@ -127,6 +127,17 @@ def merge_that_only_inserts():
 
 
 @case
+def changes_inside_with():
+    """They are a transaction, which fails rather than run again, and leaves nothing."""
+    def run(inline):
+        ice("create or replace table t (k int, v varchar); create or replace table log (k int); insert into t values (1, 'old'), (2, 'old')")
+        said = overtaken("with gone as (delete from t where k in (select k from KEYS) returning k) insert into log select k from gone", lambda: duck("insert into t values (3, 'theirs')", inline))
+        assert 'another writer changed' in said, said
+        is_now('t', ['1,old', '2,old', '3,theirs']); is_now('log', [])
+    both_ways(run)
+
+
+@case
 def overwrite_of_an_empty_table():
     def run(inline):
         ice('create or replace table t (k int)')
