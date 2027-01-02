@@ -177,15 +177,31 @@ try:
         for theirs, mine in (
             (["insert into late values (77, 'theirs')", "call ducklake_merge_adjacent_files('lake')"], "merge into lake.late using (select 77 as k) s on late.k = s.k when not matched then insert values (s.k, 'mine')"),
             (["insert into late values (77, 'theirs')", "call ducklake_merge_adjacent_files('lake')"], 'truncate lake.late'),
-            (['#delete from late where k = 2', "call ducklake_flush_inlined_data('lake')"], "update lake.late set v = 'mine' where k = 2"),
         ):
             duck('drop table if exists late'); duck('create table late (k int, v varchar)')
             for q in ("insert into late select i, 'old' from range(6) r(i)", "insert into late values (50, 'old')", '#delete from late where k = 1'): duck(q.lstrip('#'), 10 if q[0] == '#' else 0)
             turn = S.begin('select count(*) from lake.orders')
-            for q in theirs: duck(q.lstrip('#'), 10 if q[0] == '#' else 0)
+            for q in theirs: duck(q)
             now = duck('select * from late order by k')
             S.run(mine, turn); assert S.commit(turn) == '40001', (theirs, mine, duck('select * from late order by k'))
             assert duck('select * from late order by k') == now
+        # A flushed file with deletes has those of later snapshots too. Its partial_max says so, unless the rows were still in the catalog.
+        for inline, vectors, mine in (
+            (0, False, "update lake.late set v = 'mine' where k = 2"),
+            (10, False, "update lake.late set v = 'mine' where k = 2"),
+            (10, False, 'delete from lake.late where k = 3'),
+            (10, False, "merge into lake.late using (select 2 as k) s on late.k = s.k when matched then update set v = 'mine'"),
+            (0, True, 'delete from lake.late where k = 3'),
+            (10, True, 'delete from lake.late where k = 3'),
+        ):
+            duck('drop table if exists late'); duck('create table late (k int, v varchar)')
+            if vectors: duck("call lake.set_option('write_deletion_vectors', true, table_name => 'late')")
+            duck("insert into late select i, 'old' from range(6) r(i)", inline); duck('delete from late where k = 1', 10)
+            turn = S.begin('select count(*) from lake.orders')
+            for q in ('delete from late where k = 2', "call ducklake_flush_inlined_data('lake')"): duck(q, 10)
+            now = duck('select * from late order by k')
+            status, data = S.ask('query', mine, turn); assert status == 409 and '40001' in data, (inline, vectors, mine, status, data)
+            S.rollback(turn); assert duck('select * from late order by k') == now
         print('changes that DuckDB has joined with older files conflict')
 
     # Conflicts have the SQLSTATE of Iceberg's, and leave nothing.
