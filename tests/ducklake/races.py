@@ -39,6 +39,7 @@ class Gate(http.server.ThreadingHTTPServer):
 
     def __init__(self):
         self.reached, self.free = threading.Event(), threading.Event()
+        self.ahead = 0  # how many requests it lets through before
         gate = self
 
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -47,7 +48,8 @@ class Gate(http.server.ThreadingHTTPServer):
             def log_message(self, *_): pass
 
             def do_GET(self, body=b'k\n1\n2\n3\n'):
-                gate.reached.set(); gate.free.wait(60)
+                if gate.ahead: gate.ahead -= 1
+                else: gate.reached.set(); gate.free.wait(60)
                 part = re.fullmatch(r'bytes=(\d*)-(\d*)', self.headers.get('Range') or '')
                 whole = len(body)
                 if part:
@@ -84,9 +86,9 @@ def duck(q, inline=0):
     finally: c.close()
 
 
-def overtaken(mine, theirs):
+def overtaken(mine, theirs, ahead=0):
     """Runs `mine`, which reads KEYS, and the function `theirs` once it has read the table. Returns what `mine` said if it failed."""
-    GATE.reached.clear(); GATE.free.clear()
+    GATE.reached.clear(); GATE.free.clear(); GATE.ahead = ahead
     p = start(mine.replace('KEYS', GATE.keys))
     try:
         assert GATE.reached.wait(60), 'the statement never asked for the file: ' + (p.communicate()[1] if p.poll() is not None else '')
@@ -168,6 +170,17 @@ def merge_beside_a_delete():
         said = overtaken("merge into t using KEYS s on t.k = s.k when matched then do nothing when not matched then insert values (s.k, 'mine')", lambda: duck('delete from t where k = 2', inline))
         assert not said, said
         is_now('t', ['1,mine', '2,mine', '3,mine', '4,old'])
+    both_ways(run)
+
+
+@case
+def insert_of_rows_that_are_deleted():
+    """A statement that copies rows of the table runs again once one of them is deleted. It asks for the columns of KEYS before it opens the table."""
+    def run(inline):
+        ice("create or replace table t (k int, v varchar); insert into t values (1, 'old'), (2, 'old'), (4, 'old')")
+        said = overtaken("insert into t select k + 100, 'mine' from t where k in (select k from KEYS)", lambda: duck('delete from t where k = 2', inline), ahead=1)
+        assert not said, said
+        is_now('t', ['1,old', '4,old', '101,mine'])
     both_ways(run)
 
 
