@@ -338,6 +338,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `some-groups` | Only as many groups as an unordered limit asks for are made |
 | `sort-elim` | Files that declare the order of an `ORDER BY`, also by monotonic functions of the sorted columns and behind joins, and whose bounds don't overlap, are read in that order or backwards instead of sorted. The order of the rows is checked |
 | `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
+| `stored-forms` | Filters and `ORDER BY` / top-N on monotonic conversions of a stored column run on the stored column when the column's type or in-memory file statistics prove the conversion neither fails nor gives `NULL` |
 | `stray-rows` | Occasional out-of-order rows in a single-key integer, date, or 64-bit decimal grouping are buffered aside so rising aggregation continues without hashing, and absorbed back into sorted stretches during the merge |
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |

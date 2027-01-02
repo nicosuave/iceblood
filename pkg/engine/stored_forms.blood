@@ -1,0 +1,917 @@
+/// Rewrites filters, ORDER BY and top-N on monotonic conversions of a stored column to run on the
+/// stored column itself, once table statistics are known and before lowering.
+///
+/// Rewrites only when the column's stored type or in-memory file statistics across every file of the
+/// table prove that the conversion neither fails nor yields NULL (or infinity) for any non-null value
+/// the column can hold, and preserves NULL on NULL. Without a proof the plan stays unchanged so runtime
+/// errors and messages remain identical.
+namespace engine
+
+/// Counts how many scan filter conjuncts and sort keys this pass rewrote.
+@derive(Copy)
+priv struct StoredCounts {
+    priv filters: u64 = 0,
+    priv sorts: u64 = 0,
+}
+
+/// Exact preimage of a predicate `f(col) op v` over a proven finite range `[lo, hi]` of `col`.
+@derive(Copy, Eq)
+priv enum Preimage {
+    /// No non-null value in `[lo, hi]` matches.
+    Empty
+    /// Exactly the non-null values in `a..=z`.
+    Range(i64, i64)
+    /// Every non-null value in `[lo, hi]` except those in `a..=z` (`<>`).
+    Except(i64, i64)
+}
+
+/// Result of locating the turning point of a monotonic boolean test within `[lo, hi]`.
+@derive(Copy, Eq)
+priv enum BoundHit {
+    /// Holds for no value in `[lo, hi]`.
+    NoneHit
+    /// Holds for every value in `[lo, hi]`.
+    AllHit
+    /// Turns inside `[lo, hi]` at this exact value.
+    At(i64)
+}
+
+/// Rewrites `s` using `tables` and `stats`, returning a new statement only if at least one filter or
+/// sort key changed. Appends trace lines to `notes`. Never mutates `s`.
+priv fn with_stored_forms(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStats>, mut notes: Vec<str>) -> Option<Statement> {
+    if !has_stored_candidates(s) { return .None }
+    let shared_needs: Vec<Vec<u64>> = collect_shared_needs(s)
+    let columns: Vec<ColumnInfo> = s.columns.clone()
+    let counts = StoredCounts {}
+    let main_p: Option<Plan> = rewrite_stored_plan(s.plan, .Some(s.output.clone()), false, tables, stats, mut columns, mut counts)
+    let shared_p: Vec<Option<Plan>> = []
+    for i in 0..s.shared.len() {
+        let need: Option<Vec<u64>> = if shared_needs[i].len() > 0 { .Some(shared_needs[i].clone()) } else { .None }
+        shared_p.push(rewrite_stored_plan(s.shared[i], need, false, tables, stats, mut columns, mut counts))
+    }
+    let param_p: Vec<Option<Plan>> = []
+    for q in s.params {
+        let need: Vec<u64> = if q.id is .Some(id) { [id] } else { [] }
+        param_p.push(rewrite_stored_plan(q.plan, .Some(move need), false, tables, stats, mut columns, mut counts))
+    }
+    if counts.filters == 0 && counts.sorts == 0 { return .None }
+    let out: Statement = s.clone()
+    out.columns = move columns
+    if main_p is .Some(p) { out.plan = move p }
+    for i in 0..out.shared.len() {
+        if std.mem.replace<Option<Plan>>(mut shared_p[i], .None) is .Some(p) { out.shared[i] = move p }
+    }
+    for i in 0..out.params.len() {
+        if std.mem.replace<Option<Plan>>(mut param_p[i], .None) is .Some(p) { out.params[i].plan = move p }
+    }
+    push_stored_notes(counts, mut notes)
+    .Some(move out)
+}
+
+/// Runs the pass inside `run_statement` after scalar subquery parameters have been substituted,
+/// adding any new columns directly to `r.columns` and recording trace notes on `r.trace`.
+priv fn stored_forms_in_runner(mut r: Runner, mut plan: Plan, output: Vec<u64>) {
+    if !has_plan_candidate(plan) && !r.shared.any(|p: Plan| -> bool { has_plan_candidate(p) }) { return }
+    let counts = StoredCounts {}
+    if rewrite_stored_plan(plan, .Some(output.clone()), false, r.tables, r.stats, mut r.columns, mut counts) is .Some(p) { plan = move p }
+    for i in 0..r.shared.len() {
+        if r.made[i] is .Some(_) { continue }
+        if rewrite_stored_plan(r.shared[i], .None, false, r.tables, r.stats, mut r.columns, mut counts) is .Some(p) { r.shared[i] = move p }
+    }
+    push_stored_notes(counts, mut r.trace)
+}
+
+priv fn push_stored_notes(c: StoredCounts, mut notes: Vec<str>) {
+    if c.filters > 0 { notes.push("stored forms: ${c.filters} filter") }
+    if c.sorts > 0 { notes.push("stored forms: ${c.sorts} sort key") }
+}
+
+// ---- Fast pre-check ----
+
+@derive(Copy)
+priv struct StoredCandidate {}
+
+impl PlanVisitor for StoredCandidate {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Scan { filter, .. } {
+            for e in filter {
+                if is_filter_candidate(e) { return true }
+            }
+            return false
+        }
+        if p is .Sort { input, keys, .. } && keys.len() > 0 && has_project_over_scan(input) { return true }
+        visit_inputs(p, mut v)
+    }
+}
+
+priv fn is_filter_candidate(e: exec.Ex) -> bool {
+    match e.op {
+        .Eq | .NotEq | .Less | .LessEq if e.args.len() == 2 => {
+            (e.args[1].op == .Const && e.args[0].op != .Col) || (e.args[0].op == .Const && e.args[1].op != .Col)
+        }
+        .In if e.args.len() >= 2 => e.args[0].op != .Col,
+        _ => false,
+    }
+}
+
+priv fn has_project_over_scan(p: Plan) -> bool {
+    let saw_project: bool = false
+    let cur: Plan = p.clone()
+    loop {
+        match cur {
+            .Project { input, .. } => {
+                saw_project = true
+                cur = input
+            }
+            .Filter { input, .. } => { cur = input }
+            .Scan { .. } => return saw_project,
+            _ => return false,
+        }
+    }
+}
+
+priv fn has_plan_candidate(p: Plan) -> bool {
+    let v = StoredCandidate {}
+    v.node(p)
+}
+
+priv fn has_stored_candidates(s: Statement) -> bool {
+    has_plan_candidate(s.plan) || s.shared.any(|p: Plan| -> bool { has_plan_candidate(p) }) || s.params.any(|q: Param| -> bool { has_plan_candidate(q.plan) })
+}
+
+priv struct SharedReaders {
+    priv read: Vec<Vec<u64>>,
+}
+
+impl PlanVisitor for SharedReaders {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Shared { query, from, .. } && query < v.read.len() {
+            want_ids(mut v.read[query], from)
+        }
+        visit_inputs(p, mut v)
+    }
+}
+
+priv fn collect_shared_needs(s: Statement) -> Vec<Vec<u64>> {
+    let v = SharedReaders { read: [[] for _ in s.shared] }
+    let _ = v.node(s.plan)
+    for q in s.params { let _ = v.node(q.plan) }
+    for p in s.shared { let _ = v.node(p) }
+    v.read
+}
+
+// ---- Plan traversal ----
+
+priv fn rewrite_stored_plan(
+    p: Plan,
+    need: Option<Vec<u64>>,
+    keep_outputs: bool,
+    tables: Vec<TableInfo>,
+    stats: Vec<TableStats>,
+    mut columns: Vec<ColumnInfo>,
+    mut counts: StoredCounts,
+) -> Option<Plan> {
+    match p {
+        .One | .Rows { .. } | .Held { .. } | .Extension(_) | .Shared { .. } | .Stored { .. } | .Remote { .. } => .None,
+        .Scan { table, ids, fields, filter, extra } => {
+            rewrite_scan_filters(table, ids, fields, filter, extra, tables, stats, columns, mut counts)
+        }
+        .Project { input, items } => {
+            let child_need: Vec<u64> = []
+            let kept: Vec<(u64, exec.Ex)> = []
+            for (id, e) in items {
+                if need is .Some(want) && !want.contains(id) { continue }
+                e.columns(mut child_need)
+                kept.push((id, e.clone()))
+            }
+            let next: Plan = rewrite_stored_plan(input, .Some(move child_need), false, tables, stats, mut columns, mut counts)?
+            .Some(Plan.Project { input: move next, items: move kept })
+        }
+        .Filter { input, all } => {
+            let child_need: Option<Vec<u64>> = match need {
+                .Some(want) => {
+                    let n: Vec<u64> = want.clone()
+                    for e in all { e.columns(mut n) }
+                    .Some(move n)
+                }
+                .None => .None,
+            }
+            let next: Plan = rewrite_stored_plan(input, child_need, keep_outputs, tables, stats, mut columns, mut counts)?
+            .Some(Plan.Filter { input: move next, all: all.clone() })
+        }
+        .Sort { input, keys, limit, offset } => {
+            let sort_need: Option<Vec<u64>> = match need {
+                .Some(want) => {
+                    let n: Vec<u64> = want.clone()
+                    want_ids(mut n, [k.id for k in keys])
+                    .Some(move n)
+                }
+                .None => .None,
+            }
+            let child_changed: Option<Plan> = rewrite_stored_plan(input, sort_need, true, tables, stats, mut columns, mut counts)
+            let (cur_input, had_child): (Plan, bool) = match move child_changed {
+                .Some(c) => (move c, true),
+                .None => (input.clone(), false),
+            }
+            if keys.len() > 0 && has_project_over_scan(cur_input) {
+                if rewrite_sort_node(cur_input, keys, limit, offset, need, keep_outputs, tables, stats, mut columns, mut counts) is .Some(rewritten) {
+                    return .Some(move rewritten)
+                }
+            }
+            if had_child { .Some(Plan.Sort { input: move cur_input, keys: keys.clone(), limit: limit, offset: offset }) } else { .None }
+        }
+        .Aggregate { input, agg } => {
+            let child_need: Vec<u64> = []
+            for (_, e) in agg.keys { e.columns(mut child_need) }
+            for g in agg.aggs {
+                for e in g.arg { e.columns(mut child_need) }
+                for e in g.filter { e.columns(mut child_need) }
+            }
+            let next: Plan = rewrite_stored_plan(input, .Some(move child_need), false, tables, stats, mut columns, mut counts)?
+            .Some(Plan.Aggregate { input: move next, agg: agg.clone() })
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            let nl: Option<Plan> = rewrite_stored_plan(left, .Some(left_ids.clone()), false, tables, stats, mut columns, mut counts)
+            let nr: Option<Plan> = rewrite_stored_plan(right, .Some(right_ids.clone()), false, tables, stats, mut columns, mut counts)
+            if nl is .None && nr is .None { return .None }
+            .Some(Plan.Set {
+                kind: kind,
+                left: nl ?? left.clone(),
+                right: nr ?? right.clone(),
+                ids: ids.clone(),
+                left_ids: left_ids.clone(),
+                right_ids: right_ids.clone(),
+            })
+        }
+        .Join { left, right, join } => {
+            let jneed: Option<Vec<u64>> = match need {
+                .Some(want) => {
+                    let n: Vec<u64> = want.clone()
+                    for e in join.on { e.columns(mut n) }
+                    .Some(move n)
+                }
+                .None => .None,
+            }
+            let nl: Option<Plan> = rewrite_stored_plan(left, jneed, true, tables, stats, mut columns, mut counts)
+            let nr: Option<Plan> = rewrite_stored_plan(right, jneed, true, tables, stats, mut columns, mut counts)
+            if nl is .None && nr is .None { return .None }
+            .Some(Plan.Join { left: nl ?? left.clone(), right: nr ?? right.clone(), join: join.clone() })
+        }
+        .Region { inner: reg } => {
+            let rneed: Vec<u64> = reg.ids.clone()
+            for e in reg.all { e.columns(mut rneed) }
+            for (_, e) in reg.made { e.columns(mut rneed) }
+            for (_, e) in reg.spelled { e.columns(mut rneed) }
+            for h in reg.hung { for e in h.join.on { e.columns(mut rneed) } }
+            let changed: bool = false
+            let parts: Vec<Plan> = []
+            for q in reg.parts {
+                if rewrite_stored_plan(q, .Some(rneed.clone()), true, tables, stats, mut columns, mut counts) is .Some(nq) {
+                    parts.push(move nq)
+                    changed = true
+                } else {
+                    parts.push(q.clone())
+                }
+            }
+            let hung: Vec<Hung> = []
+            for h in reg.hung {
+                if rewrite_stored_plan(h.plan, .Some(rneed.clone()), true, tables, stats, mut columns, mut counts) is .Some(nq) {
+                    hung.push(Hung { plan: move nq, join: h.join.clone() })
+                    changed = true
+                } else {
+                    hung.push(h.clone())
+                }
+            }
+            if !changed { return .None }
+            .Some(Plan.Region { inner: Region { parts: move parts, hung: move hung, all: reg.all.clone(), ids: reg.ids.clone(), made: reg.made.clone(), spelled: reg.spelled.clone() } })
+        }
+        .Cut { .. } | .Window { .. } | .Match { .. } | .Unnest { .. } | .Apply { .. } | .Recurse { .. } | .Secure { .. } => {
+            let ins: Vec<Plan> = p.inputs()
+            let next: Vec<Plan> = []
+            let changed: bool = false
+            for q in ins {
+                if rewrite_stored_plan(q, .None, true, tables, stats, mut columns, mut counts) is .Some(nq) {
+                    next.push(move nq)
+                    changed = true
+                } else {
+                    next.push(q.clone())
+                }
+            }
+            if changed { .Some(p.over(move next)) } else { .None }
+        }
+    }
+}
+
+// ---- Safety proof ----
+
+/// Whether `v` is a sentinel infinity for type `t` (or outside finite bounds for DATE/timestamps).
+priv fn is_far_value(t: exec.Type, v: i64) -> bool {
+    match t {
+        .Date => exec.is_far(v, exec.FAR_DAY) || v <= 0 - exec.FAR_DAY || v >= exec.FAR_DAY,
+        .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => exec.is_far(v, exec.FAR) || v == std.i64.MIN,
+        _ => false,
+    }
+}
+
+/// Whether constant `e` represents an infinite date or timestamp.
+priv fn is_far_const(e: exec.Ex) -> bool { e.op == .Const && is_far_value(e.typ, e.v) }
+
+/// Whether `t` is an allowed stored column type: whole-number (not HUGEINT/UHUGEINT/UBIGINT) or date/time.
+priv fn is_eligible_exec_type(t: exec.Type) -> bool {
+    t is .Int | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs
+}
+
+/// Whether `t` is an allowed intermediate/result type inside a monotonic expression `f`.
+priv fn is_eligible_expr_type(t: exec.Type) -> bool {
+    if can_be_wide(t) { return false }
+    match t {
+        .Int | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => true,
+        .Whole(w) => !(w is .I128 | .U64),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a valid non-null, non-wide, non-infinite constant of an eligible type.
+priv fn valid_const(e: exec.Ex) -> bool {
+    if e.op != .Const || is_wide(e) || !is_eligible_expr_type(e.typ) { return false }
+    if e.typ == .Int && e.v == std.i64.MIN { return false }
+    if e.typ == .Time && (e.v < 0 || e.v > exec.DAY_MICROS) { return false }
+    !is_far_value(e.typ, e.v)
+}
+
+/// Structural refusals on the ORIGINAL expression `e` (before `unchecked`).
+priv fn allowed_expr(e: exec.Ex) -> bool {
+    if e.draws() { return false }
+    if e.op is .Try | .Param | .Null | .Arg | .Let { return false }
+    if clocks_in(e) is .Some(_) { return false }
+    if !is_eligible_expr_type(e.typ) { return false }
+    if e.op == .Const && !valid_const(e) { return false }
+    if e.op == .Call(.Maths(.Within)) {
+        if e.args.len() != 2 || e.args[1].op != .Const { return false }
+        let code: i64 = e.args[1].v
+        // Refuse HUGEINT (4) and UBIGINT (8).
+        if code == 4 || code == 8 { return false }
+        return allowed_expr(e.args[0])
+    }
+    for a in e.args { if !allowed_expr(a) { return false } }
+    true
+}
+
+/// Whether `e` is SQL-strict in column `id`: evaluates to NULL whenever `id` is NULL.
+priv fn preserves_null(e: exec.Ex, id: u64) -> bool {
+    match e.op {
+        .Col => e.v.to_u64() == id,
+        .Neg | .Cast | .Add | .Sub | .Mul | .Div | .IntDiv => e.args.any(|a: exec.Ex| -> bool { preserves_null(a, id) }),
+        .Call(f) if f.traits().strict => e.args.any(|a: exec.Ex| -> bool { preserves_null(a, id) }),
+        _ => false,
+    }
+}
+
+/// Checks that the stored column `field` of `info` is an eligible declared table column (not rowid,
+/// row group, place, metadata column, nested/struct field, wide/unsigned-64/decimal/double, or evolved/defaulted).
+priv fn eligible_stored_field(info: TableInfo, field_idx: u64, col_typ: exec.Type) -> Option<tabular.Field> {
+    if field_idx == PLACE || field_idx >= info.table.fields.len() { return .None }
+    if info.remote is .Some(_) || info.upload is .Some(_) || info.held.len() > 0 || info.lent is .Some(_) { return .None }
+    if !is_eligible_exec_type(col_typ) || can_be_wide(col_typ) { return .None }
+    let t: view tabular.Table = info.table
+    let f: view tabular.Field = t.fields[field_idx]
+    // Must be a declared table column: plain Parquet (<= PLAIN_ID) or real Iceberg column (1..FILE_SEQ_ID).
+    let is_plain: bool = f.id <= tabular.PLAIN_ID
+    let is_iceberg: bool = f.id > 0 && f.id < tabular.FILE_SEQ_ID
+    if !is_plain && !is_iceberg { return .None }
+    if f.hidden || f.inside || f.nested.len() > 0 || f.physical.len() > 0 { return .None }
+    // Schema evolution with another type or an initial default: no proof, no rewrite.
+    if f.initial != .Null { return .None }
+    if t.past.any(|p: tabular.Field| -> bool { p.id == f.id && p.typ != f.typ }) { return .None }
+    // Reject UBIGINT, HUGEINT, UHUGEINT, decimals, doubles, booleans, and non-matching declared types.
+    if f.label is "UBIGINT" | "HUGEINT" | "UHUGEINT" { return .None }
+    if f.declared.len() > 0 {
+        let .Some(pt) = plainly_told(f) else { return .None }
+        if pt is .Whole(.I128 | .U64) { return .None }
+    }
+    let matches: bool = match f.typ {
+        .Int | .Long => col_typ == .Int,
+        .Date => col_typ == .Date,
+        .Time => col_typ == .Time,
+        .Timestamp => col_typ == .Timestamp,
+        .TimestampTz => col_typ == .TimestampTz,
+        .TimestampNs => col_typ == .TimestampNs,
+        .TimestampTzNs => col_typ == .TimestampTzNs,
+        _ => false,
+    }
+    if !matches { return .None }
+    .Some(f.to_owned())
+}
+
+/// Full finite range of the column's stored type, when every representable value is finite and excludes `i64.MIN`.
+/// Types that include `i64.MIN` (BIGINT) or `±infinity` (DATE, TIMESTAMP*) return `.None` and require file statistics.
+priv fn type_range(f: tabular.Field) -> Option<(i64, i64)> {
+    if f.typ == .Time { return .Some((0, exec.DAY_MICROS)) }
+    if f.id <= tabular.PLAIN_ID {
+        if scan.limits_of(f.label) is .Some((lo, hi)) {
+            if lo == std.i64.MIN { return .None }
+            return .Some((lo, hi))
+        }
+        return if f.typ == .Int { .Some((std.i32.MIN.to_i64(), std.i32.MAX.to_i64())) } else { .None }
+    }
+    if whole_told(f) is .Some(wt) {
+        return match wt {
+            .Whole(.I8) => .Some((-128, 127)),
+            .Whole(.I16) => .Some((-32_768, 32_767)),
+            .Whole(.I32) => .Some((-2_147_483_648, 2_147_483_647)),
+            .Whole(.U8) => .Some((0, 255)),
+            .Whole(.U16) => .Some((0, 65_535)),
+            .Whole(.U32) => .Some((0, 4_294_967_295)),
+            _ => .None,
+        }
+    }
+    if f.typ == .Int { return .Some((std.i32.MIN.to_i64(), std.i32.MAX.to_i64())) }
+    .None
+}
+
+/// Overall `(min, max)` of field `f` over ALL data files of `st` already in memory, or `.None` if
+/// incomplete (`partly`, `unread`, `listed`, external `source`/`only`, non-parquet, missing/invalid bounds,
+/// `i64.MIN`, or infinity).
+priv fn stats_range(info: TableInfo, st: TableStats, f: tabular.Field, col_typ: exec.Type) -> Option<(i64, i64)> {
+    if info.source is .Some(_) || info.only is .Some(_) { return .None }
+    if st.partly || st.unread.len() > 0 || st.listed is .Some(_) || st.files.len() == 0 { return .None }
+    let t: view tabular.Table = info.table
+    let lims: Option<(i64, i64)> = if f.id > tabular.PLAIN_ID { iceberg_bound_limits(t, f) } else { .Some((std.i64.MIN, std.i64.MAX)) }
+    let (min_lim, max_lim) = lims?
+    let step: i64 = if f.declared.len() > 0 {
+        match plainly_told(f) {
+            .Some(.TimestampS) => 1_000_000,
+            .Some(.TimestampMs) => 1000,
+            _ => 0,
+        }
+    } else { 0 }
+    let ends: Option<(i64, i64)> = .None
+    for e in st.files {
+        if e.content != .Data { continue }
+        if e.format != "parquet" || !e.counted { return .None }
+        if e.rows == 0 { continue }
+        let found: bool = false
+        for b in e.bounds {
+            if b.field_id != f.id { continue }
+            found = true
+            let all_null: bool = b.values > 0 && b.values.to_u64() == e.rows && b.nulls == b.values
+            if all_null {
+                if b.lo is .Some(_) || b.hi is .Some(_) { return .None }
+                break
+            }
+            if b.values >= 0 && b.nulls > b.values { return .None }
+            let .Some(l) = b.lo else { return .None }
+            let .Some(h) = b.hi else { return .None }
+            let (lo, hi): (i64, i64) = if f.id <= tabular.PLAIN_ID {
+                let .Some(.Int(a)) = tabular.decode_value(f.typ, l) else { return .None }
+                let .Some(.Int(z)) = tabular.decode_value(f.typ, h) else { return .None }
+                (a, z)
+            } else {
+                (decode_iceberg_bound(f.typ, l)?, decode_iceberg_bound(f.typ, h)?)
+            }
+            if lo > hi || lo < min_lim || hi > max_lim { return .None }
+            if step > 0 && (lo % step != 0 || hi % step != 0) { return .None }
+            if lo == std.i64.MIN || is_far_value(col_typ, lo) || is_far_value(col_typ, hi) { return .None }
+            if col_typ == .Time && (lo < 0 || hi > exec.DAY_MICROS) { return .None }
+            ends = if ends is .Some((x, y)) { .Some((std.num.min(x, lo), std.num.max(y, hi))) } else { .Some((lo, hi)) }
+            break
+        }
+        if !found { return .None }
+    }
+    ends
+}
+
+/// Verifies that the ORIGINAL expression `e` (with `Within` checks intact) and every intermediate
+/// subexpression of it evaluate via `refold` at both `lo` and `hi` to valid finite non-null constants.
+priv fn safe_on_range(e: exec.Ex, id: u64, typ: exec.Type, lo: i64, hi: i64) -> bool {
+    if e.op == .Const { return valid_const(e) }
+    if e.op == .Col { return e.v.to_u64() == id && lo != std.i64.MIN && !is_far_value(typ, lo) && !is_far_value(typ, hi) }
+    // Check every intermediate step first.
+    if e.op == .Call(.Maths(.Within)) {
+        if !safe_on_range(e.args[0], id, typ, lo, hi) { return false }
+    } else {
+        for a in e.args {
+            if !safe_on_range(a, id, typ, lo, hi) { return false }
+        }
+    }
+    let .Some(a) = (try refold(e.replace([id], [constant(typ, lo)]))).ok() else { return false }
+    if !valid_const(a) { return false }
+    let .Some(z) = (try refold(e.replace([id], [constant(typ, hi)]))).ok() else { return false }
+    valid_const(z)
+}
+
+/// Proves a finite range `(lo, hi)` and nonzero monotonicity direction `way` (`1` rising, `-1` falling)
+/// for `f` over stored column `col_id` (`field_idx` of `table`). Tries the full stored-type range first,
+/// then falls back to file statistics over all files in memory.
+priv fn prove_conversion(
+    info: TableInfo,
+    st: TableStats,
+    field_idx: u64,
+    col_id: u64,
+    col_typ: exec.Type,
+    f: exec.Ex,
+) -> Option<(i64, i64, i64)> {
+    let field: tabular.Field = eligible_stored_field(info, field_idx, col_typ)?
+    if !allowed_expr(f) || !preserves_null(f, col_id) { return .None }
+    let bare: exec.Ex = unchecked(f)
+    if type_range(field) is .Some((tlo, thi)) {
+        if tlo <= thi && tlo != std.i64.MIN && !is_far_value(col_typ, tlo) && !is_far_value(col_typ, thi) {
+            if safe_on_range(f, col_id, col_typ, tlo, thi) {
+                if direction(bare, col_id, col_typ, tlo, thi) is .Some(w) && w != 0 {
+                    return .Some((tlo, thi, w))
+                }
+            }
+        }
+    }
+    let (slo, shi) = stats_range(info, st, field, col_typ)?
+    if slo > shi || slo == std.i64.MIN || is_far_value(col_typ, slo) || is_far_value(col_typ, shi) { return .None }
+    if !safe_on_range(f, col_id, col_typ, slo, shi) { return .None }
+    let way: i64 = direction(bare, col_id, col_typ, slo, shi)?
+    if way == 0 { return .None }
+    .Some((slo, shi, way))
+}
+
+// ---- Part 1: Filters on Plan.Scan ----
+
+priv fn scan_field_of(ids: Vec<u64>, fields: Vec<u64>, extra: Vec<(u64, u64)>, col_id: u64) -> Option<u64> {
+    for i in 0..ids.len() { if ids[i] == col_id { return .Some(fields[i]) } }
+    for (id, f) in extra { if id == col_id { return .Some(f) } }
+    .None
+}
+
+priv fn rewrite_scan_filters(
+    table: u64,
+    ids: Vec<u64>,
+    fields: Vec<u64>,
+    filter: Vec<exec.Ex>,
+    extra: Vec<(u64, u64)>,
+    tables: Vec<TableInfo>,
+    stats: Vec<TableStats>,
+    columns: Vec<ColumnInfo>,
+    mut counts: StoredCounts,
+) -> Option<Plan> {
+    if !filter.any(|e: exec.Ex| -> bool { is_filter_candidate(e) }) { return .None }
+    let info: view TableInfo = tables[table]
+    let st: view TableStats = stats[table]
+    let out: Vec<exec.Ex> = []
+    let changed: bool = false
+    for e in filter {
+        if rewrite_filter_conjunct(e, info, st, ids, fields, extra, columns) is .Some(repl) {
+            for r in move repl { r.conjuncts(mut out) }
+            changed = true
+            counts.filters += 1
+        } else {
+            out.push(e.clone())
+        }
+    }
+    if !changed { return .None }
+    .Some(Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move out, extra: extra.clone() })
+}
+
+priv fn rewrite_filter_conjunct(
+    e: exec.Ex,
+    info: TableInfo,
+    st: TableStats,
+    ids: Vec<u64>,
+    fields: Vec<u64>,
+    extra: Vec<(u64, u64)>,
+    columns: Vec<ColumnInfo>,
+) -> Option<Vec<exec.Ex>> {
+    match e.op {
+        .Eq | .NotEq | .Less | .LessEq if e.args.len() == 2 => {
+            let (f, v, flipped): (view exec.Ex, view exec.Ex, bool) =
+                if e.args[1].op == .Const { (e.args[0], e.args[1], false) }
+                else if e.args[0].op == .Const { (e.args[1], e.args[0], true) }
+                else { return .None }
+            if f.op == .Col || !valid_const(v) { return .None }
+            let cols: Vec<u64> = f.column_list()
+            if cols.len() != 1 { return .None }
+            let col_id: u64 = cols[0]
+            let field_idx: u64 = scan_field_of(ids, fields, extra, col_id)?
+            let col_typ: exec.Type = columns[col_id].typ
+            let (lo, hi, way) = prove_conversion(info, st, field_idx, col_id, col_typ, f)?
+            let pre: Preimage = preimage_of(e.op, f, v, flipped, col_id, col_typ, lo, hi, way)?
+            .Some(emit_preimage(pre, col_id, col_typ))
+        }
+        .In if e.args.len() >= 2 => {
+            if e.args.len() - 1 > MAX_LISTED { return .None }
+            let f: view exec.Ex = e.args[0]
+            if f.op == .Col { return .None }
+            for v in e.args[1..] { if !valid_const(v) { return .None } }
+            let cols: Vec<u64> = f.column_list()
+            if cols.len() != 1 { return .None }
+            let col_id: u64 = cols[0]
+            let field_idx: u64 = scan_field_of(ids, fields, extra, col_id)?
+            let col_typ: exec.Type = columns[col_id].typ
+            let (lo, hi, way) = prove_conversion(info, st, field_idx, col_id, col_typ, f)?
+            let spans: Vec<(i64, i64)> = []
+            for v in e.args[1..] {
+                let pre: Preimage = preimage_of(.Eq, f, v, false, col_id, col_typ, lo, hi, way)?
+                if pre is .Range(a, z) { spans.push((a, z)) }
+            }
+            emit_in_preimages(move spans, col_id, col_typ)
+        }
+        _ => .None,
+    }
+}
+
+/// Finds where a monotonic boolean test `check` turns inside `[lo, hi]` using `holds` and `edge`.
+/// Guards the endpoints so `edge` never overflows `hi + 1` or returns an unbounded sentinel.
+priv fn locate_bound(check: exec.Ex, id: u64, typ: exec.Type, lo: i64, hi: i64, small: bool) -> Option<BoundHit> {
+    if holds(check, id, typ, if small { hi } else { lo })? { return .Some(.AllHit) }
+    if !(holds(check, id, typ, if small { lo } else { hi })?) { return .Some(.NoneHit) }
+    .Some(.At(edge(check, id, typ, lo, hi, small)?))
+}
+
+/// Computes the exact preimage of `f(col) op v` (or `v op f(col)` if `flipped`) within proven `[lo, hi]`.
+priv fn preimage_of(
+    op: exec.Op,
+    f: exec.Ex,
+    v: exec.Ex,
+    flipped: bool,
+    id: u64,
+    typ: exec.Type,
+    lo: i64,
+    hi: i64,
+    way: i64,
+) -> Option<Preimage> {
+    match op {
+        .Eq => {
+            let at_most: exec.Ex = exec.Ex.call2(.LessEq, .Bool, f.clone(), v.clone())
+            let at_least: exec.Ex = exec.Ex.call2(.LessEq, .Bool, v.clone(), f.clone())
+            let (a, z): (i64, i64) = (lo, hi)
+            // f(x) <= v holds for small x when rising, large x when falling.
+            match locate_bound(at_most, id, typ, lo, hi, way > 0)? {
+                .NoneHit => return .Some(.Empty),
+                .AllHit => {}
+                .At(p) => if way > 0 { z = p } else { a = p },
+            }
+            // v <= f(x) holds for large x when rising, small x when falling.
+            match locate_bound(at_least, id, typ, lo, hi, way < 0)? {
+                .NoneHit => return .Some(.Empty),
+                .AllHit => {}
+                .At(p) => if way < 0 { z = p } else { a = p },
+            }
+            if a > z { .Some(.Empty) } else { .Some(.Range(a, z)) }
+        }
+        .Less | .LessEq => {
+            let check: exec.Ex = if flipped { exec.Ex.call2(op, .Bool, v.clone(), f.clone()) } else { exec.Ex.call2(op, .Bool, f.clone(), v.clone()) }
+            let small: bool = (!flipped) == (way > 0)
+            match locate_bound(check, id, typ, lo, hi, small)? {
+                .NoneHit => .Some(.Empty),
+                .AllHit => .Some(.Range(lo, hi)),
+                .At(p) => if small { .Some(.Range(lo, p)) } else { .Some(.Range(p, hi)) },
+            }
+        }
+        .NotEq => {
+            match preimage_of(.Eq, f, v, false, id, typ, lo, hi, way)? {
+                .Empty => .Some(.Range(lo, hi)),
+                .Range(a, z) => {
+                    if a <= lo && z >= hi { .Some(.Empty) }
+                    else if a <= lo { .Some(.Range(z + 1, hi)) }
+                    else if z >= hi { .Some(.Range(lo, a - 1)) }
+                    else { .Some(.Except(a, z)) }
+                }
+                .Except(_, _) => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Emits comparisons on `col_id` (of type `col_typ`) equivalent to `pre`.
+/// All forms reject NULLs identically to `f(col) op const`.
+priv fn emit_preimage(pre: Preimage, col_id: u64, col_typ: exec.Type) -> Vec<exec.Ex> {
+    let col: exec.Ex = exec.Ex.col(col_id, col_typ)
+    match pre {
+        .Empty => [
+            exec.Ex.call2(.LessEq, .Bool, constant(col_typ, 1), col.clone()),
+            exec.Ex.call2(.LessEq, .Bool, col, constant(col_typ, 0)),
+        ],
+        .Range(a, z) => {
+            if a == z { [exec.Ex.eq(col, constant(col_typ, a))] }
+            else { [
+                exec.Ex.call2(.LessEq, .Bool, constant(col_typ, a), col.clone()),
+                exec.Ex.call2(.LessEq, .Bool, col, constant(col_typ, z)),
+            ] }
+        }
+        .Except(a, z) => {
+            if a == z { [exec.Ex.call2(.NotEq, .Bool, col, constant(col_typ, a))] }
+            else { [exec.Ex {
+                op: .Or,
+                typ: .Bool,
+                args: [
+                    exec.Ex.call2(.Less, .Bool, col.clone(), constant(col_typ, a)),
+                    exec.Ex.call2(.Less, .Bool, constant(col_typ, z), col),
+                ],
+            }] }
+        }
+    }
+}
+
+/// Merges preimage intervals of an `IN` list and emits `=`, `lo <= col AND col <= hi`, `col IN (...)`,
+/// or an `OR` of ranges.
+priv fn emit_in_preimages(move spans: Vec<(i64, i64)>, col_id: u64, col_typ: exec.Type) -> Option<Vec<exec.Ex>> {
+    if spans.len() == 0 { return .Some(emit_preimage(.Empty, col_id, col_typ)) }
+    spans.sort_by(|a: (i64, i64), b: (i64, i64)| -> std.Ordering {
+        let c: std.Ordering = a.0.cmp(b.0)
+        if c == .Equal { a.1.cmp(b.1) } else { c }
+    })
+    let merged: Vec<(i64, i64)> = [spans[0]]
+    for i in 1..spans.len() {
+        let last: u64 = merged.len() - 1
+        let (a, z) = spans[i]
+        let prev_z: i64 = merged[last].1
+        if prev_z == std.i64.MAX || a <= prev_z + 1 {
+            if z > prev_z { merged[last] = (merged[last].0, z) }
+        } else {
+            merged.push((a, z))
+        }
+    }
+    if merged.len() == 1 { return .Some(emit_preimage(.Range(merged[0].0, merged[0].1), col_id, col_typ)) }
+    let col: exec.Ex = exec.Ex.col(col_id, col_typ)
+    if merged.all(|r: (i64, i64)| -> bool { r.0 == r.1 }) {
+        let args: Vec<exec.Ex> = [col]
+        for (v, _) in merged { args.push(constant(col_typ, v)) }
+        return .Some([exec.Ex { op: .In, typ: .Bool, args: move args }])
+    }
+    if merged.len() > MAX_BRANCHES { return .None }
+    let branches: Vec<exec.Ex> = []
+    for (a, z) in merged {
+        if a == z {
+            branches.push(exec.Ex.eq(col.clone(), constant(col_typ, a)))
+        } else {
+            branches.push(exec.Ex.all([
+                exec.Ex.call2(.LessEq, .Bool, constant(col_typ, a), col.clone()),
+                exec.Ex.call2(.LessEq, .Bool, col.clone(), constant(col_typ, z)),
+            ]))
+        }
+    }
+    .Some([exec.Ex { op: .Or, typ: .Bool, args: move branches }])
+}
+
+// ---- Part 2: ORDER BY and Top-N ----
+
+/// Explicit allow list of strictly monotonic single-column expressions: every distinct non-null input
+/// maps to a distinct non-null output in the same or reversed order (given the safety proof).
+/// Anything that rounds, truncates, or passes through floating point or decimals is excluded.
+priv fn strict(e: exec.Ex) -> bool {
+    if !is_eligible_expr_type(e.typ) { return false }
+    match e.op {
+        // Base column: identity map is strictly increasing.
+        .Col => true,
+        // Unary minus on integers: negation is strictly decreasing (no overflow checked by proof).
+        .Neg if e.typ == .Int && e.args.len() == 1 => strict(e.args[0]),
+        // Adding or subtracting a finite constant on integers or dates: rigid translation/reflection.
+        .Add | .Sub if e.typ is .Int | .Date && e.args.len() == 2 => {
+            (valid_const(e.args[0]) && strict(e.args[1])) || (valid_const(e.args[1]) && strict(e.args[0]))
+        }
+        // Multiplication by a nonzero integer constant: scaling without collapsing distinct values.
+        .Mul if e.typ == .Int && e.args.len() == 2 => {
+            let (x, k): (view exec.Ex, view exec.Ex) =
+                if e.args[0].op == .Const { (e.args[1], e.args[0]) }
+                else if e.args[1].op == .Const { (e.args[0], e.args[1]) }
+                else { return false }
+            valid_const(k) && k.typ == .Int && k.v != 0 && strict(x)
+        }
+        // Range check for narrow integer types: identity on all values within the type's bounds.
+        .Call(.Maths(.Within)) if e.typ == .Int && e.args.len() == 2 && e.args[1].op == .Const => {
+            let code: i64 = e.args[1].v
+            code != 4 && code != 8 && strict(e.args[0])
+        }
+        // Exact non-rounding casts: widening integer casts, DATE -> TIMESTAMP*, and TIMESTAMP <-> TIMESTAMPTZ/NS.
+        .Cast if e.args.len() == 1 => {
+            let from: exec.Type = e.args[0].typ
+            let to: exec.Type = e.typ
+            let ok: bool = match (from, to) {
+                // Identity cast on an eligible type.
+                (a, b) if a == b => true,
+                // Widening whole-number casts (excluding HUGEINT/UBIGINT).
+                (a, b) if a.is_whole() && b.is_whole() => exec.holds_all(b, a),
+                // DATE to TIMESTAMP/TIMESTAMPTZ/TIMESTAMP_NS/TIMESTAMPTZ_NS: exact multiplication by DAY_MICROS or DAY_NANOS.
+                (.Date, .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs) => true,
+                // TIMESTAMP <-> TIMESTAMPTZ (UTC identity) and widening microseconds -> nanoseconds (* 1000).
+                (.Timestamp, .TimestampTz | .TimestampNs | .TimestampTzNs) => true,
+                (.TimestampTz, .Timestamp | .TimestampNs | .TimestampTzNs) => true,
+                (.TimestampNs, .TimestampTzNs) | (.TimestampTzNs, .TimestampNs) => true,
+                _ => false,
+            }
+            ok && strict(e.args[0])
+        }
+        // epoch_ms(BIGINT) / make_timestamp_ms(BIGINT): exact multiplication by 1000 to microseconds.
+        .Call(.Moment(.OfMillis)) if e.args.len() == 1 && e.args[0].typ == .Int && e.typ is .Timestamp | .TimestampTz => {
+            strict(e.args[0])
+        }
+        // make_timestamp(us), make_timestamptz(us), make_timestamp_ns(ns): exact identity on finite integers.
+        .Call(.Moment(.OfNumber)) if e.args.len() == 1 && e.args[0].typ == .Int && e.typ is .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => {
+            strict(e.args[0])
+        }
+        // make_date(int): exact identity from finite integer days to DATE.
+        .Call(.Moment(.Same)) if e.args.len() == 1 && e.args[0].typ == .Int && e.typ == .Date => {
+            strict(e.args[0])
+        }
+        // epoch_us on DATE/TIMESTAMP/TIMESTAMPTZ: exact identity (or * DAY_MICROS for DATE).
+        .Call(.Moment(.Part(.SinceMicro))) if e.args.len() == 1 && e.typ == .Int && e.args[0].typ is .Date | .Timestamp | .TimestampTz => {
+            strict(e.args[0])
+        }
+        _ => false,
+    }
+}
+
+/// Traces `col_id` down through a chain of `Project` and `Filter` operators to a `Scan`, returning
+/// `(composed_expr, table, scan_col_id, scan_field_idx)`.
+priv fn trace_sort_key(p: Plan, key_id: u64, columns: Vec<ColumnInfo>) -> Option<(exec.Ex, u64, u64, u64)> {
+    let expr: exec.Ex = exec.Ex.col(key_id, columns[key_id].typ)
+    let cur: Plan = p.clone()
+    loop {
+        match cur {
+            .Project { input, items } => {
+                let from: Vec<u64> = []
+                let to: Vec<exec.Ex> = []
+                for (id, e) in items {
+                    from.push(id)
+                    to.push(e.clone())
+                }
+                expr = expr.replace(from, to)
+                if expr.column_list().len() != 1 { return .None }
+                cur = input
+            }
+            .Filter { input, .. } => { cur = input }
+            .Scan { table, ids, fields, .. } => {
+                if expr.op == .Col { return .None }
+                let cols: Vec<u64> = expr.column_list()
+                if cols.len() != 1 { return .None }
+                let col_id: u64 = cols[0]
+                for i in 0..ids.len() {
+                    if ids[i] == col_id { return .Some((move expr, table, col_id, fields[i])) }
+                }
+                return .None
+            }
+            _ => return .None,
+        }
+    }
+}
+
+/// Passes each `(new_id, scan_col_id, col_typ)` up through every `Project` in the `Project`/`Filter` chain over `Scan`.
+priv fn thread_columns(p: Plan, added: Vec<(u64, u64, exec.Type)>) -> (Plan, bool) {
+    match p {
+        .Project { input, items } => {
+            let (below, below_projected) = thread_columns(input, added)
+            let next_items: Vec<(u64, exec.Ex)> = items.clone()
+            for (new_id, scan_col, typ) in added {
+                let src: u64 = if below_projected { new_id } else { scan_col }
+                next_items.push((new_id, exec.Ex.col(src, typ)))
+            }
+            (Plan.Project { input: move below, items: move next_items }, true)
+        }
+        .Filter { input, all } => {
+            let (below, below_projected) = thread_columns(input, added)
+            (Plan.Filter { input: move below, all: all.clone() }, below_projected)
+        }
+        _ => (p.clone(), false),
+    }
+}
+
+priv fn rewrite_sort_node(
+    input: Plan,
+    keys: Vec<exec.SortKey>,
+    limit: Option<u64>,
+    offset: u64,
+    need: Option<Vec<u64>>,
+    keep_outputs: bool,
+    tables: Vec<TableInfo>,
+    stats: Vec<TableStats>,
+    mut columns: Vec<ColumnInfo>,
+    mut counts: StoredCounts,
+) -> Option<Plan> {
+    let old_outputs: Vec<u64> = input.outputs()
+    let new_keys: Vec<exec.SortKey> = keys.clone()
+    let added: Vec<(u64, u64, exec.Type)> = []
+    let changed: bool = false
+    for i in 0..keys.len() {
+        let .Some((expr, table, scan_col, field_idx)) = trace_sort_key(input, keys[i].id, columns) else { continue }
+        if !strict(expr) { continue }
+        let col_typ: exec.Type = columns[scan_col].typ
+        let .Some((_, _, way)) = prove_conversion(tables[table], stats[table], field_idx, scan_col, col_typ, expr) else { continue }
+        let new_id: u64 = columns.len()
+        columns.push(ColumnInfo { name: "", typ: col_typ })
+        added.push((new_id, scan_col, col_typ))
+        new_keys[i].id = new_id
+        if way < 0 { new_keys[i].descending = !new_keys[i].descending }
+        changed = true
+        counts.sorts += 1
+    }
+    if !changed { return .None }
+    let (threaded, _) = thread_columns(input, added)
+    let want_above: Vec<u64> = need ?? old_outputs.clone()
+    let need_below: Vec<u64> = want_above.clone()
+    want_ids(mut need_below, [k.id for k in new_keys])
+    let empty_shared: Vec<Vec<u64>> = []
+    let pruned: Plan = prune(threaded, need_below, mut empty_shared)
+    let sorted: Plan = Plan.Sort { input: move pruned, keys: move new_keys, limit: limit, offset: offset }
+    if keep_outputs {
+        let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, columns[id].typ)) for id in old_outputs if want_above.contains(id)]
+        return .Some(Plan.Project { input: move sorted, items: move items })
+    }
+    .Some(move sorted)
+}
