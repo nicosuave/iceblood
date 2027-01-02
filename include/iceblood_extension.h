@@ -177,7 +177,7 @@ struct ArrowArray {
 #define IB_RS_STEP_ERROR 0
 #define IB_RS_STEP_ROWS  1 /* step_scan only */
 #define IB_RS_STEP_MORE  2 /* more CPU work available without blocking */
-#define IB_RS_STEP_WAIT  3 /* waiting on pending next_read I/O or peer workers */
+#define IB_RS_STEP_WAIT  3 /* waiting on pending next_read I/O or peer workers; host wakes waiters after another worker's step_scan or read_done returns (with a 2 ms safety-net timeout) */
 #define IB_RS_STEP_DONE  4 /* open finished, or this worker has no more rows */
 
 /* Read kinds on ib_rs_read_req.kind.
