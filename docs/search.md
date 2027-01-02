@@ -144,7 +144,7 @@ All functions also have `list_*` aliases and match DuckDB semantics: vectors mus
 
 ### Approximate nearest-neighbor search (IVF index)
 
-Build an IVF index to avoid full vector scans, and opt in to approximate search with the `approx_` function prefix in an ascending `ORDER BY ... LIMIT` query against a constant vector:
+Build an IVF index to avoid full vector scans, and opt in to approximate search with the `approx_` function prefix in an `ORDER BY ... LIMIT` query against a constant vector (ascending for distance metrics, descending for `approx_array_cosine_similarity`, `approx_array_inner_product`, and `approx_array_dot_product`):
 
 ```sql
 CREATE INDEX ON docs USING ivf (embedding) WITH (metric = 'cosine');        -- metric: 'l2' (default), 'cosine', or 'ip'
@@ -155,7 +155,7 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 ```
 
 - **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe. Higher values improve recall at higher latency. By default the query vector decides: iceblood probes every cluster whose centroid is at most 1.12 times as far as the nearest one, at least 24 and at most 64 (always 32 for `metric = 'ip'`).
-- **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances. The quantizer's error bound sets their number per query: from $\max(30, 2k)$ to $\max(1000, 10k)$ for the top $k$.
+- **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances. The quantizer's error bound sets their number per query: from $\max(30, 2k)$ to $\max(4000, 10k)$ for the top $k$, followed by a second exact-distance round over any remaining candidates whose lower bound could still beat the $k$-th exact distance.
 - **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. Position deletes and deletion vectors are applied inside the index search, and more clusters are probed the more rows are deleted, so recall holds without a `REINDEX`. Rows removed by equality deletes still take up candidate slots.
 - **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high or when matching rows are concentrated in clusters far from the query vector.
 - **Automatic exact fallback**: Queries fall back to an exact scan if no index matches the requested metric, if there is a predicate on the vector or distance other than `embedding IS NOT NULL`, or if the `ORDER BY` is above a join.

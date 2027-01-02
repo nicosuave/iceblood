@@ -91,6 +91,16 @@ By expected effect on peak memory for remote Iceberg scans. Rows with a figure w
 | Velox | `munmap` for large contiguous allocations, `MADV_DONTNEED` for the pages of its size classes. `MmapAllocator` requires 4 KB system pages, so not Apple silicon |
 | Iceblood | `malloc_trim` on Linux when the process nears its limit, also during a query; on macOS the large blocks that its allocator keeps. Nothing on Windows |
 
+**Windows.** The NT heap decommits free ranges once 64 KB of them have gathered, and maps blocks over 508 KB on their own. The segment heap keeps more of what is freed below that size and maps large blocks in the same way. A program gets it by `heapType` in its manifest. Same commit (6c39db1a), 4 workers, 1M rows, warm medians of the queries of `tests/shapes`, GitHub's 4-core machines, geometric mean of Windows over Linux on the same processor:
+
+| Processor | Queries | NT heap | Segment heap |
+|---|---|---|---|
+| EPYC 7763 | 307 | 1.55 | 1.26 |
+| EPYC 9V45 | 105 | 1.58 | 1.22 |
+| EPYC 9V74 | 105 | 1.58 | 1.23 |
+
+Page faults over all runs with 4 workers, on machines of each system: 38 million with the NT heap, 17 million with the segment heap, 0.45 million with glibc, which gets 2 MB pages and keeps blocks of up to 32 MB. The working sets peak 16% higher in sum than with the NT heap. Under `--memory 500` and `1000` a sort, a grouping, a join and a window over 6 to 20 million rows stay within the limit with both, and commit up to 110 MB more at their peak with the segment heap.
+
 **macOS.** libmalloc has two allocators for large blocks, and both keep what is freed:
 
 | | Magazine allocator | xzone malloc |

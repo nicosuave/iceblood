@@ -35,7 +35,6 @@ Cases count fresh trials. Reference decoders read one value, bit or byte at a ti
 | Position delete planning (`pkg/bitmap`, `pkg/scan`) | Clearing a selection mask by a bitmap, unions of partial bitmaps, and positions gathered by several workers with sequence numbers, partitions and deletion vectors equal a list | 860 | |
 | Packed document lengths (`pkg/fts`) | Lengths round-trip across block boundaries and a sampled byte change fails the checksum | 200 | |
 | Histograms and grouped distinct keys (`pkg/exec`) | Cutoffs equal a sorted prefix bound. Counts of distinct words agree with a list of pairs | 350 | |
-| HTTP/2 (`pkg/http2`) | Split input gives the same events and wire output. Flow control agrees with a window model. HPACK fields and table sizes round-trip across resizes | 210 | |
 
 ### Production mutants
 
@@ -121,10 +120,11 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `encrypted` | Footers, page headers and pages of encrypted Parquet files, before their encryption |
 | `postgres`, `mysql` | What a PostgreSQL or MySQL server sends |
 | `geo`, `collation` | GeoParquet metadata; language tags and the sort keys of texts |
-| `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
+| `csv`, `json`, `arrow`, `arrow_read`, `http` | Text files, Arrow IPC streams (`arrow`, `exec.ArrowReader`), HTTP request heads |
 | `mcp`, `edits`, `tokens`, `notebook` | MCP messages, edits of notebooks, access tokens, notebook files |
 | `pgwire`, `flight` | PostgreSQL's messages and values, HTTP/2 and the messages of Arrow Flight SQL |
-| `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
+| `answers`, `adbc` | What a REST catalog, S3, or an iceblood server sends to the engine or ADBC driver: cut, late, mislabeled, or malformed answers |
+| `commits` | Simulated catalog and object-store failures across two concurrent sessions mutating two tables |
 | `copies` | Parquet, JSON and CSV files written to Parquet and to an Iceberg table, which must give back the same rows |
 | `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
 
@@ -330,6 +330,7 @@ A model lists the states of a protocol and its atomic steps. `explore` visits ev
 | Decompressed pages and their limit (`pkg/pages/pages.blood`) | Counted bytes equal the bytes held and those let in, every page can be found, and no more than the limit is held once no page is on its way | Every sequence of up to 5 steps of 2 workers with 2 pages and a thread that changes the limit (8,315 sequences) | Runs the implementation, one critical section a step | Limit not checked when a page lands, bytes not counted or not returned, place lost |
 | Byte ranges of files (`pkg/objstore/cache.blood`) | Counted bytes equal the bytes held and stay within the limit, every buffer can be found and evicted, lookups return the file's bytes | Every sequence of up to 5 of 10 operations on 2 files (111,111 sequences) | Runs the implementation, on one thread | Bytes of a dropped buffer still counted, buffer missing from the eviction order, place lost |
 | Both caches under the memory governor (`Pool.squeeze`, `Pool.paged`) | Together they hold at most what the governor allows after each sample; an engine keeps no ranges beside the memory that engines share | Every sequence of up to 6 of 6 operations, with and without shared memory (111,974 sequences) | Runs the implementation, on one thread | Ranges kept by an engine, page limit left as it was, limit ignored when a file opens |
+| Streamed Arrow result flow and spill (`pkg/exec/flow.blood`, `flow_model_tests.blood`) | Bounded in-memory queue, clean spill to disk with write-failure handling, and prompt shutdown when readers leave | 2 Arrow readers, 4 batches, room for 2, 1 spill failure, reader departure at any step | Each step runs the corresponding critical section of `Flow` | |
 
 > [!NOTE]
 > Results hold within these bounds and at the granularity of the modelled steps. Models have no clock: a claim expires only once its owner has crashed, so a wait that only a timeout ends counts as a deadlock.
@@ -339,6 +340,7 @@ A model lists the states of a protocol and its atomic steps. `explore` visits ev
 | Code | Model | Properties | Bounds | Seeded bugs |
 |---|---|---|---|---|
 | Transaction registry (`pkg/server/transactions.blood`), client and driver (`pkg/client/transaction.blood`) | `transaction_model_tests.blood`: one `INSERT`, then commits and rollbacks. Requests and responses are lost, delayed or arrive after the client gave up; one is refused before the server looks at the transaction (401, 429), and another request occupies the transaction; the engine crashes, the server restarts, idle transactions are evicted, outcomes are forgotten. Every transition calls the production functions, so no separate conformance run is needed | The `INSERT` takes effect at most once; a reported commit contains exactly the statements reported as successful; a reported rollback or failure, also `55006` for a statement that is running, means that nothing was committed; anything else is reported as unknown (`08007`) | 2 calls of commit or rollback with 3 attempts each: 308,179 states. 3 calls, run once: 2,825,303 | `INSERT` resent after a lost response, commit after a lost `INSERT`, rollback of a committed transaction taken for a success, earlier lost commit forgotten, engine crash during a commit taken for a failure, 401 or `55006` after a lost commit taken for a failure |
+| ADBC cancellation dispatch (`pkg/adbc/cancel_model_tests.blood`) | `DispatchModel`: two registered statements on one connection with send, stop, and stop-all lease transitions | Every dispatched statement receives cancellation on stop/stop-all without double-leasing or losing a remote cancel | 2 statements on 1 connection | |
 | Queue of waiting queries (`pkg/server/line.blood`) | `line_tests.blood`: every order in which queries arrive, wait, are called, are cancelled, leave and end, on the code's own `Line` | Every turn is free, given or running; none is free while a query waits; turns go to the first in the queue | 4 queries, 1 and 2 turns, at most 2 waiting | None |
 | Engines of the server (`pkg/server/fleet.blood`, `registry.blood`) | `fleet_model_tests.blood`: queries and a transaction wait for a permit, take an engine, run and send their rows; clients cancel or leave, engines crash or don't start. Calls the code's functions for each critical section | An engine runs one query or transaction at a time, a permit always finds an engine, engines with unread results are taken last, permits and engines are given back, an error says cancelled only after a cancel and crashed only after a crash, deadlock freedom | 2 queries, 1 transaction, 1 crash, 1 permit with 2 cancels or 2 permits with none (up to 167,621 states) | Engine not pinned, crashed engine keeps its number, results overlooked, crash reported as a cancel, permit kept |
 

@@ -78,6 +78,8 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 ## Benchmarks
 
+The TPC workloads are derived from TPC-H and TPC-DS, so not comparable to published TPC results.
+
 ### Local Parquet: TPC-H SF100
 
 Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.2, 2026-12-30; lower is better):
@@ -317,7 +319,7 @@ A table on which the caller holds no right is left out of listings and answers l
 - **DuckDB compatibility**: DuckDB's own SQL test suite does not pass in full yet. See [Differences from DuckDB](docs/sql.md#differences-from-duckdb).
 - **Access control**: Rights are set in the `--auth-config` file, which is read at startup. There are no `CREATE ROLE` or `GRANT` statements, row filters, or column masks.
 - **Memory**: Non-equi joins, `list()` without `GROUP BY`, and window partitions for some frames have to fit in memory. See [Memory](docs/performance.md#memory).
-- **File formats**: Parquet pages with LZO compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
+- **File formats**: Parquet pages with LZO compression are not supported; encrypted Parquet files (`AES-GCM-V1`) are supported in DuckLake catalogs, not in standalone `read_parquet` or Iceberg tables. ORC files do not support LZO/Brotli compression, union columns, or encryption.
 - **Platforms**: The notebook window is released for macOS and Windows. On Linux it has to be [built from source](docs/notebook.md#build-from-source). The WebAssembly build is read-only and single-threaded.
 
 ## Documentation
@@ -333,16 +335,18 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [Function index](docs/functions-list.md) — signatures, `NULL` and error behavior, and tested examples of every function
 - [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, an example for each catalog, connection checks, S3/GCS/Azure auth
 - [Attached databases](docs/adbc.md) — `ATTACH ... (TYPE adbc)`: PostgreSQL, SQLite, DuckDB and others, read-only
-- [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`
+- [Parquet](docs/parquet.md), [CSV](docs/csv.md), [JSON](docs/json.md), [Excel](docs/xlsx.md) & [XML files](docs/xml.md) — `read_parquet`, `read_csv`, `read_json`, `read_xlsx`, `read_xml`, globs, Hive partitioning, and `COPY TO`
 - [Tables](docs/tables.md) — DDL, loading, DML, transactions, views, time travel, changelogs, and metadata tables
 - [Table maintenance](docs/maintenance.md) — compaction, snapshot expiration, orphan files, and rollback
 - [Full-text and vector search](docs/search.md) — token/phrase search, BM25, vector distances, and Puffin indexes
+- [Native extensions](docs/extensions.md) — C-ABI shared libraries for scalar/aggregate/table functions, custom types, and external file-format row sources
 - [Python](docs/python.md) — `import iceblood`: Arrow, pandas, and Polars results
 - [dbt](docs/dbt.md) — the `dbt-iceblood` adapter: profiles, table settings, and incremental strategies
 - [Node.js](docs/node.md) — `import { query } from 'iceblood'`: objects, streams, and Arrow
 - [Server and ADBC](docs/server.md) — `iceblood serve`, Python and JavaScript clients, ADBC, deployment, and sizing
 - [PostgreSQL clients](docs/postgresql.md) — `--pg-listen`: psql, drivers, and `COPY` over PostgreSQL's wire protocol
 - [Arrow Flight SQL](docs/flight.md) — `--flight-listen`: Flight SQL and ADBC drivers, and `pyarrow.flight`
+- [MCP server](docs/mcp.md) — `iceblood mcp` and `/mcp`: tables and notebooks as tools for AI models
 - [Authentication and access control](docs/authentication.md) — users, API keys, OIDC, scopes, and rights per table
 - [WebAssembly](docs/webassembly.md) — `import { connect } from 'iceblood-wasm'`: the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits

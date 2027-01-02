@@ -30,11 +30,13 @@ perl -pi -e 's/name: "listing"/name: "mine"/' pkg/mine/package.blood
 |---|---|
 | `enum Source` | `Mine(mine.Mine)` |
 | `enum SourceKind` | `Mine` |
+| `has_folders` | `.Mine => true,` (or `false` if schemas and tables come from a catalog API rather than folders) |
 | `source_called` | `"read_mine" => .Some(.Mine),` |
 | `open_kind` | The line of `.Listing`, with `listing.Listing` replaced by `mine.Mine` and `.Listing` by `.Mine` |
 | `Source.list` | `.Mine(m) => m.list(t, want, pool)?,` |
 | `locate_in` | `.Mine => mine.locate(at, paths),` |
 | `browse_in` | `.Mine => mine.browse(at, schemas, pool)?,` |
+| `views_in` | `.Mine => [.None for _ in paths],` (or look up views from the catalog) |
 
 **4. Compile and run**
 
@@ -86,7 +88,7 @@ The run with all shortcuts off answers from the data alone. If the two runs diff
 |---|---|---|
 | Format | `pkg/NAME`, depends on `tabular`, `objstore`, and `scan`, never on `engine` | Parsing the format's metadata, `open`, and `list` |
 | Contract | [pkg/scan/source.blood](../pkg/scan/source.blood) | `SourceCall`, `OpenTable`, `Demand`, and constructors for tables, files, and deletion vectors |
-| Registration | [pkg/engine/sources.blood](../pkg/engine/sources.blood) | A member of `Source` and of `SourceKind`, and one line each in `source_called`, `open_kind`, `Source.list`, `locate_in`, and `browse_in` |
+| Registration | [pkg/engine/sources.blood](../pkg/engine/sources.blood) | A member of `Source` and of `SourceKind`, and one line each in `has_folders`, `source_called`, `open_kind`, `Source.list`, `locate_in`, `browse_in`, and `views_in` |
 
 Blood has neither trait objects nor stored closures with I/O, so sources are dispatched by a `match` over an enum. It runs once per table and phase, never per file, batch, or row.
 
@@ -208,7 +210,7 @@ Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEM
 
 ### Catalog services
 
-`at.url` doesn't have to be a directory: a source can take it for the name of a catalog, list schemas and tables from its API in `browse`, and return calls in `locate` whose URL `open` resolves with the API. None of the current sources does this.
+`at.url` doesn't have to be a directory: a source can take it for the name of a catalog, list schemas and tables from its API in `browse`, and return calls in `locate` whose URL `open` resolves with the API (as DuckLake does, with `has_folders` returning `false`).
 
 ## Tables
 
@@ -428,7 +430,7 @@ Iceberg tables implement the same two phases without the `Demand` and `Vec<Entry
 
 ## Current limitations
 
-- Sources are read-only.
+- The generic table-source contract is read-only (DuckLake implements its own write path in [pkg/ducklake/write.blood](../pkg/ducklake/write.blood) and [pkg/engine/ducklake_write.blood](../pkg/engine/ducklake_write.blood)).
 - `locate` can't send requests, so a [catalog service](#catalog-services) has to be asked in `open`. Sources have no secrets of their own; storage secrets apply by `SCOPE`.
 - Opening isn't speculative: planning waits for the check of `open`.
 - Sources of one statement list their files one table after the other, before the Iceberg manifests are read.

@@ -26,6 +26,7 @@ iceblood's versions are releases or commits of this repository. Releases after 0
 
 ## Rules for every setup
 
+- **Derived from TPC-H and TPC-DS**: the workloads use their data generators and queries, and are not TPC benchmark results. They aren't comparable to published ones: there are no refresh functions, no throughput test, no ACID tests, no pricing and no audit, and the queries have fixed parameters.
 - **SQL through the planner**: iceblood and the engines in rows without a remark start from SQL text, the same for all except where a setup says otherwise. No query has a hand-written plan or special handling in iceblood. Rows with hand-written plans of other engines are labeled.
 - **Same data**: all engines of a table read the same files, unless the report is about different sources.
 - **Speedup** is the geometric mean over the queries of the other engine's time divided by iceblood's. Below 1x iceblood is slower.
@@ -36,8 +37,9 @@ iceblood's versions are releases or commits of this repository. Releases after 0
 ## What favors iceblood
 
 - **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, and uses more memory for it. DuckDB and ClickHouse, as configured here, cache file contents as stored; on local files, the other engines except Pivot and Lakeserve, which also keep decompressed pages, read them again from the page cache. The local reports have a row without the data cache.
+- **Join tables on R2**: iceblood's warm runs, with and without the data cache, reuse hash tables of joins from the run before (`join-cache`, on by default), while Lakeserve's reuse was off. On the laptop it was off in both.
 - **Tuning**: iceblood was developed against an S3 simulator and these query sets. The other engines run with their defaults and the settings listed below.
-- **Output**: on local files, iceblood prints CSV from a native process, while Quixote, Polars and DuckDB build Arrow tables in Python.
+- **Output**: on local files, iceblood's times end before it writes its CSV, while those of Quixote, Polars and DuckDB include building an Arrow table in Python.
 - **A process per query**: in the laptop reports, `clickhouse-local` and blood_sql start a new process for each query, the others run all queries in one.
 
 ## What favors the other engines
@@ -65,7 +67,7 @@ iceblood's versions are releases or commits of this repository. Releases after 0
 | Rounds | 3, and a fourth for a row whose totals differ by more than 5%. Round 2 has the engine order of round 1 backwards; round 3 starts a third of the way into it |
 | Cooldown | Before every engine: until the GPU sensor reads 45 °C or less, for at most 20 minutes, and five minutes without keyboard or trackpad input. On 2026-12-29 also at least 60 seconds without load. In an earlier series, engines that started on a warm laptop were about 20% slower |
 | Caches | Before every engine in every round, a script drops the Parquet files from memory (`msync` with `MS_INVALIDATE`), reads them again in order, and waits 15 seconds, since 2026-12-30 5 seconds and then for the laptop to cool. Where macOS keeps the pages of a file changes scan times: in the worst state seen, single iceblood queries were up to 24% slower. In the series before, without the reload, the other engines' totals on TPC-H were within 1.5% of these. The reload changes totals on ClickBench by 2% or less |
-| Time | iceblood: planning, execution and writing CSV to `/dev/null`, as it reports them itself. blood_sql: up to the complete result, by its own `--timing`, without printing it. Python packages: the call, up to a finished Arrow table, timed by the suite. Pivot and Lakeserve are servers on the same machine, asked over PostgreSQL's protocol and Spark Connect: the client's time up to the complete result |
+| Time | iceblood: planning and execution, as it reports them itself, without writing the CSV, which goes to `/dev/null`. blood_sql: up to the complete result, by its own `--timing`, without printing it. Python packages: the call, up to a finished Arrow table, timed by the suite. Pivot and Lakeserve are servers on the same machine, asked over PostgreSQL's protocol and Spark Connect: the client's time up to the complete result |
 | Results | Every query of every engine is checked in every round against DuckDB 2.0.1 on the same files. All were correct. Lakeserve's Q28 of ClickBench is checked against DuckDB's answer under Java's rule for patterns, where a dot matches no carriage return: 5 of 100 million rows fall into other groups |
 
 | Engine | Build | Settings (18 threads for all) | Kept in memory between queries |
@@ -90,7 +92,7 @@ iceblood 0.4.2 was measured on 2026-12-30, Quixote 0.7.2 and ClickHouse 26.12.13
 
 Lakeserve's condition cache remembers which blocks of 8,192 rows a filter matched nowhere, so that a repeated query skips them. That is part of a result, which the suite doesn't allow to be kept. ClickHouse's query condition cache does the same and is off as well.  Pivot has no such cache. DataFusion's filter pushdown and reordering are the settings of `clickbench_pushdown` in its own `benchmarks/bench.sh`, which has no such row for TPC-H.
 
-TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB and DataFusion. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
+TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB and DataFusion. Both have Q11's threshold for SF1, 0.0001, at every scale factor; the specification divides it by the scale factor. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
 
 In Quixote's repository, with the runner for iceblood added:
 

@@ -91,7 +91,7 @@ Set up at the provider:
 
 Tokens have to be JWTs signed with RSA or with ECDSA on P-256 or P-384; opaque tokens are refused. The signature, `iss`, `aud`, `exp`, and `nbf` are checked with the provider's public keys, which are fetched every 10 minutes and count for an hour if it can't be reached. A revoked token therefore works until it expires, so give tokens short lives. `HTTPS_PROXY` and `AWS_CA_BUNDLE` apply to these requests.
 
-All users read with the credentials of the server's catalogs: scopes separate reading from writing, not tables. Users can't see each other's [tasks](#long-queries). `ICEBLOOD_TOKEN` still works at `/mcp` if set, and is the only token for the [other interfaces](protocol.md).
+With standalone `--oauth-*` flags alone, all users read with the credentials of the server's catalogs: scopes separate reading from writing, not tables. For per-caller table access rules on `/mcp` and unified OIDC, API-key, and password authentication across HTTP, PostgreSQL, Flight SQL, and MCP, use [`--auth-config`](authentication.md). Users can't see each other's [tasks](#long-queries). `ICEBLOOD_TOKEN` still works at `/mcp` if set when `--auth-config` is not configured.
 
 ## Security
 
@@ -102,7 +102,7 @@ All users read with the credentials of the server's catalogs: scopes separate re
 
 ## Options
 
-`iceblood mcp` takes the [options of `iceblood serve`](server.md#server-options) except `--listen`, `--cert`, `--key`, and those for OAuth. It runs 4 queries at once by default (`--queries`), in processes of their own: a query that crashes or runs out of memory fails without ending the server. Messages go to standard error.
+`iceblood mcp` takes the [options of `iceblood serve`](server.md#server-options) except `--listen`, `--pg-listen`, `--flight-listen`, `--cert`, `--key`, `--auth-config`, and those for OAuth. It runs 4 queries at once by default (`--queries`), in processes of their own: a query that crashes or runs out of memory fails without ending the server. Messages go to standard error.
 
 ## Protocol versions
 

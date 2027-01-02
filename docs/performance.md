@@ -208,7 +208,7 @@ network: 42 requests, 7.17 MB, first byte 20.47 ms median, 23.22 ms slowest
 
 ### Other plan formats
 
-Pass `EXPLAIN (ANALYZE, FORMAT JSON) <query>` for machine-readable JSON output. Over the HTTP server and ADBC, `EXPLAIN` returns DuckDB's `(explain_key, explain_value)` schema. Only `SELECT` queries are currently supported by `EXPLAIN`.
+Pass `EXPLAIN (ANALYZE, FORMAT JSON) <statement>` for machine-readable JSON output. Over the HTTP server and ADBC, `EXPLAIN` returns DuckDB's `(explain_key, explain_value)` schema.
 
 ### Statement profiles (`--profile` and `--profile-output`)
 
@@ -245,8 +245,8 @@ sort 1 keys
 | Counter | Description |
 |---|---|
 | `files`, `files_pruned` | Data files considered vs. skipped (also `manifests_pruned`, `groups_pruned`, `pages_pruned`, `bloom_pruned`, `dict_pruned`) |
-| `early`, `late` | Payload columns read eagerly alongside filter columns vs. lazily after filtering |
-| `counted`, `answered` | Rows satisfied from metadata or search indexes without reading data pages |
+| `early`, `late` | Scan units (row groups or split pieces) read eagerly alongside filter columns vs. lazily after filtering |
+| `counted`, `answered` | Files satisfied from metadata (`counted`) or search indexes (`answered`) without reading data pages |
 | `requests`, `bytes` | Object-store requests issued and bytes transferred |
 | `max_inflight`, `bulk_limit` | Peak requests in flight, summed over workers, and the current limit on concurrent bulk requests, in connections |
 | `retries`, `throttles`, `timeouts`, `hedges`, `hedge_wins` | Transient storage errors, speculative hedged requests issued for slow responses, and how many of those finished first |
@@ -371,7 +371,7 @@ Repeated queries over remote stores reuse cached metadata and file footers while
 
 - **UUID-named Iceberg metadata files (default)**: Direct reads of `<digits>-<uuid>.metadata.json` (UUID v4 or v7, with optional `.gz` before or after `.metadata.json`) skip revalidation for 5 minutes from when the confirming request was sent, provided the effective credentials fingerprint (endpoint, region, keys, token, signer) is unchanged and this process has not written or deleted the URL. Plain names such as `v1.metadata.json`, `00001.metadata.json`, and `metadata.json` still revalidate on every statement.
 - **`SET validate_external_file_cache`**: `'NO_VALIDATION'` skips revalidation for all direct remote metadata URLs and single-file remote reads (`read_parquet`, etc.) without an age limit, subject to the same credential-fingerprint and local-mutation checks. Setting `'VALIDATE_ALL'` or `'VALIDATE_REMOTE'` explicitly forces revalidation of all assumptions, including UUID-named metadata files; `RESET` restores the default rule. Catalog tables, `--folder` tables, glob patterns, and local files always validate regardless of this setting.
-- **Stale-read recovery**: If a statement that skipped revalidation fails because a referenced object is missing or changed length/ETag, the engine forgets the skipped entries and re-executes once with full validation. If a batch has already entered a streaming `Flow`, the statement fails instead and the next one validates. Each server engine maintains its own confirmations; access rules (`GRANT`, `allowed_paths`, `enable_external_access`) are always enforced before cache lookup.
+- **Stale-read recovery**: If a statement that skipped revalidation fails because a referenced object is missing or changed length/ETag, the engine forgets the skipped entries and re-executes once with full validation. If a batch has already entered a streaming `Flow`, the statement fails instead and the next one validates. Each server engine maintains its own confirmations; access rules (`--auth-config`, `allowed_paths`, `enable_external_access`) are always enforced before cache lookup.
 
 ### Local disk cache (`--disk-cache`)
 
@@ -403,6 +403,7 @@ Independently of this, operators spill once what they count exceeds their budget
 - **Freed memory between statements**: `iceblood serve`, the shell and `iceblood pipe`, which the Python and Node packages start, return free memory to the system once they hold too much beside their caches: more than 256 MB in the shell, and in `iceblood pipe` after the client was quiet for 50 ms, so that statements in quick succession find their memory in place.
 - **Freed memory (Linux)**: with `--memory` below 1000, once a statement holds three quarters of the limit beside the cache, glibc's `mmap_threshold` is set to 768 KB, and to 512 KB below 400. Larger buffers then go back to the system as soon as they are freed, where glibc would keep 100 to 170 MB of them. The process keeps this setting.
 - **Freed memory (macOS)**: the system allocator keeps up to about 0.9 GB of freed blocks, which count against the limit. Near the limit iceblood pushes the large ones out. With `--memory` below 4000 a command or the shell also restarts itself once with `MallocLargeCache=0`, so that the allocator keeps none. That costs about 1 ms at the start, and a query that allocates large blocks all the time takes up to 10% longer, large joins and groupings above all. `iceblood serve` doesn't. Set `MallocLargeCache=1` to turn it off.
+- **Freed memory (Windows)**: the manifest of `iceblood.exe` selects the segment heap (Windows 10 2004 and newer). The NT heap, the default, decommits freed memory almost at once, so every query faults its buffers in again. Blocks over 508 KB still go back to the system when they are freed. A [build from source](../README.md#build-from-source) gets the manifest from `packaging/manifest.sh iceblood.exe`, which needs the Windows SDK. The ADBC driver uses the heap of the program that loads it.
 - **Large pages (Linux)**: when THP is in `madvise` mode (the common default), iceblood restarts itself once with `GLIBC_TUNABLES` that enable 2 MB transparent huge pages. `glibc.malloc.hugetlb=1` covers the main heap and large blocks. Commands, the shell and larger servers also set `top_pad` to 64 MB and `mmap_threshold` to 32 MB, which map the heaps of worker threads whole instead of growing them by a few 4 KB pages: large aggregations and joins take fewer page faults, and the process exits faster. Peak memory grows by up to 2 MB for each worker and heap. `iceblood serve` does so where its queries divide 16 GB or more, and a command doesn't with `--memory` below 2000. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
 
 ## Benchmarks
