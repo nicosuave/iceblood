@@ -1,0 +1,202 @@
+/// Keeps maintenance of a folder table on S3 and durable publications apart, whichever journal those have, with one object that is only changed
+/// conditionally. A durable write makes it before it writes any file, so a table without it has never had one: maintenance, which looks for it
+/// after listing what it may remove, goes on without writing anything there.
+///
+/// Any number of maintenance runs go on at once, as without the object. Each leaves its name and time in it, and renews the time as long as it
+/// removes files. One that was killed leaves its entry, which keeps durable writes out until it is [[GUARD_HOLD_MS]] old and nobody else. A
+/// request that is older than 15 minutes is refused by S3, so nothing of such a run can still arrive.
+namespace ledger
+
+@derive(std.Json)
+priv struct ObjectGuard {
+    pub nonce: str,
+    pub owner: str,
+    pub issuer: str = "",
+    pub delayed: str = "",
+    pub delayed_at: u64 = 0,
+    pub sweeps: Vec<Sweep> = [],
+}
+
+/// A maintenance run.
+@derive(std.Json)
+priv struct Sweep {
+    pub id: str,
+    pub at: u64,
+    pub dir: str = "",
+}
+
+priv const GUARD_BYTES: u64 = 65_536
+priv const GUARD_HOLD_MS: u64 = 3_600_000
+/// How old a run's time may get while it removes files.
+priv const SWEEP_RENEW_MS: u64 = 600_000
+
+priv fn is_over(at: u64, now: u64) -> bool { std.u64.saturating_sub(now, at) >= GUARD_HOLD_MS }
+
+priv fn object_guard_path(dir: str) -> str { "$dir/.iceblood-lifecycle" }
+
+priv fn guard_error(dir: str, reason: str) -> LedgerError {
+    .Wrong { what: "$reason at ${objstore.shown_url(object_guard_path(dir))}" }
+}
+
+priv fn read_guard(dir: str, pool: objstore.Pool) -> (str, ObjectGuard)
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    let got = pool.tagged_object(object_guard_path(dir), GUARD_BYTES) catch { e => fail store_error(e) }
+    let .Some(item) = move got else { return ("", ObjectGuard { nonce: "", owner: "" }) }
+    let bad = guard_error(dir, "invalid S3 folder guard")
+    let text = std.text.from_utf8(item.body) catch { _ => fail bad.clone() }
+    let g = std.json.decode<ObjectGuard>(text) catch { _ => fail bad.clone() }
+    if g.nonce.len() != 36 || std.json.encode(g) != text || (g.owner.len() == 0 && g.issuer.len() > 0) { fail bad }
+    (move item.tag, move g)
+}
+
+/// A unique idle value prevents a delayed conditional claim from succeeding
+/// after another writer has acquired and released the same table.
+priv fn replace_guard(dir: str, tag: str, move g: ObjectGuard, pool: objstore.Pool)
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    g.nonce = fresh_name()?
+    let path = object_guard_path(dir)
+    let body = std.bytes.of_str(std.json.encode(g))
+    let won = pool.compare_object(path, tag, body) catch { e => fail store_error(e) }
+    let current = pool.read_object(path, GUARD_BYTES) catch { e => fail store_error(e) }
+    if current != .Some(body) {
+        if !won { fail guard_error(dir, "concurrent S3 folder maintenance or durable publication") }
+        fail guard_error(dir, "S3 folder guard changed after conditional PUT")
+    }
+}
+
+priv fn admit_guard(dir: str, g: ObjectGuard, owner: str, maintenance: bool) needs { objstore.Host } fails { LedgerError } {
+    if g.owner.len() > 0 && g.owner != owner { fail guard_error(dir, "a durable write is pending, retry its journal") }
+    let now = objstore.wall_ms()
+    if maintenance && g.delayed.len() > 0 && !is_over(g.delayed_at, now) {
+        fail guard_error(dir, "an earlier leader may still publish, try again in an hour")
+    }
+    if !maintenance && g.sweeps.any(|x: Sweep| -> bool { !is_over(x.at, now) }) {
+        fail guard_error(dir, "S3 folder maintenance is running, or was stopped less than an hour ago")
+    }
+}
+
+/// Marks the table in `dir` as one with durable writes. To be called before the first file of one is written.
+pub fn mark_object_writes(dir: str, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let (tag, _) = read_guard(dir, pool)?
+    if tag.len() > 0 { return }
+    let won = try replace_guard(dir, "", ObjectGuard { nonce: "", owner: "" }, pool)
+    // Another writer may have been faster.
+    if won is .Err(e) { if read_guard(dir, pool)?.0.len() == 0 { fail e.clone() } }
+}
+
+/// Changes the guard of `dir`, again if somebody else changes it at the same moment. `.None` from `make` leaves it.
+priv fn change_guard(dir: str, pool: objstore.Pool, make: |ObjectGuard| -> Result<Option<ObjectGuard>, LedgerError>)
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    for k in 0..CHANGE_TRIES {
+        let (tag, g) = read_guard(dir, pool)?
+        let .Some(next) = make(g)? else { return }
+        let done = try replace_guard(dir, tag, move next, pool)
+        if done is .Ok(_) { return }
+        if k + 1 == CHANGE_TRIES { done? }
+        std.sys.Clock.sleep(std.time.millis(fresh_id()? % 50 * (k + 1).to_i64()))
+    }
+}
+
+/// `.None` if there is nothing to keep out.
+priv fn hold_object_maintenance(dir: str, pool: objstore.Pool) -> Option<Sweep>
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    if !objstore.store_name(dir).starts_with("s3://") { return .None }
+    let at = objstore.plain_place(dir)
+    if read_guard(at, pool)?.0.len() == 0 { return .None }
+    let mine = Sweep { id: fresh_name()?, at: objstore.wall_ms() }
+    change_guard(at, pool, |g: ObjectGuard| -> Result<Option<ObjectGuard>, LedgerError> {
+        try {
+            admit_guard(at, g, "", true)?
+            let next = g.clone()
+            next.sweeps.retain(|x: Sweep| -> bool { !is_over(x.at, mine.at) })
+            next.sweeps.push(mine.clone())
+            if next.delayed.len() > 0 { next.delayed = ""; next.delayed_at = 0 }
+            .Some(move next)
+        }
+    })?
+    mine.dir = move at
+    .Some(move mine)
+}
+
+/// To be called before every batch of removals. After a pause a durable write may have taken over.
+priv fn renew_maintenance(mut guard: Option<Sweep>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let .Some(mine) = guard else { return }
+    let now = objstore.wall_ms()
+    if std.u64.saturating_sub(now, mine.at) < SWEEP_RENEW_MS { return }
+    change_guard(mine.dir, pool, |g: ObjectGuard| -> Result<Option<ObjectGuard>, LedgerError> {
+        try {
+            let next = g.clone()
+            let known = false
+            for x in mut next.sweeps { if x.id == mine.id { x.at = now; known = true } }
+            if !known { fail guard_error(mine.dir, "this maintenance stood still for an hour and has been given up") }
+            .Some(move next)
+        }
+    })?
+    guard = .Some(Sweep { id: mine.id.clone(), at: now, dir: mine.dir.clone() })
+}
+
+/// With `dropped` the object goes, too. A durable write that still believes in the table can't change what isn't there any more.
+priv fn release_object_maintenance(guard: Option<Sweep>, pool: objstore.Pool, dropped: bool = false)
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    let .Some(mine) = guard else { return }
+    if dropped && (try pool.list_tree(mine.dir)) is .Ok(left) && left.len() <= 1 {
+        pool.remove_all([object_guard_path(mine.dir)]) catch { e => fail store_error(e) }
+        return
+    }
+    change_guard(mine.dir, pool, |g: ObjectGuard| -> Result<Option<ObjectGuard>, LedgerError> {
+        if !g.sweeps.any(|x: Sweep| -> bool { x.id == mine.id }) { return .Ok(.None) }
+        let next = g.clone()
+        next.sweeps.retain(|x: Sweep| -> bool { x.id != mine.id })
+        .Ok(.Some(move next))
+    })?
+}
+
+/// Observe the slot before checking the journal generation. A stale leader
+/// cannot reinstall a released decision with its earlier validator.
+pub fn object_write_slot(dir: str, owner: str, pool: objstore.Pool) -> str
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    let (tag, g) = read_guard(dir, pool)?
+    admit_guard(dir, g, owner, false)?
+    move tag
+}
+
+pub fn hold_object_write(dir: str, owner: str, observed: str, pool: objstore.Pool)
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    let (tag, g) = read_guard(dir, pool)?
+    if g.owner == owner { return }
+    admit_guard(dir, g, owner, false)?
+    if tag != observed { fail guard_error(dir, "S3 folder changed before durable publication") }
+    g.owner = owner.clone()
+    replace_guard(dir, tag, move g, pool)?
+}
+
+/// Only the same decision can reissue the PUT. Preserve evidence that a
+/// delayed duplicate could recreate its key if maintenance freed it.
+pub fn arm_object_write(dir: str, owner: str, generation: str, pool: objstore.Pool)
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    let (tag, g) = read_guard(dir, pool)?
+    if g.owner != owner || generation.len() == 0 { fail guard_error(dir, "lost durable publication claim") }
+    if g.issuer.len() > 0 && g.delayed.len() == 0 { g.delayed = g.owner.clone(); g.delayed_at = objstore.wall_ms() }
+    g.issuer = generation.clone()
+    replace_guard(dir, tag, move g, pool)?
+}
+
+pub fn release_object_write(dir: str, owner: str, generation: str, conflict: bool, pool: objstore.Pool)
+    needs { objstore.Host, std.sys.Fs } fails { LedgerError }
+{
+    let (tag, g) = read_guard(dir, pool)?
+    // A terminal outcome permits idempotent replay after another claim.
+    if g.owner != owner { return }
+    if conflict && g.issuer.len() > 0 && g.issuer != generation && g.delayed.len() == 0 { g.delayed = owner.clone(); g.delayed_at = objstore.wall_ms() }
+    g.owner = ""
+    g.issuer = ""
+    replace_guard(dir, tag, move g, pool)?
+}

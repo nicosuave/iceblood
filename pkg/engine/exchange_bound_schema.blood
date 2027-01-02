@@ -1,0 +1,226 @@
+/// Verify each expression against the schema on which it runs. A column ID
+/// in a scan's private filter or an earlier projection is not an output.
+namespace engine
+
+priv fn wire_expression(e: exec.Ex, side: ExchangeInput, cast: bool = false) -> bool {
+    if e.op == .Param { return false }
+    if e.op == .Col {
+        let .Some(i) = place_in(side.ids, e.v.to_u64()) else { return false }
+        return side.types[i] == e.typ || (cast && same_form(side.types[i], e.typ))
+    }
+    for a in e.args { if !wire_expression(a, side, cast) { return false } }
+    true
+}
+
+/// Scan SQL keeps a map of every name computed so far. Limit each step to
+/// its immediate input, including when several steps fold into one producer.
+priv fn producer_schema(r: Runner, p: Plan) -> Option<ExchangeInput> {
+    if p is .Filter { input, .. } { return producer_schema(r, input) }
+    let ids = p.outputs()
+    if has_twice(ids) { return .None }
+    let types: Vec<exec.Type> = []
+    if p is .Project { items, .. } {
+        for (_, e) in items { types.push(e.typ) }
+    } else if p is .Scan { .. } {
+        for id in ids {
+            if id >= r.columns.len() { return .None }
+            types.push(r.columns[id].typ)
+        }
+    } else { return .None }
+    .Some(ExchangeInput { table: 0, stats: scan.ScanStats {}, producers: [], keys: [], ids: move ids, types: move types })
+}
+
+priv fn producer_projection(r: Runner, input: Plan, items: Vec<(u64, exec.Ex)>) -> bool {
+    let .Some(side) = producer_schema(r, input) else { return false }
+    let assigned: Vec<u64> = []
+    for (id, e) in items {
+        if assigned.contains(id) || !wire_expression(e, side, true) || e.draws() { return false }
+        // Compute installs its expressions sequentially in the producer.
+        if side.ids.contains(id) && (e.op != .Col || e.v.to_u64() != id || !wire_expression(e, side)) { return false }
+        assigned.push(id)
+    }
+    true
+}
+
+priv fn verified_group_items(agg: AggInfo, visible: Vec<u64>, keys: Vec<u64>, side: ExchangeInput, alias: str,
+    items: Vec<str>, types: Vec<exec.Type>) -> bool
+{
+    for a in agg.aggs {
+        for e in a.arg { if !e.within(visible) || !wire_expression(e, side) { return false } }
+        for e in a.filter { if !e.within(visible) || !wire_expression(e, side) { return false } }
+    }
+    let .Some((expected, _, wire)) = partial_items(keys, agg.aggs, exchange_names(side, alias), true) else { return false }
+    preserve_types(mut wire, keys, side)
+    expected.push("count(*) AS c${expected.len()}")
+    wire.push(.Int)
+    expected == items && wire == types
+}
+
+priv fn covers_outputs(side: ExchangeInput, p: Plan) -> bool {
+    let ids = p.outputs()
+    ids.len() == side.ids.len() && !has_twice(ids) && ids.all(|id: u64| -> bool { side.ids.contains(id) })
+}
+
+priv fn joined_schema(plan: ExchangePlan) -> Option<ExchangeInput> {
+    let ids: Vec<u64> = []
+    let types: Vec<exec.Type> = []
+    for side in plan.inputs {
+        ids.append_copy(side.ids)
+        types.append_cloned(side.types)
+    }
+    if has_twice(ids) { return .None }
+    .Some(ExchangeInput { table: 0, stats: scan.ScanStats {}, producers: [], keys: [], ids: move ids, types: move types })
+}
+
+/// ON can see both sides, but a post-join predicate on a semi or anti join
+/// can only read the probe. Preserve the boundary for null-extended rows.
+priv fn verified_pair_schema(a: Plan, b: Plan, join: JoinInfo, after: Vec<exec.Ex>, plan: ExchangePlan) -> bool {
+    if join.depend || join.single || join.positional || join.nearest || join.lone || join.latest is .Some(_) ||
+        plan.null_aware != join.null_aware || plan.join != join.kind || plan.inputs.len() != 2 { return false }
+    let left: view ExchangeInput = plan.inputs[0]
+    let right: view ExchangeInput = plan.inputs[1]
+    if !covers_outputs(left, a) { return false }
+    if join.null_aware && (join.kind != .Anti || join.on.len() != 1 || join.on[0].op != .Eq || after.len() != 0) { return false }
+    if plan.owner_count is .Some(count) {
+        if plan.merge_counts || !covers_outputs(right, b) || join.kind != .Left || after.len() != 0 ||
+            left.keys != [0] || right.keys != [0] || right.producers.len() == 0 || count.pos >= right.ids.len() ||
+            plan.tail != "ON (l.c0 = r.c0)" || plan.items != ["l.c0 AS c0", "r.c1 AS c1"] { return false }
+        let terms: Vec<str> = []
+        let names = exchange_names(right, "s")
+        let equality = false
+        for e in join.on {
+            if e.within(right.ids) {
+                if !wire_expression(e, right) { return false }
+                let .Some(term) = partial_predicate(e, names) else { return false }
+                terms.push(move term)
+            } else {
+                if equality || e.op != .Eq || !routes_match([e.clone()], left.ids[0], right.ids[0], .Int) { return false }
+                equality = true
+            }
+        }
+        let filter = if terms.len() > 0 { " WHERE ${std.text.join(terms, " AND ")}" } else { "" }
+        return equality && count.filter == filter
+    }
+    if plan.merge_counts {
+        // The right-only ON terms moved into the count producers.
+        let ids = b.outputs()
+        if join.kind != .Left || after.len() != 0 || right.keys != [0] || left.keys != [0] ||
+            right.types != [exec.Type.Int, .Int] || !ids.contains(right.ids[0]) || right.producers.len() == 0 ||
+            plan.tail != "ON (l.c0 = r.c0)" || plan.items != ["l.c0 AS c0", "r.c1 AS c1"] { return false }
+        for e in join.on {
+            if !e.within(ids) && !(e.op == .Eq && routes_match([e.clone()], left.ids[0], right.ids[0], .Int)) { return false }
+        }
+        return true
+    }
+    if !covers_outputs(right, b) { return false }
+    let .Some(both) = joined_schema(plan) else { return false }
+    for e in join.on { if !wire_expression(e, both) { return false } }
+    for e in after {
+        if !wire_expression(e, both) || (join.kind is .Semi | .Anti && !e.within(left.ids)) { return false }
+    }
+    let names = exchange_names(left, "l")
+    for (id, name) in exchange_names(right, "r").entries() { names.insert(id, name.clone()) }
+    let .Some(condition) = pair_condition(join.on, after, names) else { return false }
+    condition == plan.tail
+}
+
+priv fn verified_join_terms(p: Plan, plan: ExchangePlan) -> bool {
+    match p {
+        .Project { input, .. } => verified_join_terms(input, plan),
+        .Join { left, right, join } => verified_pair_schema(left, right, join, [], plan),
+        .Region { inner } => {
+            if inner.made.len() > 0 || inner.spelled.len() > 0 { return false }
+            if inner.hung.len() == 1 && inner.parts.len() == 1 {
+                return verified_pair_schema(inner.parts[0], inner.hung[0].plan, inner.hung[0].join, inner.all, plan)
+            }
+            if inner.hung.len() != 0 || inner.parts.len() != plan.inputs.len() || plan.null_aware || counted_join(plan) { return false }
+            if inner.parts.len() == 2 {
+                return verified_pair_schema(inner.parts[0], inner.parts[1], JoinInfo { kind: .Inner, on: inner.all.clone() }, [], plan)
+            }
+            // Broadcast planning may reorder the inputs.
+            let .Some(both) = joined_schema(plan) else { return false }
+            for part in inner.parts {
+                if !plan.inputs.any(|s: ExchangeInput| -> bool { covers_outputs(s, part) }) { return false }
+            }
+            let names = join_wire_names(plan)
+            let terms: Vec<str> = []
+            for e in inner.all {
+                if !wire_expression(e, both) { return false }
+                let .Some(term) = partial_predicate(e, names) else { return false }
+                terms.push(move term)
+            }
+            plan.tail == "WHERE ${std.text.join(terms, " AND ")}"
+        }
+        _ => false,
+    }
+}
+
+priv fn join_wire_names(plan: ExchangePlan) -> Map<u64, str> {
+    let names: Map<u64, str> = Map.new()
+    for i in 0..plan.inputs.len() {
+        let alias = if plan.inputs.len() > 2 { "t$i" } else if i == 0 { "l" } else { "r" }
+        for k in 0..plan.inputs[i].ids.len() { names.insert(plan.inputs[i].ids[k], "$alias.c$k") }
+    }
+    move names
+}
+
+priv fn join_wire_items(plan: ExchangePlan, ids: Vec<u64>) -> bool {
+    let names = join_wire_names(plan)
+    if plan.items.len() < ids.len() { return false }
+    for i in 0..ids.len() {
+        let .Some(col) = names.lookup(ids[i]) else { return false }
+        if plan.items[i] != "$col AS c$i" || (plan.join is .Semi | .Anti && !plan.inputs[0].ids.contains(ids[i])) { return false }
+    }
+    true
+}
+
+priv fn verified_join_schema(p: Plan, plan: ExchangePlan) -> bool {
+    if p is .Aggregate { input, agg } {
+        if !verified_join_terms(input, plan) || agg.sets.len() != 0 || agg.grouping.len() != 0 { return false }
+        if counted_join(plan) {
+            if agg.keys.len() != 1 || agg.aggs.len() != 1 || agg.aggs[0].filter.len() > 0 ||
+                (plan.merge_counts && plan.inputs[1].ids[1] != agg.aggs[0].id) || plan.types != [exec.Type.Int, .Int, .Int] { return false }
+            let .Some(id) = counted_column(agg.aggs[0]) else { return false }
+            let .Some(origin) = routing_origin(input, id, agg.aggs[0].arg[0].typ) else { return false }
+            if plan.owner_count is .Some(count) && (plan.inputs[1].ids[count.pos] != origin ||
+                plan.inputs[1].types[count.pos] != agg.aggs[0].arg[0].typ) { return false }
+            return !plan.inputs[0].ids.contains(origin) && plan.reduction ==
+                ["j.c0 AS c0", "CAST(sum(coalesce(j.c1, CAST(0 AS BIGINT))) AS BIGINT) AS c1", "count(*) AS c2"]
+        }
+        // The join output follows its bound output order, not the concatenation
+        // of the two producer batches. Rebind the aliases in that order.
+        let .Some(wire) = reduction_input(input, plan) else { return false }
+        let .Some(positions) = owner_group_positions(wire, input, agg) else { return false }
+        return verified_group_items(agg, input.outputs(), [wire.ids[k] for k in positions], wire, "j", plan.reduction, plan.types)
+    }
+    if !verified_join_terms(p, plan) || !join_wire_items(plan, plan.ids) { return false }
+    if plan.join == .Full {
+        for i in 0..plan.check_keys.len() {
+            let k = plan.check_keys[i]
+            if plan.items[k] != "coalesce(l.c${plan.inputs[0].keys[i]}, r.c${plan.inputs[1].keys[i]}) AS c$k" { return false }
+        }
+    }
+    true
+}
+
+priv fn reduction_input(input: Plan, plan: ExchangePlan) -> Option<ExchangeInput> {
+    let ids = join_visible_ids(input)
+    let left: view ExchangeInput = plan.inputs[0]
+    let right: view ExchangeInput = plan.inputs[1]
+    for i in 0..left.keys.len() {
+        let id = if plan.join == .Inner && plan.inputs.len() == 2 && ids.contains(right.ids[right.keys[i]]) {
+            right.ids[right.keys[i]]
+        } else { left.ids[left.keys[i]] }
+        if !ids.contains(id) { ids.push(id) }
+    }
+    if plan.items.len() != ids.len() || !join_wire_items(plan, ids) { return .None }
+    let both = joined_schema(plan)?
+    let types: Vec<exec.Type> = []
+    for id in ids { types.push(both.types[place_in(both.ids, id)?]) }
+    owner_columns(ExchangePlan { inputs: [], kind: "join", items: [], tail: "", ids: move ids, types: move types }, input)
+}
+
+priv fn join_visible_ids(p: Plan) -> Vec<u64> {
+    if p is .Project { input, .. } { return join_visible_ids(input) }
+    p.outputs()
+}

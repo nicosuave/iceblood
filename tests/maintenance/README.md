@@ -25,3 +25,4 @@ python tests/maintenance/rest.py iceblood tests/writes/rest_catalog.py
 | `report.py` | `maintenance_report`: its calls are made one after the other until nothing is due, and the rows stay the same |
 | `rich.py` | Variant and geometry columns keep their values through compaction |
 | `rest.py` | The same on simulated S3 (`moto`), behind a small REST catalog, `tests/writes/rest_catalog.py`, that has PyIceberg validate each commit |
+| `s3_killed.py` | An `expire_snapshots` on simulated S3 that is killed halfway: the next expiry and DROP still work, and DROP leaves nothing behind |

@@ -1,0 +1,347 @@
+/// Worker-side materialization. The worker chooses the root and the query protocol
+/// supplies the attempt ID. Stream destinations come only from the local configuration.
+namespace engine
+
+pub const EXCHANGE_MARKER: str = "ICEBLOOD_EXCHANGE_V1 "
+
+@derive(std.Json)
+priv struct ShufflePlan {
+    pub peers: Vec<str>,
+    pub broadcast: bool,
+    pub pipelined: bool = false,
+    pub native: bool = false,
+    pub buffered: bool = false,
+    pub live: bool = false,
+}
+
+@derive(std.Json)
+priv struct PartitionRequest {
+    pub query: str,
+    @std.Json(omit_empty: true) pub store: str = "",
+    pub index: u64,
+    pub owners: u64,
+    pub quota: u64,
+    pub max_rows: u64,
+    pub keys: Vec<u64>,
+    pub types: Vec<str>,
+    pub bounds: Vec<i64>,
+    pub prefix: Vec<u8>,
+    pub descending: bool,
+    pub nulls_first: bool,
+    pub statement: str,
+    @std.Json(omit_empty: true) pub operators: Option<OperatorFragment> = .None,
+    @std.Json(omit_empty: true) pub fragment: Option<ScanFragment> = .None,
+    @std.Json(omit_empty: true) pub route: Option<ExchangeRoute> = .None,
+    @std.Json(omit_empty: true) pub retain: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub table_sink: Option<TableSink> = .None,
+    pub partial_groups: bool = false,
+    pub collect_domain: bool = false,
+    pub keep: bool = false,
+    @std.Json(omit_empty: true) pub shuffle: Option<ShufflePlan> = .None,
+    @std.Json(omit_empty: true) pub relay: Option<RelayCheck> = .None,
+}
+
+priv fn partition_request(w: WorkerPool, root: str, index: u64, task: ExchangeTask, s: ExchangeSpill, plan: ExchangePlan) -> str fails { exec.Error } {
+    let query = if w.object_root.len() > 0 { w.durable_id.clone() }
+        else { std.text.strip_prefix(root, "${w.exchange_dir}/iceblood-exchange-") catch { _ => fail wrong("invalid exchange root") } }
+    let request = PartitionRequest {
+        keep: task.keep,
+        store: w.object_root.clone(),
+        table_sink: task.table_sink.clone(), partial_groups: task.partial_groups, collect_domain: task.collect_domain, query: move query, index: index, owners: w.urls.len(), quota: task.quota, max_rows: task.max_rows,
+        keys: s.keys.clone(), types: [t.name() for t in task.types], statement: task.sql.clone(), relay: task.relay.clone(),
+        bounds: [], prefix: [], descending: false, nulls_first: false,
+    }
+    request.route = s.route.clone()
+    if s.retained is .Some(_) { request.retain = .Some(RETAIN_VERSION) }
+    if w.stream_shuffle {
+        request.shuffle = .Some(ShufflePlan { peers: w.urls.clone(), broadcast: s.broadcast, pipelined: s.pipelined, native: s.native, live: w.receivers, buffered: w.receivers && w.receiver_mb > 0 })
+    }
+    if s.order is .Some(order) {
+        request.bounds = order.bounds.clone()
+        request.prefix = order.prefix.clone()
+        request.descending = order.keys[0].descending
+        request.nulls_first = order.keys[0].nulls_first
+    }
+    if w.typed_fragments && task.relay is .None {
+        let .Some(side) = task.input else { fail wrong("missing bound scan fragment") }
+        bind_fragment(mut request, plan.inputs[side])?
+        if w.native_fragments { select_operators(mut request, plan.inputs[side], task) }
+    }
+    "$EXCHANGE_MARKER${std.json.encode(request)}"
+}
+
+pub fn partition_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for b in std.bytes.of_str(id) {
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+/// Both modes require an exclusive attempt under an existing query directory.
+pub fn execute_partition(root: str, id: str, text: str, mut l: Lake, pool: objstore.Pool, most: Limits, peers: Vec<str> = [], token: str = "", store: str = "", object_only: bool = false, warehouse: str = "") -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let body = std.text.strip_prefix(text, EXCHANGE_MARKER) catch { _ => fail said("invalid partition request") }
+    if body.starts_with("RECEIVE ") {
+        if object_only || token.len() == 0 || !root.starts_with("/") || !partition_id(id) { fail said("invalid receiver identity") }
+        return execute_receiver(root, body, pool, most, peers, token)?
+    }
+    // Only the receipt is an HTTP result. Intermediate rows are charged
+    // to the partition's row and byte quotas in every execution mode.
+    let task_limits = Limits { max_result: 0, ..most.clone() }
+    let p = std.json.decode<PartitionRequest>(body) catch { _ => fail said("invalid partition request") }
+    if object_only && p.store.len() == 0 { fail said("this worker requires an S3 exchange") }
+    decode_fragment(mut p)?
+    if !root.starts_with("/") || !partition_id(id) || !partition_id(p.query) || p.owners < 2 || p.owners > 32 ||
+        p.types.len() == 0 || p.types.len() > WORKER_COLUMNS || p.keys.len() == 0 || p.keys.len() > p.types.len() ||
+        (p.bounds.len() > 0 && p.bounds.len() != p.owners - 1) || p.prefix.len() > 4096 ||
+        (p.operators is .None && (!p.statement.starts_with("SELECT ") || p.statement.len() > WORKER_STATEMENT || may_change(p.statement))) {
+        fail said("invalid distributed partition plan")
+    }
+    if p.partial_groups && (p.collect_domain || p.retain is .Some(_) || p.shuffle is .Some(_) ||
+        p.relay is .Some(_) || p.bounds.len() != 0 || p.keys != [0] || p.types.len() < 2 ||
+        !p.types.all(|t: str| -> bool { t == "BIGINT" })) { fail said("invalid partial group request") }
+    if p.table_sink is .Some(sink) { check_table_sink(p, sink, warehouse)? }
+    let width = relay_width(p)?
+    for k in p.keys { if k >= width { fail said("invalid distributed partition key") } }
+    if p.route is .Some(way) {
+        if way.at >= width || (way.starts.len() != 0 && way.starts.len() != p.owners - 1) || p.bounds.len() > 0 || p.retain is .Some(_) ||
+            (way.starts.len() > 0 && p.types[way.at] != "BIGINT") { fail said("invalid distributed partition route") }
+    }
+    if p.store.len() > 0 {
+        if store.len() == 0 || p.store != "$store/iceblood-exchange-${p.query}" || p.shuffle is .Some(_) {
+            fail said("worker recovery prefix mismatch")
+        }
+        return object_partition(root, p, id, width, mut l, pool, task_limits)?
+    }
+    if p.retain is .Some(_) { return retain_partition(root, p, id, width, mut l, pool, task_limits, peers, token)? }
+    let dir: str = "$root/iceblood-exchange-${p.query}/p${p.index}-$id/runs"
+    let sender = ShuffleSender { path: "/v1/shuffle/${p.query}/block/${p.index}/$id", clients: Vec.new_linear<client.Client>() }
+    defer close_sender(move sender)
+    if p.shuffle is .Some(shuffle) {
+        if shuffle.pipelined && (shuffle.broadcast || p.bounds.len() > 0) { fail said("pipelining requires a hash partition") }
+        if peers.len() != p.owners || shuffle.peers != peers || token.len() == 0 {
+            fail said("shuffle peer list does not match worker configuration")
+        }
+        if shuffle.native { return execute_native(p, dir, id, width, mut l, pool, task_limits, peers, token)? }
+        start_sender(mut sender, peers, token, "/v1/shuffle/${p.query}/begin/${p.index}/$id", pool)?
+    } else {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail said("cannot claim distributed exchange attempt: $e") }
+    }
+    let keeps = p.keep && p.shuffle is .None && p.relay is .None && p.table_sink is .None && !p.partial_groups && !p.collect_domain && p.operators is .None
+    if keeps && find_kept(mut l, p.statement) {
+        let s = partition_layout(p, dir, width, l.sent[l.sent.len() - 1].types.clone())?
+        let decoded = write_kept(l, mut s, p.max_rows, pool)?
+        return partition_receipt(s, decoded)
+    }
+    if can_pour(p, pool) && execute_poured(p, dir, width, mut l, pool, task_limits)? is .Some(done) { return done }
+    let a = execute_task(p.statement, [], mut l, pool, task_limits, .None, p.operators)?
+    defer a.close()
+    if keeps && kept_rows(mut l, p.statement, mut a, task_limits.memory)? {
+        let s = partition_layout(p, dir, width, a.types)?
+        let decoded = write_kept(l, mut s, p.max_rows, pool)?
+        return partition_receipt(s, decoded)
+    }
+    let s = partition_layout(p, dir, width, a.types)?
+    if p.table_sink is .Some(sink) {
+        let _ = stage_table_files(mut a, mut s, p.max_rows, sink, pool, task_limits)?
+        return partition_receipt(s, 0)
+    }
+    let decoded = write_exchange_answer(mut a, mut s, p.max_rows, pool, p.relay, mut sender)?
+    partition_receipt(s, decoded)
+}
+
+priv fn partition_layout(p: PartitionRequest, dir: str, width: u64, types: Vec<exec.Type>) -> ExchangeSpill fails { Error } {
+    if types.len() != p.types.len() { fail said("unexpected distributed partition width") }
+    for i in 0..types.len() {
+        if types[i].name() != p.types[i] { fail said("unexpected distributed partition type for c$i") }
+    }
+    let visible: Vec<exec.Type> = [types[i] for i in 0..width]
+    let s = exchange_spill(dir, p.keys, width, p.owners, p.quota, visible) catch { e => fail located("", e) }
+    s.route = p.route.clone()
+    if p.partial_groups { s.original_rows = Vec.filled<u64>(p.owners, 0) }
+    if p.collect_domain {
+        if visible[p.keys[0]] != .Int || p.relay is .Some(_) || (p.shuffle is .Some(sh) && (sh.pipelined || sh.broadcast)) {
+            fail said("invalid exchange domain input")
+        }
+        s.domain = .Some(JoinDomain {})
+    }
+    if p.bounds.len() > 0 {
+        let key = exec.SortKey { id: p.keys[0], descending: p.descending, nulls_first: p.nulls_first }
+        s.order = .Some(ExchangeOrder { bounds: p.bounds.clone(), prefix: p.prefix.clone(), keys: [key] })
+    }
+    if p.shuffle is .Some(shuffle) {
+        s.streaming = true
+        s.broadcast = shuffle.broadcast
+        s.pipelined = shuffle.pipelined
+        s.sent = Vec.filled<u64>(p.owners, 0)
+        s.native = shuffle.native
+        s.live = shuffle.live
+        if shuffle.buffered && (!s.live || !s.native || !s.pipelined || !visible.all(|t: exec.Type| -> bool { t == .Int })) {
+            fail said("invalid buffered shuffle plan")
+        }
+        s.buffered = shuffle.buffered
+        if s.native && s.pipelined {
+            s.buckets = exchange_buckets(2 * p.owners)
+            s.early_rows = Vec.filled<u64>(p.owners, 0)
+            s.early_runs = Vec.filled<u64>(p.owners, 0)
+            s.early_bytes = Vec.filled<u64>(p.owners, 0)
+        }
+    }
+    move s
+}
+
+priv fn partition_receipt(s: ExchangeSpill, decoded: u64) -> Answer {
+    let rows: Vec<Vec<i64>> = []
+    for d in 0..s.rows.len() {
+        let row: Vec<i64> = [d.to_i64(), s.rows[d].to_i64(), s.paths[d].len().to_i64(), s.bytes.to_i64(), if s.null_key { 1 } else { 0 }, decoded.to_i64()]
+        if s.streaming { row.push(s.sent[d].to_i64()) }
+        if s.pipelined {
+            row.push(s.early_rows[d].to_i64())
+            row.push(s.early_runs[d].to_i64())
+            row.push(s.early_bytes[d].to_i64())
+        }
+        if s.native {
+            row.push(s.live_rows.to_i64())
+            row.push(s.batches.to_i64())
+            row.push(s.in_flight.to_i64())
+        }
+        if s.domain is .Some(keys) {
+            row.push(keys.count.to_i64())
+            row.push(keys.low)
+            row.push(keys.high)
+        }
+        if s.retained is .Some(_) { for k in 0..4 { row.push(retained_word(s.retained_id, k)) } }
+        if s.original_rows.len() > 0 { row.push(s.original_rows[d].to_i64()) }
+        if s.inventory_hash.len() == 32 {
+            for k in 0..8 { row.push(std.bytes.load_u32_le(s.inventory_hash, 4 * k).to_i64()) }
+        }
+        rows.push(move row)
+    }
+    exchange_receipt(rows)
+}
+
+priv fn receipt_columns(s: ExchangeSpill, direct_table: bool) -> u64 {
+    if direct_table { return 14 }
+    let base: u64 = if s.pipelined { 10 } else if s.streaming { 7 } else { 6 }
+    if s.original_rows.len() > 0 { base += 1 }
+    if s.domain is .Some(_) { base += 3 }
+    if s.retained is .Some(_) { base += 4 }
+    if s.native { base + 3 } else { base }
+}
+
+/// Shared runs are statted locally. Stream receipts include the acknowledged
+/// bytes per owner, with paths reconstructed under that worker's private root.
+priv fn accept_receipt(mut reply: ExchangeReply, batch: exec.Rows, task: ExchangeTask, roots: Vec<str> = [])
+    needs { std.sys.Fs } fails { exec.Error }
+{
+    let .Some(s) = std.mem.take(mut reply.spill) else { fail wrong("unexpected exchange receipt") }
+    if s.streaming && roots.len() != batch.n { fail wrong("missing shuffle destinations") }
+    let direct_table = reply.object_runs && task.table_sink is .Some(_)
+    let expected = receipt_columns(s, direct_table)
+    if s.closed || batch.n != s.rows.len() || batch.cols.len() != expected { fail wrong("invalid exchange receipt size") }
+    let fields = if s.domain is .Some(_) { expected - 3 } else { expected }
+    for k in 0..batch.cols.len() {
+        let c: view exec.Col = batch.cols[k]
+        for d in 0..batch.n {
+            if !c.has(d) || (k <= fields && c.vals[d] < 0) { fail wrong("invalid exchange receipt value") }
+        }
+    }
+    if direct_table { s.inventory_hash = receipt_hash(batch)? }
+    s.dir = "${s.dir}/runs"
+    let bytes = batch.cols[3].vals[0].to_u64()
+    if bytes > task.quota || batch.cols[4].vals[0] > 1 { fail wrong("invalid exchange receipt totals") }
+    s.null_key = batch.cols[4].vals[0] == 1
+    reply.decoded = batch.cols[5].vals[0].to_u64()
+    for d in 0..batch.n {
+        for k in 3..6 {
+            if batch.cols[k].vals[d] != batch.cols[k].vals[0] { fail wrong("inconsistent exchange receipt totals") }
+        }
+        let n = batch.cols[1].vals[d].to_u64()
+        let runs = batch.cols[2].vals[d].to_u64()
+        if s.retained is .Some(owner) {
+            if d != owner && n != 0 { fail wrong("retained partition changed owner") }
+            for k in 0..4 {
+                if batch.cols[expected - 4 + k].vals[d] != retained_word(s.retained_id, k) { fail wrong("stale retained partition receipt") }
+            }
+        }
+        let replica = s.broadcast && d > 0
+        if replica && (n != s.rows[0] || runs != s.paths[0].len() || batch.cols[6].vals[d] != batch.cols[6].vals[0]) {
+            fail wrong("inconsistent shuffle broadcast receipt")
+        }
+        if batch.cols[0].vals[d].to_u64() != d || (!replica && n > task.max_rows - reply.rows) || runs > n || runs > 8192 || (runs == 0) != (n == 0) {
+            fail wrong("invalid exchange receipt partition")
+        }
+        if s.original_rows.len() > 0 { s.original_rows[d] = batch.cols[expected - 1].vals[d].to_u64() }
+        if !replica { reply.rows += n }
+        s.rows[d] = n
+        if s.streaming {
+            let size = batch.cols[6].vals[d].to_u64()
+            if size > bytes - s.bytes || size < runs * 12 || size > runs * 16_777_216 { fail wrong("invalid shuffle receipt size") }
+            if s.pipelined {
+                let prefix = batch.cols[7].vals[d].to_u64()
+                let files = batch.cols[8].vals[d].to_u64()
+                let sent = batch.cols[9].vals[d].to_u64()
+                if prefix > n || files > runs || sent > size ||
+                    !lane_counts(prefix, files, sent) || !lane_counts(n - prefix, runs - files, size - sent) {
+                    fail wrong("invalid pipelined partition receipt")
+                }
+                s.early_rows.push(prefix)
+                s.early_runs.push(files)
+                s.early_bytes.push(sent)
+            }
+            s.bytes += size
+            if s.native && s.pipelined && runs >= 8192 { fail wrong("native shuffle run limit exceeded") }
+            for k in 0..runs {
+                let run = if s.native && s.pipelined && k >= s.early_runs[d] { 8191 - (k - s.early_runs[d]) } else { k }
+                s.paths[d].push("${roots[d]}/${s.dir}/$d-$run.parquet")
+            }
+            continue
+        }
+        for run in 0..runs {
+            let path: str = "${s.dir}/$d-$run.parquet"
+            if reply.object_runs { s.paths[d].push(move path); continue }
+            let st = std.sys.Fs.stat(path) catch { e => fail .Disk { what: "missing exchange run: $e" } }
+            if st.len == 0 || st.len > bytes - s.bytes { fail wrong("invalid exchange run size") }
+            s.bytes += st.len
+            s.paths[d].push(move path)
+        }
+    }
+    if s.native {
+        for k in fields - 3..fields {
+            for d in 1..batch.n {
+                if batch.cols[k].vals[d] != batch.cols[k].vals[0] { fail wrong("inconsistent native exchange counts") }
+            }
+        }
+        s.live_rows = batch.cols[fields - 3].vals[0].to_u64()
+        s.batches = batch.cols[fields - 2].vals[0].to_u64()
+        s.in_flight = batch.cols[fields - 1].vals[0].to_u64()
+        if s.live_rows > reply.rows || s.batches > s.live_rows || s.in_flight > s.batches ||
+            s.live_rows > std.u64.saturating_mul(s.batches, EXCHANGE_ROWS) { fail wrong("invalid native exchange counts") }
+    }
+    if s.domain is .Some(_) { s.domain = .Some(read_join_domain(batch, fields, reply.rows, s.null_key)?) }
+    // The coordinator verifies the worker's inventory against these counts
+    // before installing a winner or exposing a run to another stage.
+    if reply.object_runs { s.bytes = bytes }
+    if s.bytes != bytes { fail wrong("incomplete exchange receipt") }
+    finish_spill(mut s)?
+    reply.spill = .Some(move s)
+}
+
+/// Bind the manifest bytes to the authenticated worker reply. Signed Arrow
+/// integers carry unsigned 32-bit words, in the same order for every owner.
+priv fn receipt_hash(batch: exec.Rows) -> Vec<u8> fails { exec.Error } {
+    if batch.n == 0 || batch.cols.len() != 14 { fail wrong("missing table inventory digest") }
+    let hash = std.bytes.Bytes.new()
+    for k in 6..14 {
+        let col: view exec.Col = batch.cols[k]
+        let word = col.vals[0]
+        if word < 0 || word > std.u32.MAX.to_i64() { fail wrong("invalid table inventory digest") }
+        for d in 1..batch.n {
+            if col.vals[d] != word { fail wrong("inconsistent table inventory digest") }
+        }
+        hash.push_u32_le(word.to_u32())
+    }
+    hash.view_of().to_vec()
+}

@@ -1,0 +1,1240 @@
+/// Groupings that every worker computes over its share of one table. A worker runs the whole plan below the
+/// grouping: it reads the other tables in full, joins them, and sends one mergeable state for each group. Their
+/// owners merge the states. This moves few rows where a hash partition of the inputs would move all of them.
+namespace engine
+
+/// A byte of state is grouped, encoded, written, read and merged on the workers, against one pass over a byte that is
+/// scanned. Measured with the 15 million groups of TPC-H Q18 at scale factor 10 on two workers with two cores.
+priv const STATE_PASSES: u64 = 20
+
+/// The same for a byte of a finished group that goes back to the coordinator, which takes them all itself.
+priv const RESULT_PASSES: u64 = 11
+
+/// What a text in a state costs beyond its bytes, which are copied and hashed one by one at each step. Measured with the 381,000
+/// groups of seven texts of TPC-H Q10.
+priv const TEXT_STATE: u64 = 160
+
+/// What part of the groups is taken to meet a HAVING.
+priv const ASKED_SHARE: u64 = 4
+
+/// What beginning an exchange and waiting for its last worker costs, in bytes of scan.
+priv const STAGE_BYTES: u64 = 32_000_000
+
+/// What one value of a list costs to send, parse and bind, in bytes of scan. Measured with 1,000 to 16,000 keys, 2.5 µs each.
+priv const LISTED_BYTES: u64 = 40_000
+
+/// What is left for a literal list in a worker's statement.
+priv const LITERAL_ROWS: u64 = 4096
+
+priv enum Fragmented {
+    /// The table with the groups.
+    Done(u64)
+    /// Not split, but inputs of the plan have run. This is what is left.
+    Begun(Plan)
+    Local
+}
+
+/// Separate scan decode, scan download, and post-scan work so downloading and decoding
+/// overlap across all scans of a way: `max(decode, download) + after`.
+@derive(Copy)
+priv struct WayCost {
+    priv decode: u64 = 0,
+    priv download: u64 = 0,
+    /// Compressed bytes downloaded from an object store (0 for local files; for trace output).
+    priv downloaded: u64 = 0,
+    priv after: u64 = 0,
+}
+
+priv fn way_add(mut a: WayCost, b: WayCost) {
+    a.decode = std.u64.saturating_add(a.decode, b.decode)
+    a.download = std.u64.saturating_add(a.download, b.download)
+    a.downloaded = std.u64.saturating_add(a.downloaded, b.downloaded)
+    a.after = std.u64.saturating_add(a.after, b.after)
+}
+
+priv fn way_sub_scans(a: WayCost, b: WayCost) -> WayCost {
+    WayCost {
+        decode: std.u64.saturating_sub(a.decode, b.decode),
+        download: std.u64.saturating_sub(a.download, b.download),
+        downloaded: std.u64.saturating_sub(a.downloaded, b.downloaded),
+        after: a.after,
+    }
+}
+
+/// Overlapping object-store download and decode over all scans of a way, plus post-scan work.
+priv fn way_total(c: WayCost) -> u64 {
+    std.u64.saturating_add(std.num.max(c.decode, c.download), c.after)
+}
+
+priv fn worker_link_bps(r: Runner) -> u64 {
+    let mbps: u64 = if r.distributed is .Some(w) && w.view().worker_link_mbps > 0 { w.view().worker_link_mbps } else { DEFAULT_WORKER_LINK_MBPS }
+    std.u64.saturating_mul(mbps, 1_000_000)
+}
+
+/// Assumed object-store round-trip time when the transport has not measured one yet.
+priv const DEFAULT_TTFB_NS: u64 = 25_000_000
+
+/// Converts decode scan units of an object-store scan into download cost in planner units,
+/// given worker threads and `--worker-link-mbps`. Local scans (`remote == false`) cost 0.
+priv fn download_cost(r: Runner, scan_units: u64, remote: bool) -> u64 {
+    if !remote || scan_units == 0 { return 0 }
+    let threads = worker_threads_of(r)
+    let decode_bps = std.u64.saturating_mul(scan.DECODED_BPS, threads)
+    rounded(scan_units.to_f64() * decode_bps.to_f64() / worker_link_bps(r).to_f64())
+}
+
+/// Cost in planner units of waiting 2 round trips for a stage's remote object-store reads
+/// (footers or dictionaries, then pages). Local scans (`remote == false`) cost 0.
+priv fn remote_wait_cost(r: Runner, remote: bool) -> u64 {
+    if !remote { return 0 }
+    let ttfb = if r.net.ttfb_ns > 0 { r.net.ttfb_ns } else { DEFAULT_TTFB_NS }
+    let trip = objstore.round_trip_bytes(ttfb, r.net.conn_bps)
+    download_cost(r, std.u64.saturating_mul(2, trip), true)
+}
+
+/// Refreshes measured object-store transport stats and marks any of `tables` whose remote data files
+/// are already opened (footers cached or dispatched ahead) on this node.
+priv fn refresh_remote_state(mut r: Runner, tables: Vec<u64>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock } {
+    r.net = pool.stats()
+    for t in tables {
+        if t >= r.stats.len() || r.read_tables.contains(t) { continue }
+        if r.begun && r.ahead_of([t]).len() > 0 {
+            r.read_tables.push(t)
+            continue
+        }
+        let files: view Vec<tabular.Entry> = r.stats[t].files
+        let has_remote = false
+        let all_cached = for f in files {
+            if f.content != .Data || objstore.is_local(f.url) { continue }
+            has_remote = true
+            let has_footer = if pool.footer(f.url) is .Some(kept) {
+                std.sync.Shared.release<parquet.FileMetaData>(move kept)
+                true
+            } else { false }
+            if !pool.cache.has(f.url) && !has_footer { break false }
+        } else { true }
+        if has_remote && all_cached { r.read_tables.push(t) }
+    }
+}
+
+/// One scan below a grouping, and what it costs in full and for the busiest of the workers.
+priv struct FragmentScan {
+    priv key: u64,
+    priv table: u64,
+    /// Whether the groups over parts of its rows add up to the groups over all.
+    priv splits: bool,
+    priv local: u64 = 0,
+    priv busiest: u64 = 0,
+    /// Compressed bytes downloaded from an object store by one node and by the busiest worker (0 for local files).
+    priv download: u64 = 0,
+    priv busiest_download: u64 = 0,
+    /// Download cost in planner units for one node and for the busiest worker (0 for local files).
+    priv download_cost: u64 = 0,
+    priv busiest_download_cost: u64 = 0,
+    priv batches: Vec<ScanBatch> = [],
+    priv files: u64 = 0,
+    /// What moving its rows costs all workers together, or its groups with `groups`, if they can move.
+    priv moves: Option<u64> = .None,
+    priv groups: bool = false,
+    /// What it costs each worker if all send each other their parts of it, if that is less than all of them reading it.
+    priv sends: Option<WayCost> = .None,
+    /// What it would cost where that is more, but leaves out rows that each worker would have to hold.
+    priv could_send: Option<WayCost> = .None,
+    /// How many of its rows are needed, and what leaves out the others before they are moved or sent.
+    priv rows: f64 = 0.0,
+    priv by: Vec<Reduced> = [],
+}
+
+priv fn local_scan_cost(s: FragmentScan) -> WayCost {
+    WayCost { decode: s.local, download: s.download_cost, downloaded: s.download, after: 0 }
+}
+
+priv fn busiest_scan_cost(s: FragmentScan) -> WayCost {
+    WayCost { decode: s.busiest, download: s.busiest_download_cost, downloaded: s.busiest_download, after: 0 }
+}
+
+/// How many workers may compute groupings of whole plans.
+priv fn fragment_workers(r: Runner) -> Option<u64> {
+    let .Some(w) = r.distributed else { return .None }
+    if r.ctx.memory() == std.u64.MAX || (!w.view().partials && !only_gathers(r)) { return .None }
+    .Some(w.view().urls.len())
+}
+
+/// Whether the workers have no place to leave anything for each other. They can still make whole groups, each those of its own keys, which
+/// the coordinator then gathers.
+priv fn only_gathers(r: Runner) -> bool {
+    r.distributed is .Some(w) && w.view().exchange_dir.len() == 0 && w.view().durable_id.len() == 0 && !w.view().auto_placement && !w.view().stream_shuffle
+}
+
+/// A subquery with HAVING keeps few groups of many rows. It runs first, and its rows go along as literals.
+priv fn runs_first(p: Plan) -> bool {
+    match p {
+        .Project { input, .. } => runs_first(input),
+        .Filter { input: .Aggregate { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+/// The scans of `p`, or false where workers can't run it. A join keeps every row of its left side apart, so
+/// the left side can be split. Both can for an inner join.
+/// With `deep`, those of subqueries that would run first too.
+priv fn fragment_scans(r: Runner, p: Plan, splits: bool, top: bool, deep: bool, mut out: Vec<FragmentScan>) -> bool {
+    if !top && !deep && runs_first(p) { return true }
+    match p {
+        .One | .Rows { .. } => true,
+        .Stored { table, .. } => r.ctx.rows(table) <= LITERAL_ROWS,
+        .Shared { query, .. } => if r.made[query] is .Some(t) { r.ctx.rows(t) <= LITERAL_ROWS } else { false },
+        .Scan { table, ids, extra, .. } => {
+            let key = if ids.len() > 0 { ids[0] } else if extra.len() > 0 { extra[0].0 } else { return false }
+            if table >= r.tables.len() || out.any(|s: FragmentScan| -> bool { s.key == key }) { return false }
+            out.push(FragmentScan { key: key, table: table, splits: splits })
+            true
+        }
+        .Filter { input, .. } | .Project { input, .. } => fragment_scans(r, input, splits, false, deep, mut out),
+        .Join { left, right, join } => {
+            if join.stands() || join.lone || join.positional || join.depend { return false }
+            fragment_scans(r, left, splits, false, deep, mut out) && fragment_scans(r, right, splits && join.kind == .Inner, false, deep, mut out)
+        }
+        .Region { inner } => {
+            for part in inner.parts { if !fragment_scans(r, part, splits, false, deep, mut out) { return false } }
+            for h in inner.hung {
+                if h.join.stands() || h.join.lone || h.join.positional || h.join.depend { return false }
+                if !fragment_scans(r, h.plan, false, false, deep, mut out) { return false }
+            }
+            true
+        }
+        .Aggregate { input, .. } => fragment_scans(r, input, false, false, deep, mut out),
+        _ => false,
+    }
+}
+
+/// The plan node that scans `key`.
+priv fn fragment_scan_node(p: Plan, key: u64) -> Option<Plan> {
+    if p is .Scan { ids, extra, .. } {
+        let own = if ids.len() > 0 { ids[0] } else if extra.len() > 0 { extra[0].0 } else { return .None }
+        return if own == key { .Some(p.clone()) } else { .None }
+    }
+    for q in p.inputs() { if fragment_scan_node(q, key) is .Some(found) { return .Some(move found) } }
+    .None
+}
+
+/// What a pattern costs per compressed byte of the text that it searches, against one pass over a byte that is scanned. Measured with the
+/// comments of TPC-H Q13.
+priv const SEARCH_PASSES: u64 = 20
+
+/// The columns in which `e` looks for a pattern.
+priv fn searched_in(e: exec.Ex, mut out: Vec<u64>) {
+    if e.op == .Like && e.args.len() > 0 && e.args[0].op == .Col && !out.contains(e.args[0].v.to_u64()) { out.push(e.args[0].v.to_u64()) }
+    for a in e.args { searched_in(a, mut out) }
+}
+
+/// Price each scan as placement does: compressed bytes of its columns and their decoded width.
+priv fn price_scan(r: Runner, input: Plan, workers: u64, mut s: FragmentScan) -> bool {
+    let .Some(node) = fragment_scan_node(input, s.key) else { return false }
+    let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in r.tables]
+    note_scans(node, r.tables, r.columns, mut wants)
+    if wants[s.table].specs.len() != 1 { return false }
+    let spec: view scan.ScanSpec = wants[s.table].specs[0]
+    let t: view tabular.Table = r.tables[s.table].table
+    let st: view TableStats = r.stats[s.table]
+    let work = PlacementWork { trip: 0, workers: workers, worker_writes: true, quota: 0, room: 0 }
+    let files = scan.files_for(t, spec, st.files, st.scans)
+    if files.len() == 0 { return false }
+    if !placement_scan(mut work, t, st, spec, r.worker_groups) { return false }
+    let fields: Vec<i32> = []
+    for c in spec.columns { if c.field_id > 0 && !fields.contains(c.field_id) { fields.push(c.field_id) } }
+    if lacks(t, [FILE_NAME], FILE_NAME) && !files.any(|f: tabular.Entry| -> bool { !split_file(f) }) {
+        if scan_batches(t, files, workers, fields, false, r.worker_groups) is .Some(batches) { s.batches = move batches }
+    }
+    let costs: Vec<u64> = [std.u64.saturating_add(split_bytes(f, fields), scan.foot_of(f).footer) for f in files]
+    let cut: Option<f64> = .None
+    if s.batches.len() > 0 && lacks(t, [ROW_GROUP_NUMBER], ROW_GROUP_NUMBER) {
+        s.batches = even_batches(move s.batches, files, costs, workers, r.distributed is .Some(w) && w.view().always)
+        if s.batches.any(|b: ScanBatch| -> bool { b.cuts.len() > 0 }) {
+            cut = .Some(busiest_part(s.batches, files, costs))
+        }
+    }
+    let more: u64 = 0
+    if node is .Scan { ids, fields: places, filter, extra, .. } {
+        let searched: Vec<u64> = []
+        for e in filter { searched_in(e, mut searched) }
+        for id in searched {
+            let at: Option<u64> = .None
+            for i in 0..ids.len() { if ids[i] == id { at = .Some(places[i]) } }
+            for (x, f) in extra { if x == id { at = .Some(f) } }
+            let .Some(k) = at else { continue }
+            if k < t.fields.len() { for f in files { more = std.u64.saturating_add(more, std.u64.saturating_mul(column_bytes(f, t.fields[k].id), SEARCH_PASSES)) } }
+        }
+    }
+    let work_busiest: u64 = if cut is .Some(part) { rounded(work.local.to_f64() * part) } else { work.busiest }
+    s.local = std.u64.saturating_add(work.local, more)
+    s.busiest = std.u64.saturating_add(work_busiest, more / std.num.max(std.num.min(workers, s.batches.len()), 1))
+    let (dl_local, all_compressed): (u64, u64) = (0, 0)
+    let dl_costs: Vec<u64> = []
+    for i in 0..files.len() {
+        all_compressed = std.u64.saturating_add(all_compressed, costs[i])
+        let dl: u64 = if objstore.is_local(files[i].url) { 0 } else { costs[i] }
+        dl_local = std.u64.saturating_add(dl_local, dl)
+        dl_costs.push(dl)
+    }
+    if dl_local > 0 {
+        let dl_busiest: u64 = if s.batches.len() == 0 {
+            dl_local
+        } else if s.batches.any(|b: ScanBatch| -> bool { b.span is .Some(_) }) {
+            let indices: Map<str, u64> = Map.new()
+            for i in 0..files.len() { indices.insert(files[i].url.clone(), i) }
+            let peak: u64 = 0
+            for b in s.batches {
+                let bytes: u64 = 0
+                for path in b.paths {
+                    let .Some(i) = indices.lookup(path) else { continue }
+                    if dl_costs[i] == 0 { continue }
+                    let f: view tabular.Entry = files[i]
+                    let read = split_bytes(f, fields)
+                    if b.span is .Some(_) && f.groups > 0 && f.rows > 0 {
+                        let part = rounded(read.to_f64() * b.rows.to_f64() / f.rows.to_f64())
+                        read = std.num.min(read, std.u64.saturating_add(part, read / f.groups))
+                    }
+                    bytes = std.u64.saturating_add(bytes, std.u64.saturating_add(read, scan.foot_of(f).footer))
+                }
+                peak = std.num.max(peak, bytes)
+            }
+            peak
+        } else {
+            rounded(dl_local.to_f64() * busiest_part(s.batches, files, dl_costs))
+        }
+        s.download = dl_local
+        s.busiest_download = dl_busiest
+        let (local_units, busiest_units): (u64, u64) = if dl_local == all_compressed {
+            (work.local, if s.batches.len() == 0 { work.local } else { work_busiest })
+        } else {
+            let frac = dl_local.to_f64() / std.num.max(all_compressed, 1).to_f64()
+            let b_frac = dl_busiest.to_f64() / std.num.max(dl_local, 1).to_f64()
+            (rounded(work.local.to_f64() * frac), rounded(work.local.to_f64() * frac * b_frac))
+        }
+        s.download_cost = download_cost(r, local_units, true)
+        s.busiest_download_cost = download_cost(r, busiest_units, true)
+    }
+    s.files = files.len()
+    true
+}
+
+/// How the groups are split into states: what workers compute, what travels, and how owners merge it.
+priv struct FragmentStates {
+    priv agg: AggInfo,
+    /// The columns that the workers' plan numbers beyond those of the query, and the types of its aggregates.
+    priv columns: Vec<ColumnInfo>,
+    priv wire: Vec<exec.Type>,
+    priv items: Vec<str>,
+    priv ids: Vec<u64>,
+    priv types: Vec<exec.Type>,
+    priv means: Vec<(u64, u64)> = [],
+    /// How many of the wire's columns are keys.
+    priv keys: u64,
+}
+
+/// AVG becomes an exact SUM and a COUNT. Sums travel with 38 digits. An aggregate without an exact state, such as
+/// a SUM of doubles or a quantile, keeps the grouping from being split.
+priv fn fragment_states(r: Runner, agg: AggInfo) -> Option<FragmentStates> {
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || (agg.keys.len() == 0 && agg.aggs.len() == 0) { return .None }
+    let s = FragmentStates { agg: AggInfo { keys: agg.keys.clone(), aggs: [] }, columns: r.columns.clone(), wire: [], items: [], ids: [], types: [], keys: agg.keys.len() }
+    for i in 0..agg.keys.len() {
+        let (id, _) = agg.keys[i]
+        let typ = r.columns[id].typ
+        if !exchange_value_type(typ) { return .None }
+        s.wire.push(typ)
+        s.items.push("l.c$i AS c$i")
+        s.ids.push(id)
+        s.types.push(typ)
+    }
+    if agg.keys.len() == 0 {
+        s.wire.push(.Int)
+        s.items.push("l.c0 AS c0")
+        s.ids.push(r.columns.len())
+        s.types.push(.Int)
+        s.columns.push(ColumnInfo { name: "", typ: .Int })
+        s.keys = 1
+    }
+    if distinct_states(agg, mut s)? { return .Some(move s) }
+    for a in agg.aggs {
+        if a.distinct || a.second is .Some(_) || a.rest.len() > 0 || a.arg.len() > 1 { return .None }
+        if a.kind == .Avg {
+            if !(a.arg[0].typ is .Int | .Decimal { .. }) || !exchange_value_type(a.arg[0].typ) { return .None }
+            let count = s.columns.len()
+            s.columns.push(ColumnInfo { name: "", typ: .Int })
+            s.means.push((a.id, count))
+            add_state(mut s, exec.Agg { id: a.id, kind: .Sum, arg: a.arg.clone(), distinct: false, filter: a.filter.clone() })?
+            add_state(mut s, exec.Agg { id: count, kind: .Count, arg: a.arg.clone(), distinct: false, filter: a.filter.clone() })?
+            continue
+        }
+        add_state(mut s, exec.Agg { id: a.id, kind: a.kind, arg: a.arg.clone(), distinct: false, filter: a.filter.clone() })?
+    }
+    if s.wire.len() > WORKER_COLUMNS || s.items.len() > 63 { return .None }
+    .Some(move s)
+}
+
+/// For COUNT(DISTINCT x) alone the states are the different x of a group, and only the keys route them.
+priv fn distinct_states(agg: AggInfo, mut s: FragmentStates) -> Option<bool> {
+    if !agg.aggs.any(|a: exec.Agg| -> bool { a.distinct }) { return .Some(false) }
+    for a in agg.aggs {
+        if !a.distinct || a.kind != .Count || a.arg.len() != 1 || a.filter.len() > 0 || a.second is .Some(_) || a.rest.len() > 0 { return .None }
+        if agg.keys.len() == 0 || !exchange_value_type(a.arg[0].typ) { return .None }
+        let n = s.wire.len()
+        let id = s.columns.len()
+        s.columns.push(ColumnInfo { name: "", typ: a.arg[0].typ })
+        s.agg.keys.push((id, a.arg[0].clone()))
+        s.wire.push(a.arg[0].typ)
+        s.items.push("count(DISTINCT l.c$n) AS c${s.items.len()}")
+        s.ids.push(a.id)
+        s.types.push(.Int)
+    }
+    if s.wire.len() > WORKER_COLUMNS { return .None }
+    .Some(true)
+}
+
+priv fn add_state(mut s: FragmentStates, move a: exec.Agg) -> Option<bool> {
+    let n = s.wire.len()
+    let k = s.items.len()
+    let arg: exec.Type = if a.arg.len() == 1 { a.arg[0].typ } else { .Int }
+    let (wire, typ, merge): (exec.Type, exec.Type, str) = match a.kind {
+        .Count => (.Int, .Int, "CAST(sum(l.c$n) AS BIGINT)"),
+        .Sum => match arg {
+            .Int => (.Decimal { precision: 38, scale: 0 }, .Whole(.I128), "CAST(sum(l.c$n) AS HUGEINT)"),
+            .Decimal { scale, .. } => (.Decimal { precision: 38, scale: scale }, .Decimal { precision: 38, scale: scale }, "CAST(sum(l.c$n) AS DECIMAL(38,$scale))"),
+            _ => { return .None },
+        },
+        .Min | .Max => {
+            // A computed decimal can outgrow the precision it was declared with.
+            let t: exec.Type = if arg is .Decimal { scale, .. } && a.arg[0].op != .Col { .Decimal { precision: 38, scale: scale } } else { arg }
+            if !exchange_state_type(t) { return .None }
+            let op: str = if a.kind == .Min { "min" } else { "max" }
+            (t, t, "CAST($op(l.c$n) AS ${t.name()})")
+        }
+        _ => { return .None },
+    }
+    if a.id >= s.columns.len() { return .None }
+    // Written in SQL, a HUGEINT is a decimal of 39 digits.
+    s.columns[a.id] = ColumnInfo { name: "", typ: if typ == .Whole(.I128) { .Decimal { precision: 39, scale: 0 } } else { typ } }
+    s.wire.push(wire)
+    s.items.push("$merge AS c$k")
+    s.ids.push(a.id)
+    s.types.push(typ)
+    s.agg.aggs.push(move a)
+    .Some(true)
+}
+
+/// The table and the field that column `id` of `p` is read from, unchanged.
+priv fn fragment_field(p: Plan, id: u64) -> Option<(u64, u64)> {
+    match p {
+        .Scan { table, ids, fields, .. } => {
+            for i in 0..ids.len() { if ids[i] == id { return .Some((table, fields[i])) } }
+            .None
+        }
+        .Project { input, items } => {
+            let e: exec.Ex = computed_as(items, id)?
+            if e.op == .Col { fragment_field(input, e.v.to_u64()) } else { .None }
+        }
+        .Filter { .. } | .Region { .. } | .Join { .. } => {
+            for q in p.inputs() { if fragment_field(q, id) is .Some(found) { return .Some(found) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// About how many values column `id` has. Iceberg counts none of a text. A column of n bits per row, encoded, is
+/// taken to have at most 2^n of them.
+priv fn likely_values(r: Runner, p: Plan, id: u64, rows: f64) -> f64 {
+    if r.known.lookup(id) is .Some(c) { if !c.assumed && (c.bounded || c.counted || c.distinct > SOME_TEXTS) { return std.num.max(c.distinct, 1.0) } }
+    let .Some((table, field)) = fragment_field(p, id) else {
+        if counted_values(r, p, id) is .Some(n) { return std.num.min(rows, n) }
+        return if computed_below(p, id) is .Some(e) { likely_results(r, p, e, rows) } else { rows }
+    }
+    let most = std.num.min(rows, std.num.max(r.stats[table].rows, 1.0))
+    // Sorted numbers are stored as their differences, which says nothing of how many there are.
+    if r.columns[id].typ != .Text { return most }
+    if field == PLACE || field >= r.tables[table].table.fields.len() { return most }
+    let of = r.tables[table].table.fields[field].id
+    let (bytes, all): (f64, f64) = (0.0, 0.0)
+    for f in r.stats[table].files {
+        let n = column_bytes(f, of)
+        if n == 0 || n >= f.size { return most }
+        bytes = bytes + n.to_f64()
+        all = all + f.rows.to_f64()
+    }
+    if all < 1.0 || bytes * 8.0 / all > 40.0 { return most }
+    let bits = rounded(bytes * 8.0 / all + 0.5)
+    (1u64 << bits).to_f64()
+}
+
+/// The expression that gives column `id` somewhere below `p`, unless it is a column itself.
+priv fn computed_below(p: Plan, id: u64) -> Option<exec.Ex> {
+    if p is .Project { items, .. } { if computed_as(items, id) is .Some(e) { return if e.op == .Col { .None } else { .Some(move e) } } }
+    for q in p.inputs() { if computed_below(q, id) is .Some(e) { return .Some(move e) } }
+    .None
+}
+
+/// About how many values `e` gives: no more than its columns have combinations, and few if it is a year.
+priv fn likely_results(r: Runner, p: Plan, e: exec.Ex, rows: f64) -> f64 {
+    if e.op is .Call(.Year) { return std.num.min(10.0, rows) }
+    if listed_results(p, e) is .Some(n) { return std.num.min(n.to_f64(), std.num.max(rows, 1.0)) }
+    if periods(r, e) is .Some(n) { return std.num.min(n, rows) }
+    let out: f64 = 1.0
+    let ids: Vec<u64> = e.column_list()
+    for i in 0..ids.len() { if !ids[0..i].any(|x: u64| -> bool { x == ids[i] }) { out = out * likely_values(r, p, ids[i], rows) } }
+    std.num.min(out, std.num.max(rows, 1.0))
+}
+
+/// How many values a condition of `p` leaves of `e`, if it lists them.
+priv fn listed_results(p: Plan, e: exec.Ex) -> Option<u64> {
+    let least: Option<u64> = .None
+    let all: Vec<exec.Ex> = match p {
+        .Scan { filter, .. } => filter.clone(),
+        .Filter { all, .. } => all.clone(),
+        .Region { inner } => inner.all.clone(),
+        _ => [],
+    }
+    for x in all {
+        if (x.op != .In && x.op != .Eq) || x.args.len() < 2 || x.args[0] != e || !x.args[1..].all(|a: exec.Ex| -> bool { a.op == .Const }) { continue }
+        least = .Some(std.num.min(least ?? std.u64.MAX, x.args.len() - 1))
+    }
+    for q in p.inputs() { if listed_results(q, e) is .Some(n) { least = .Some(std.num.min(least ?? std.u64.MAX, n)) } }
+    least
+}
+
+/// About how many groups there are, and how many rows go into them.
+priv fn likely_groups(mut r: Runner, input: Plan, agg: AggInfo) -> (f64, f64) {
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (rows, _) = estimate(mut r, input)
+    let groups: f64 = 1.0
+    for (_, e) in agg.keys { groups = groups * likely_results(r, input, e, rows) }
+    r.known = move known
+    (std.num.min(groups, std.num.max(rows, 1.0)), rows)
+}
+
+/// An owner's groups are counted as so many times the estimate, and never as fewer than [[FEWEST_EXPECTED]], when its memory is checked.
+priv const EXPECTED_DOUBT: f64 = 4.0
+priv const FEWEST_EXPECTED: u64 = 1024
+
+/// How a grouping is split: by the rows of scan `at` alone, or by ranges of a column that several scans share.
+priv struct FragmentSplit {
+    priv at: u64,
+    priv ranges: Option<RangeShares> = .None,
+    /// The scans that run once, in parts, and whose rows all workers get.
+    priv sent: Vec<u64> = [],
+    /// How many scans of one node it saves.
+    priv saving: f64 = 0.0,
+}
+
+/// What a grouping's reader wants of it: conditions, or the first groups in an order.
+priv struct FragmentWish {
+    priv asks: Vec<exec.Ex> = [],
+    priv order: Vec<exec.SortKey> = [],
+    priv most: u64 = 0,
+    /// Columns that should be equal in each group. Groups where two aren't come before all others.
+    priv same: Vec<(u64, u64)> = [],
+    /// Only if each group is whole on its worker, so that nothing but the first ones travels.
+    priv whole: bool = false,
+}
+
+/// What the joins hold in memory on each worker, roughly, or without `split` on one node.
+priv fn fragment_built(mut r: Runner, input: Plan, scans: Vec<FragmentScan>, split: Option<FragmentSplit>, workers: u64) -> f64 {
+    let (built, largest): (f64, f64) = (0.0, 0.0)
+    for i in 0..scans.len() {
+        if split is .Some(way) && way.ranges is .None && i == way.at { continue }
+        let .Some(node) = fragment_scan_node(input, scans[i].key) else { continue }
+        let width: u64 = 16
+        if node is .Scan { ids, .. } { width += exchange_row_width([r.columns[id].typ for id in ids]) }
+        let moved = split is .Some(way) && (way.sent.contains(scans[i].key) || (way.ranges is .Some(g) && g.moved.contains(scans[i].key)))
+        let size = (if moved { scans[i].rows } else { quiet_guess(mut r, node) }) * width.to_f64()
+        if split is .Some(way) && way.ranges is .Some(g) && g.scans.any(|x: RangedScan| -> bool { x.key == scans[i].key }) { size = size / workers.to_f64() }
+        built = built + size
+        largest = std.num.max(largest, size)
+    }
+    // The largest input of a join is the one that isn't held.
+    if split is .Some(way) && way.ranges is .None { built } else { built - largest }
+}
+
+/// A byte that goes into more groups than caches hold, against one pass over a byte that is scanned. Measured with the line items of
+/// TPC-H at scale factor 10 by part, 2 million groups. By part and supplier, 8 million, it is twice that.
+priv const GROUP_PASSES: u64 = 5
+
+/// What a group costs in memory beyond its values.
+priv const GROUP_BYTES: u64 = 64
+
+/// What the groupings below `p` cost a node, or the busiest worker with `way`. One whose tables are all split by range has only
+/// its part of the groups there. `mem` is coordinator memory for single-node (`way == .None`) and worker memory for splits.
+priv fn inner_groups(mut r: Runner, p: Plan, way: Option<FragmentSplit>, workers: u64, mem: u64) -> u64 {
+    let out: u64 = 0
+    for q in p.inputs() { out = std.u64.saturating_add(out, inner_groups(mut r, q, way, workers, mem)) }
+    let .Aggregate { input, agg } = p else { return out }
+    if agg.keys.len() == 0 { return out }
+    let width = group_width(agg)
+    let held = quiet_guess(mut r, p) * (width + GROUP_BYTES).to_f64()
+    let bytes = quiet_guess(mut r, input) * width.to_f64()
+    if way is .Some(w) && w.ranges is .Some(g) {
+        let keys: Vec<u64> = []
+        scan_keys(input, mut keys)
+        if keys.len() > 0 && keys.all(|k: u64| -> bool { g.scans.any(|x: RangedScan| -> bool { x.key == k }) }) {
+            held = held / workers.to_f64()
+            bytes = bytes / workers.to_f64()
+        }
+    }
+    if held < STAGE_BYTES.to_f64() { return out }
+    std.u64.saturating_add(out, std.u64.saturating_add(std.u64.saturating_mul(rounded(bytes), GROUP_PASSES), spill_cost(held, mem)))
+}
+
+priv fn group_width(agg: AggInfo) -> u64 {
+    let types: Vec<exec.Type> = [e.typ for (_, e) in agg.keys]
+    exchange_row_width(types) + 9 * agg.aggs.len()
+}
+
+/// What it costs to put `rows` rows into `groups` groups.
+priv fn grouping_cost(agg: AggInfo, rows: f64, groups: f64) -> u64 {
+    let width = group_width(agg)
+    if groups * (width + GROUP_BYTES).to_f64() < STAGE_BYTES.to_f64() { 0 } else { std.u64.saturating_mul(rounded(rows * width.to_f64()), GROUP_PASSES) }
+}
+
+priv fn scan_keys(p: Plan, mut out: Vec<u64>) {
+    if p is .Scan { ids, extra, .. } { out.push(if ids.len() > 0 { ids[0] } else if extra.len() > 0 { extra[0].0 } else { std.u64.MAX }) }
+    for q in p.inputs() { scan_keys(q, mut out) }
+}
+
+/// How many values the lists in `p`'s filters have, which each worker gets in its statement.
+priv fn listed_values(p: Plan) -> u64 {
+    let n: u64 = 0
+    match p {
+        .Scan { filter, .. } => { for e in filter { if e.op == .In { n += e.args.len() } } }
+        .Filter { all, .. } => { for e in all { if e.op == .In { n += e.args.len() } } }
+        _ => {}
+    }
+    for q in p.inputs() { n += listed_values(q) }
+    n
+}
+
+/// What joins that hold `bytes` write and read again when that is more than they may.
+priv fn spill_cost(bytes: f64, mem: u64) -> u64 { if rounded(bytes) > mem / 2 { std.u64.saturating_mul(rounded(bytes), SHUFFLE_PASSES) } else { 0 } }
+
+/// The best split of `scans`, if it costs clearly less than one node.
+@cold
+priv fn fragment_choice(mut r: Runner, input: Plan, stages: Vec<Staged>, agg: AggInfo, s: FragmentStates, mut scans: Vec<FragmentScan>, by_rows: bool, by_ranges: bool,
+    asked: bool, most: u64, workers: u64) -> Option<FragmentSplit>
+{
+    let ways = fragment_choices(mut r, input, stages, agg, s, mut scans, by_rows, by_ranges, asked, most, workers)
+    if ways.len() == 0 { .None } else { .Some(ways[0].clone()) }
+}
+
+/// Qualifying splits of `scans` ordered from cheapest (largest saving) to most expensive.
+/// Every worker repeats what isn't split, and states travel, but of groups that are whole on their worker only those that are wanted.
+@cold
+priv fn fragment_choices(mut r: Runner, input: Plan, stages: Vec<Staged>, agg: AggInfo, s: FragmentStates, mut scans: Vec<FragmentScan>, by_rows: bool, by_ranges: bool,
+    asked: bool, most: u64, workers: u64, wide: bool = false) -> Vec<FragmentSplit>
+{
+    let replicas = r.distributed is .Some(w) && w.view().replicas
+    let always = r.distributed is .Some(w) && w.view().always
+    let gathers = only_gathers(r)
+    if scans.len() == 0 || (scans.len() > 1 && !replicas) { return [] }
+    let all_scans = WayCost {}
+    for one in mut scans {
+        if !price_scan(r, input, workers, mut one) { r.trace.push("fragments: no price for table ${one.table}"); return [] }
+        way_add(mut all_scans, local_scan_cost(one))
+    }
+    if replicas && !gathers { price_sends(mut r, input, stages, workers, always, mut scans) }
+    // While the first rows of an order still have their `wide` columns, no way sends: the next attempt leaves those behind, and weighs it.
+    // It pays where tables are downloaded. From local files, TPC-H 10 and 21 take 15 to 25% longer with it.
+    if most > 0 && (wide || all_scans.downloaded == 0) && !always { for one in mut scans { one.sends = .None } }
+    let best: Option<u64> = .None
+    let least = std.u64.MAX
+    let least_cost = WayCost {}
+    if by_rows && !gathers {
+        for i in 0..scans.len() {
+            if !scans[i].splits || scans[i].batches.len() < 2 { continue }
+            let cost = busiest_scan_cost(scans[i])
+            for k in 0..scans.len() { if k != i { way_add(mut cost, whole_cost(scans[k])) } }
+            way_add(mut cost, unsent_partners(scans, sent_scans(scans, [scans[i].key]), []))
+            if way_total(cost) < least { least = way_total(cost); least_cost = cost; best = .Some(i) }
+        }
+    }
+    let (groups, read) = likely_groups(mut r, input, agg)
+    // A gather of states by rows does for fewer.
+    if gathers && groups <= PARTIAL_GROUPS.to_f64() { return [] }
+    if !replicas && !gathers {
+        // Raw rows cost no more than states where nearly each is a group of its own.
+        let .Some(at) = best else { return [] }
+        return if agg.keys.len() > 0 && groups * 2.0 > read { [] } else { [FragmentSplit { at: at }] }
+    }
+    let coord_mem = r.ctx.memory()
+    let worker_mem = worker_memory_limit(r)
+    let ways: Vec<(FragmentSplit, WayCost, f64, f64)> = []
+    let wanted = if asked { groups / ASKED_SHARE.to_f64() } else { groups }
+    if most > 0 && !asked { wanted = std.num.min(wanted, (most * workers).to_f64()) }
+    if best is .Some(at) {
+        let way = FragmentSplit { at: at, sent: sent_scans(scans, [scans[at].key]) }
+        // Every worker holds the small sides. Those that don't fit whole may do so without the rows that have no partner.
+        if most == 0 && rounded(fragment_built(mut r, input, scans, .Some(way.clone()), workers)) > worker_mem / 2 {
+            let less = way.clone()
+            let less_cost = busiest_scan_cost(scans[at])
+            for i in 0..scans.len() {
+                if i == at { continue }
+                if scans[i].sends is .None && scans[i].could_send is .Some(price) {
+                    less.sent.push(scans[i].key)
+                    way_add(mut less_cost, price)
+                } else {
+                    way_add(mut less_cost, whole_cost(scans[i]))
+                }
+            }
+            if less.sent.len() > way.sent.len() {
+                way_add(mut less_cost, unsent_partners(scans, less.sent, []))
+                ways.push((move less, less_cost, groups, wanted))
+            }
+        }
+        ways.push((move way, least_cost, groups, wanted))
+    }
+    if by_ranges { for g in ways_by_range(r, input, agg, scans, workers) {
+        if !g.whole && gathers { continue }
+        let split: Vec<u64> = [x.key for x in g.scans]
+        let away = sent_scans(scans, split)
+        let (at, cost) = (0u64, g.cost)
+        way_add(mut cost, unsent_partners(scans, away, g.moved))
+        for i in 0..scans.len() { if way_total(local_scan_cost(scans[i])) > way_total(local_scan_cost(scans[at])) { at = i } }
+        let sent = if g.whole { wanted } else { groups }
+        if g.whole && most > 0 { sent = std.num.min(sent, (most * workers).to_f64()) }
+        ways.push((FragmentSplit { at: at, sent: move away, ranges: .Some(g.clone()) }, cost, sent, std.num.min(sent, wanted)))
+    } }
+    let ranked: Vec<FragmentSplit> = []
+    let share = read / workers.to_f64()
+    let all_remote = all_scans.downloaded > 0
+    let single_needs_wait = scans.any(|one: FragmentScan| -> bool { one.download > 0 && !r.read_tables.contains(one.table) })
+    let all_cost = all_scans
+    all_cost.after = std.u64.saturating_add(all_cost.after, remote_wait_cost(r, single_needs_wait))
+    let all = way_total(all_cost)
+    all = std.u64.saturating_add(all, grouping_cost(agg, read, groups))
+    all = std.u64.saturating_add(std.u64.saturating_add(all, spill_cost(fragment_built(mut r, input, scans, .None, 1), coord_mem)), inner_groups(mut r, input, .None, 1, coord_mem))
+    let stage = std.u64.saturating_add(STAGE_BYTES + listed_values(input) * LISTED_BYTES, remote_wait_cost(r, all_remote))
+    let width = exchange_row_width(s.wire) + s.wire.filter(|t: exec.Type| -> bool { t == .Text }).len() * TEXT_STATE
+    for (way, read_all, sent, back) in ways {
+        let scan_cost = way_sub_scans(read_all, saved_reads(r, input, stages, scans, way))
+        let scan = way_total(scan_cost)
+        let states = std.u64.saturating_mul(rounded(sent), width)
+        let cost = std.u64.saturating_add(std.u64.saturating_add(scan, stage), std.u64.saturating_add(
+            std.u64.saturating_mul(states, if gathers_whole(r, way) { 0 } else { STATE_PASSES }) / workers, std.u64.saturating_mul(std.u64.saturating_mul(rounded(back), width), RESULT_PASSES)))
+        if way.sent.len() > 0 {
+            let sent_remote = scans.any(|one: FragmentScan| -> bool { way.sent.contains(one.key) && one.download > 0 })
+            cost = std.u64.saturating_add(cost, std.u64.saturating_add(STAGE_BYTES, remote_wait_cost(r, sent_remote)))
+        }
+        let mine = if way.ranges is .Some(g) && g.whole { groups / workers.to_f64() } else { groups }
+        cost = std.u64.saturating_add(cost, grouping_cost(agg, share, mine))
+        let held = fragment_built(mut r, input, scans, .Some(way.clone()), workers)
+        // Each worker would spill the same rows again.
+        if way.ranges is .None && rounded(held) > worker_mem / 2 { r.trace.push("fragments: small sides need too much memory"); continue }
+        cost = std.u64.saturating_add(std.u64.saturating_add(cost, spill_cost(held, worker_mem)), inner_groups(mut r, input, .Some(way.clone()), workers, worker_mem))
+        if way.sent.len() > 0 { cost = with_doubt(cost) }
+        if !always && cost / 17 >= all / 20 {
+            r.trace.push("fragments: one node, $all bytes (${all_scans.downloaded} downloaded) against $cost (${scan_cost.downloaded} downloaded) with ${rounded(sent)} groups")
+            continue
+        }
+        let saving = all.to_f64() - cost.to_f64()
+        if always && way.ranges is .Some(g) && g.moved.len() > 0 { saving = all.to_f64() }
+        r.trace.push("fragments: $all bytes (${all_scans.downloaded} downloaded) on one node, $cost (${scan_cost.downloaded} downloaded) by ${if way.ranges is .Some(g) { "${if g.hashed > 0 { "hashes" } else { "ranges" }}, ${g.moved.len()} moved" } else { "rows" }}, ${way.sent.len()} sent, $scan of it read and moved, ${rounded(sent)} groups")
+        ranked.push(FragmentSplit { saving: saving, ..way.clone() })
+    }
+    // A table that is cheaper sent than read by all may still cost more than a way that sends nothing and finds its ranges.
+    if most > 0 && !wide && !always && scans.any(|x: FragmentScan| -> bool { x.sends is .Some(_) }) {
+        let unsent: Vec<FragmentScan> = [x.clone() for x in scans]
+        ranked.append_move(fragment_choices(mut r, input, stages, agg, s, mut unsent, by_rows, by_ranges, asked, most, workers, true))
+    }
+    // Order by descending saving, preserving discovery order on ties (matching previous `o.saving >= saving` rule).
+    for i in 1..ranked.len() {
+        let j = i
+        while j > 0 && ranked[j].saving > ranked[j - 1].saving {
+            ranked.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    move ranked
+}
+
+/// Those of `scans` that are cheaper sent than read by all, except `split`.
+priv fn sent_scans(scans: Vec<FragmentScan>, split: Vec<u64>) -> Vec<u64> { [s.key for s in scans if s.sends is .Some(_) && !split.contains(s.key)] }
+
+/// Whether the groups of each worker are final and go straight to the coordinator.
+priv fn gathers_whole(r: Runner, way: FragmentSplit) -> bool {
+    way.ranges is .Some(g) && g.whole && g.moved.len() == 0 && way.sent.len() == 0 && r.distributed is .Some(w) && w.view().durable_id.len() == 0
+}
+
+/// `p` with the rows of tables in memory as literals.
+priv fn with_literals(mut r: Runner, p: Plan) -> Option<Plan> needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
+    let out: Plan = match p {
+        .Stored { table, ids, .. } => literal_table(mut r, table, ids, ids)?,
+        .Shared { query, ids, from } => {
+            let .Some(t) = r.made[query] else { return .None }
+            literal_table(mut r, t, ids, from)?
+        }
+        .Filter { input, all } => {
+            let .Some(below) = with_literals(mut r, input)? else { return .None }
+            .Filter { input: move below, all: all.clone() }
+        }
+        .Project { input, items } => {
+            let .Some(below) = with_literals(mut r, input)? else { return .None }
+            .Project { input: move below, items: items.clone() }
+        }
+        .Aggregate { input, agg } => {
+            let .Some(below) = with_literals(mut r, input)? else { return .None }
+            .Aggregate { input: move below, agg: agg.clone() }
+        }
+        .Join { left, right, join } => {
+            let .Some(a) = with_literals(mut r, left)? else { return .None }
+            let .Some(b) = with_literals(mut r, right)? else { return .None }
+            .Join { left: move a, right: move b, join: join.clone() }
+        }
+        .Region { inner } => {
+            let reg = inner.clone()
+            for i in 0..inner.parts.len() {
+                let .Some(part) = with_literals(mut r, inner.parts[i])? else { return .None }
+                reg.parts[i] = move part
+            }
+            for i in 0..inner.hung.len() {
+                let .Some(side) = with_literals(mut r, inner.hung[i].plan)? else { return .None }
+                reg.hung[i].plan = move side
+            }
+            .Region { inner: move reg }
+        }
+        _ => p.clone(),
+    }
+    .Some(move out)
+}
+
+priv fn literal_table(mut r: Runner, t: u64, ids: Vec<u64>, from: Vec<u64>) -> Plan needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
+    r.ctx.load(t)?
+    let rows: Vec<Vec<exec.Ex>> = []
+    for i in 0..r.ctx.rows(t) {
+        let row: Vec<exec.Ex> = []
+        for id in from { row.push(r.ctx.constant(t, i, id)?) }
+        rows.push(move row)
+    }
+    .Rows { ids: ids.clone(), rows: move rows }
+}
+
+/// `p` with the subqueries that [[runs_first]] names as tables.
+priv fn with_begun(mut r: Runner, p: Plan, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if runs_first(p) {
+        let ids = p.outputs()
+        let from = lower(mut r, p, [], pool)?
+        return .Stored { table: store(mut r, from, ids, pool)?, ids: move ids }
+    }
+    match p {
+        .Filter { input, all } => .Filter { input: with_begun(mut r, input, pool)?, all: all.clone() },
+        .Project { input, items } => .Project { input: with_begun(mut r, input, pool)?, items: items.clone() },
+        .Join { left, right, join } => .Join { left: with_begun(mut r, left, pool)?, right: with_begun(mut r, right, pool)?, join: join.clone() },
+        .Region { inner } => {
+            let reg = inner.clone()
+            for i in 0..inner.parts.len() { reg.parts[i] = with_begun(mut r, inner.parts[i], pool)? }
+            for i in 0..inner.hung.len() { reg.hung[i].plan = with_begun(mut r, inner.hung[i].plan, pool)? }
+            .Region { inner: move reg }
+        }
+        _ => p.clone(),
+    }
+}
+
+priv fn begins_apart(p: Plan) -> bool {
+    for q in p.inputs() { if runs_first(q) || (!(q is .Aggregate { .. }) && begins_apart(q)) { return true } }
+    false
+}
+
+/// The rows of one share, by file and position, for the alias that replaces `{}`.
+priv fn fragment_share(b: ScanBatch) -> str {
+    let paths: Vec<str> = [quoted_text(path) for path in b.paths]
+    let rows: str = "{}.filename IN (${std.text.join(paths, ", ")})"
+    if b.span is .Some((lo, hi)) { rows = "$rows AND {}.file_row_number >= $lo AND {}.file_row_number < $hi" }
+    for c in b.cuts { rows = "$rows AND ${cut_text(c)}" }
+    move rows
+}
+
+/// How many files a table may have whose rows are to be told by place: a worker compares a row's file with each.
+priv const PLACED_FILES: u64 = 64
+
+/// The places that scans of `p` ask for: their column, its table, and the SQL for the first place of a row's file. Files are numbered
+/// as the table lists them.
+priv fn fragment_places(r: Runner, p: Plan, mut out: Vec<(u64, u64, str)>) {
+    for q in p.inputs() { fragment_places(r, q, mut out) }
+    let .Scan { table, ids, fields, .. } = p else { return }
+    let files: view Vec<tabular.Entry> = r.stats[table].files
+    if files.len() == 0 || files.len() > PLACED_FILES || !lacks(r.tables[table].table, [FILE_NAME], FILE_NAME) || !lacks(r.tables[table].table, [ROW_NUMBER], ROW_NUMBER) { return }
+    for k in 0..ids.len() {
+        if fields[k] != PLACE { continue }
+        let arms: Vec<str> = ["WHEN ${quoted_text(files[i].url)} THEN ${scan.place_of(i, 0)}" for i in 0..files.len()]
+        out.push((ids[k], table, if files.len() == 1 { "0" } else { "CASE {}.filename ${std.text.join(arms, " ")} END" }))
+    }
+}
+
+/// What each worker runs: the grouping's plan over its share, with each column cast to what travels. `wanted` is appended to that
+/// as `j`, for groups that are whole there.
+priv fn fragment_sql(r: Runner, input: Plan, s: FragmentStates, shares: Vec<Vec<SplitScan>>, scalar: bool, wanted: str, mut why: str) -> Option<Vec<str>> {
+    let plan = Plan.Aggregate { input: input.clone(), agg: s.agg.clone() }
+    let names: Vec<Option<Vec<str>>> = [if t.path.len() == 1 { .Some([t.path[0].clone()]) } else { .None } for t in r.tables]
+    let none: Vec<Plan> = []
+    let casts: Vec<str> = []
+    if scalar { casts.push("CAST(0 AS BIGINT) AS c0") }
+    let placed: Vec<(u64, u64, str)> = []
+    fragment_places(r, input, mut placed)
+    for k in casts.len()..s.wire.len() { casts.push("CAST(s.c${k - (if scalar { 1 } else { 0 })} AS ${s.wire[k].name()}) AS c$k") }
+    let out: Vec<str> = []
+    for share in shares {
+        let w = SqlWriter { columns: s.columns, tables: r.tables, names: names, shared: none, splits: share.clone(), files: true, places: [(t, first.clone()) for (_, t, first) in placed] }
+        let .Some(body) = emit_plan(mut w, plan, 0, true) else {
+            why = w.why.clone()
+            return .None
+        }
+        let sql: str = "SELECT ${std.text.join(casts, ", ")} FROM ($body) AS s"
+        if wanted.len() > 0 { sql = "SELECT * FROM ($sql) AS j$wanted" }
+        if sql.len() > WORKER_STATEMENT { return .None }
+        out.push(move sql)
+    }
+    .Some(move out)
+}
+
+/// What a worker leaves out of groups that no other worker has a part of. The reader sorts and checks again what comes back.
+@cold
+priv fn fragment_wanted(s: FragmentStates, asks: str, wish: FragmentWish) -> str {
+    let out: str = if asks.len() > 0 { " WHERE $asks" } else { "" }
+    if wish.most == 0 { return move out }
+    let .Some(first) = unequal_first(s, wish.same, ["j.c$i" for i in 0..s.ids.len()]) else { return move out }
+    let terms: Vec<str> = if first.len() > 0 { [first] } else { [] }
+    for k in wish.order {
+        let .Some(i) = place_in(s.ids, k.id) else { return move out }
+        if s.means.any(|m: (u64, u64)| -> bool { m.0 == k.id || m.1 == k.id }) { return move out }
+        terms.push("j.c$i ${if k.descending { "DESC" } else { "ASC" }} NULLS ${if k.nulls_first { "FIRST" } else { "LAST" }}")
+    }
+    if terms.len() == 0 { return "$out LIMIT ${wish.most}" }
+    "$out ORDER BY ${std.text.join(terms, ", ")} LIMIT ${wish.most}"
+}
+
+/// The order that puts groups first where columns differ that should be equal. `names` has the columns of `s`.
+priv fn unequal_first(s: FragmentStates, same: Vec<(u64, u64)>, names: Vec<str>) -> Option<str> {
+    let terms: Vec<str> = []
+    for (a, b) in same { terms.push("${names[place_in(s.ids, a)?]} <> ${names[place_in(s.ids, b)?]}") }
+    .Some(if terms.len() == 0 { "" } else { "(${std.text.join(terms, " OR ")}) DESC" })
+}
+
+/// `plan` with owners that keep only the groups that `wish` may take.
+priv fn fragment_ranked(s: FragmentStates, plan: ExchangePlan, wish: FragmentWish) -> Option<ExchangePlan> {
+    let out = rank_owner(plan.clone(), [], wish.order, wish.most)?
+    let first = unequal_first(s, wish.same, [s.items[i][0..s.items[i].len() - " AS c$i".len()].clone() for i in 0..s.ids.len()])?
+    if first.len() > 0 { out.ranking = "$first, ${out.ranking}" }
+    .Some(move out)
+}
+
+priv fn fragment_plan(s: FragmentStates, split: FragmentScan, statements: Vec<str>, scalar: bool) -> ExchangePlan {
+    let items = s.items.clone()
+    items.push("count(*) AS c${items.len()}")
+    let types = s.types.clone()
+    types.push(.Int)
+    let keys: Vec<u64> = [i for i in 0..s.keys]
+    // Joins can give more rows than were read, so only the quota bounds the states of a group.
+    let most: u64 = if scalar { 1 } else { 1u64 << 40 }
+    ExchangePlan {
+        inputs: [ExchangeInput {
+            producers: [Producer { sql: sql.clone(), max_rows: most } for sql in statements], table: split.table,
+            stats: scan.ScanStats { files: split.files }, ids: [i for i in 0..s.wire.len()], types: s.wire.clone(), keys: keys.clone(),
+        }],
+        items: move items, tail: "GROUP BY ${std.text.join(["${i + 1}" for i in keys], ", ")}", ids: s.ids.clone(), types: move types,
+        kind: "group", check_keys: move keys,
+    }
+}
+
+/// Those of `asks` that an owner can check, on its own groups `j`. They are all checked again over what comes back, so
+/// one that can't be told in SQL, or asks of a mean that isn't finished yet, is left out.
+priv fn fragment_asks(r: Runner, s: FragmentStates, asks: Vec<exec.Ex>) -> str {
+    let none: Vec<Plan> = []
+    let tables: Vec<Option<Vec<str>>> = []
+    let names: Map<u64, str> = Map.new()
+    for i in 0..s.ids.len() { if !s.means.any(|m: (u64, u64)| -> bool { m.0 == s.ids[i] || m.1 == s.ids[i] }) { names.insert(s.ids[i], "j.c$i") } }
+    let out: Vec<str> = []
+    for e in asks {
+        if e.draws() || !e.column_list().all(|id: u64| -> bool { names.contains(id) }) { continue }
+        let w = SqlWriter { columns: s.columns, tables: r.tables, names: tables, shared: none }
+        if emit_ex(mut w, e, names, 0) is .Some(text) { out.push("($text)") }
+    }
+    std.text.join(out, " AND ")
+}
+
+/// Groups `input` on the workers, if that can be told in SQL exactly and is cheaper than one node. With an order to meet, either
+/// all of it runs there or nothing does.
+@cold
+priv fn fragment_groups(mut r: Runner, from: Plan, agg: AggInfo, wish: FragmentWish, workers: u64, pool: objstore.Pool) -> Fragmented
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let replicas = r.distributed is .Some(w) && w.view().replicas && !only_gathers(r)
+    let input: Plan = if replicas { grouped_below(mut r, from, true) } else { from.clone() }
+    let stages: Vec<Staged> = []
+    if replicas { staged_groups(mut r, input, mut stages) }
+    let .Some(s) = fragment_states(r, agg) else { r.trace.push("fragments: no exact states"); return .Local }
+    let apart = begins_apart(input)
+    let scans: Vec<FragmentScan> = []
+    if !fragment_scans(r, input, true, true, apart, mut scans) { r.trace.push("fragments: inputs that workers can't read"); return .Local }
+    refresh_remote_state(mut r, [one.table for one in scans], pool)
+    let scalar = agg.keys.len() == 0
+    let distinct = agg.aggs.any(|a: exec.Agg| -> bool { a.distinct })
+    let asks = fragment_asks(r, s, wish.asks)
+    let wanted: str = if scalar || distinct { "" } else { fragment_wanted(s, asks, wish) }
+    let most: u64 = if wanted.contains(" LIMIT ") { wish.most } else { 0 }
+    let base_choices = fragment_choices(mut r, input, stages, agg, s, mut scans, !apart, true, asks.len() > 0, most, workers, wish.whole)
+    // A subquery that keeps few groups is cheaper to run once, unless it is split too.
+    if base_choices.len() == 0 && apart && wish.most == 0 {
+        scans = []
+        if !fragment_scans(r, input, true, true, false, mut scans) { return .Local }
+        base_choices = fragment_choices(mut r, input, stages, agg, s, mut scans, true, false, asks.len() > 0, 0, workers)
+    }
+    let best_base: Option<FragmentSplit> = if base_choices.len() > 0 { .Some(base_choices[0].clone()) } else { .None }
+    let late_cand: Option<(LateJoins, FragmentStates, Vec<FragmentScan>, Vec<Staged>, FragmentSplit)> = if replicas && !scalar && !distinct && !apart && !wish.whole {
+        late_choice(mut r, input, s, asks.len() > 0, most, workers, best_base)
+    } else { .None }
+    let attempts: u64 = base_choices.len() + (if late_cand is .Some(_) { 1 } else { 0 })
+    if attempts == 0 { return .Local }
+    let begun_plan: Option<Plan> = .None
+    let worker_mem = worker_free_memory(r)
+    for k in 0..attempts {
+        let is_late = late_cand is .Some(_) && k == 0
+        let (cand_late, cand_s, cand_input, cand_scans, cand_stages, way, cand_wanted): (Option<LateJoins>, FragmentStates, Plan, Vec<FragmentScan>, Vec<Staged>, FragmentSplit, str) = if is_late {
+            let .Some((joins, first, some, parts, lway)) = late_cand else { continue }
+            (.Some(joins.clone()), first.clone(), joins.rest.clone(), some.clone(), parts.clone(), lway.clone(), "")
+        } else {
+            let idx = if late_cand is .Some(_) { k - 1 } else { k }
+            (.None, s.clone(), input.clone(), scans.clone(), stages.clone(), base_choices[idx].clone(), wanted.clone())
+        }
+        // A cheaper way whose groups aren't whole comes first. Only the caller's next attempt, which doesn't ask for that, takes it.
+        if wish.whole && !(way.ranges is .Some(g) && g.whole) { break }
+        let out: FragmentStates = s.clone()
+        let begun = !is_late && apart && way.ranges is .None
+        let active_stages: Vec<Staged> = if way.ranges is .Some(g) { [x.clone() for x in cand_stages if g.moved.contains(x.key) && cand_scans.any(|one: FragmentScan| -> bool { one.key == x.key && one.groups })] } else { [] }
+        let rest: Plan = if begun {
+            if begun_plan is .Some(saved) { saved.clone() } else {
+                let p = with_begun(mut r, cand_input, pool)?
+                begun_plan = .Some(p.clone())
+                move p
+            }
+        } else if active_stages.len() > 0 { with_stages(cand_input, active_stages) } else { cand_input.clone() }
+        let again: Vec<FragmentScan> = []
+        let told: Option<Plan> = if !begun || fragment_scans(r, rest, true, true, false, mut again) { with_literals(mut r, rest)? } else { .None }
+        let why: str = "rows in memory"
+        let key = cand_scans[way.at].key
+        let shares: Vec<Vec<SplitScan>> = if way.ranges is .Some(g) { range_splits(g) } else { [[SplitScan { key: key, rows: fragment_share(b) }] for b in cand_scans[way.at].batches] }
+        let whole = way.ranges is .Some(g) && g.whole
+        let moving: Vec<Move> = []
+        if way.sent.len() > 0 || (way.ranges is .Some(g) && g.moved.len() > 0) {
+            let .Some(w) = r.distributed else { return .Local }
+            // Rows that stream to their owners aren't files that a statement can read.
+            if w.view().stream_shuffle || w.view().durable_id.len() > 0 { continue }
+            let found = moves_of(r, rest, active_stages, cand_scans, way)
+            let .Some(m) = found else { r.trace.push("fragments: no exact SQL for the rows to move"); continue }
+            if !moves_written(r, rest, m, way) { r.trace.push("fragments: no exact SQL for the rows to move"); continue }
+            moving = move m
+            read_moved(mut shares, active_stages, moving)
+        }
+        let statements: Option<Vec<str>> = if told is .Some(p) { fragment_sql(r, p, cand_s, shares, scalar, if whole { cand_wanted } else { "" }, mut why) } else { .None }
+        let .Some(sql) = statements else {
+            r.trace.push("fragments: no exact SQL, $why")
+            continue
+        }
+        let plan = fragment_plan(cand_s, cand_scans[way.at], sql, scalar)
+        if !scalar {
+            let (groups, _) = likely_groups(mut r, cand_input, cand_s.agg)
+            plan.expected = std.num.max(FEWEST_EXPECTED, rounded(groups * EXPECTED_DOUBT))
+        }
+        if cand_late is .Some(joins) {
+            let .Some(both) = with_late_joins(r, plan, joins, cand_s, out, mut why) else { r.trace.push("fragments: no exact SQL for late joins, $why"); continue }
+            plan = move both
+            out.items = plan.items[0..out.ids.len()].to_vec()
+        }
+        if most > 0 && asks.len() == 0 { if fragment_ranked(out, plan, wish) is .Some(ranked) { plan = move ranked } }
+        plan.asks = asks.clone()
+        let gather_limit: u64 = if whole && cand_wanted.contains(" LIMIT ") && most > 0 { most } else { 1u64 << 40 }
+        if gathers_whole(r, way) {
+            let coord_free = std.u64.saturating_sub(r.ctx.memory(), r.ctx.held())
+            let gather_lane = owner_lane_memory(cand_s.types, std.num.min(gather_limit, EXCHANGE_ROWS))
+            if gather_lane > coord_free {
+                r.trace.push("fragments: split refused (coordinator gather lane needs $gather_lane bytes, only $coord_free free)")
+                continue
+            }
+        } else if exchange_fit_issue(r.ctx, plan, worker_mem) is .Some(issue) {
+            r.trace.push("fragments: split refused ($issue)")
+            continue
+        }
+        let .Some(w) = r.distributed else { return .Local }
+        let disk: WorkerPool = w.view().to_owned()
+        disk.typed_fragments = false
+        disk.native_fragments = false
+        disk.adaptive_groups = false
+        disk.adaptive_stages = false
+        disk.filters = false
+        disk.skew = false
+        let root: str = ""
+        if moving.len() > 0 {
+            let id: str = client.new_query_id() catch { e => fail remote_error(e) }
+            root = "${disk.exchange_dir}/iceblood-exchange-$id"
+            std.sys.Fs.create_dir_mode(root, 0o700) catch { e => fail .Disk { what: "cannot create distributed exchange $root: $e" } }
+            pool.spills_to(root)
+        }
+        let result = if gathers_whole(r, way) { try fragment_gather(mut r, disk, sql, cand_s, gather_limit, pool) } else { try fragment_run(mut r, disk, root, way, mut moving, rest, active_stages, told, cand_s, mut shares, mut plan, scalar, if whole { cand_wanted } else { "" }, pool) }
+        if root.len() > 0 { close_exchange(root, result.is_err())? }
+        let made = result?
+        let split: u64 = if way.ranges is .Some(g) { g.scans.len() } else { 1 }
+        let parts: str = if way.ranges is .Some(g) { "${if g.hashed > 0 { "hashes" } else { "ranges" }} of $split scans (${g.moved.len()} moved, ${active_stages.len()} as groups), " } else { "" }
+        if cand_late is .Some(joins) { r.trace.push("fragments: joins of ${joins.tables.len()} tables after the exchange") }
+        r.trace.push("fragments: ${sql.len()} workers, $parts${cand_scans.len() - split} replicated scans, ${r.ctx.rows(made)} groups")
+        r.fetched([one.table for one in cand_scans])
+        let placed: Vec<(u64, u64, str)> = []
+        fragment_places(r, rest, mut placed)
+        if cand_late is .Some(joins) {
+            r.fetched(joins.tables)
+            fragment_places(r, joins.over, mut placed)
+        }
+        for (id, t, _) in placed { r.ctx.name_places(id, [f.url.clone() for f in r.stats[t].files]) }
+        return .Done(finish_averages(mut r.ctx, made, out.ids, out.means)?)
+    }
+    if move begun_plan is .Some(rest) { .Begun(move rest) } else { .Local }
+}
+
+/// Runs `statements`, each of which gives groups that no other has, and puts their rows together.
+/// `limit` is the statement's row bound (when SQL ends in `LIMIT`), or `1 << 40` when unbounded.
+@cold
+priv fn fragment_gather(mut r: Runner, w: WorkerPool, statements: Vec<str>, s: FragmentStates, limit: u64, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let distinct = s.agg.keys.len() > s.keys
+    let items: Vec<str> = if distinct { s.items.clone() } else { ["CAST(l.c$i AS ${s.types[i].name()}) AS c$i" for i in 0..s.types.len()] }
+    let tail: str = if distinct { " GROUP BY ${std.text.join(["${i + 1}" for i in 0..s.keys], ", ")}" } else { "" }
+    let sql: Vec<str> = ["SELECT ${std.text.join(items, ", ")} FROM ($x) AS l$tail" for x in statements]
+    let (t, bytes, rows, retries) = stream_tables(mut r.ctx, w, sql, Vec.filled<u64>(sql.len(), limit), s.ids, s.types, std.u64.MAX, false, pool)?
+    r.trace.push("distributed gather: ${sql.len()} tasks, $rows whole groups, $bytes IPC bytes, $retries retries")
+    t
+}
+
+/// Moves rows first if `moving`, and then runs the grouping over what each worker reads.
+@cold
+priv fn fragment_run(mut r: Runner, w: WorkerPool, root: str, way: FragmentSplit, mut moving: Vec<Move>, rest: Plan, stages: Vec<Staged>, told: Option<Plan>, s: FragmentStates,
+    mut shares: Vec<Vec<SplitScan>>, mut plan: ExchangePlan, scalar: bool, wanted: str, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if moving.len() > 0 && told is .Some(p) {
+        run_moves(mut r, w, root, rest, mut moving, way, pool)?
+        read_moved(mut shares, stages, moving)
+        let why: str = ""
+        let .Some(sql) = fragment_sql(r, p, s, shares, scalar, wanted, mut why) else { fail wrong("no SQL over moved rows: $why") }
+        for k in 0..sql.len() { plan.inputs[0].producers[k].sql = sql[k].clone() }
+    }
+    exchange_attempt(mut r, w, plan, pool, [])? ?? fail wrong("unexpected fragment decline")
+}
+
+/// So many keys of another input at most go along in each worker's statement.
+priv const LISTED_KEYS: u64 = 16384
+
+/// The groups of `agg` whose keys are among `ks`, which workers get as lists.
+@cold
+priv fn groups_of_keys(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, asks: Vec<exec.Ex>, workers: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    // One list, which leaves the fewest rows. Another would only be one more test for each row.
+    let best: Option<(f64, exec.Ex, Vec<i64>)> = .None
+    if agg.sets.len() == 0 && agg.grouping.len() == 0 { for k in ks {
+        let .Some(e) = computed_as(agg.keys, k.id) else { continue }
+        if e.op != .Col || e.typ != .Int { continue }
+        let .Some(c) = r.known.lookup(e.v.to_u64()) else { continue }
+        let .Some(values) = key_values(r, k, LISTED_KEYS) else { continue }
+        let share = values.len().to_f64() / std.num.max(c.distinct, 1.0)
+        if best is .Some((least, _, _)) && least <= share { continue }
+        best = .Some((share, e.clone(), move values))
+    } }
+    let .Some((_, e, values)) = best else { r.trace.push("fragments: keys from another input, ${ks.len()}"); return .None }
+    r.trace.push("fragments: a list of ${values.len()} keys from another input")
+    let args: Vec<exec.Ex> = [e]
+    for v in values { args.push(exec.Ex.int(v)) }
+    let only: exec.Ex = if args.len() == 2 { exec.Ex.eq(args[0].clone(), args[1].clone()) } else { exec.Ex { op: .In, typ: .Bool, args: move args } }
+    let some: Plan = if input is .Scan { table, ids, fields, filter, extra } {
+        let both: Vec<exec.Ex> = filter.clone()
+        both.push(only.clone())
+        .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move both, extra: extra.clone() }
+    } else { .Filter { input: input.clone(), all: [only.clone()] } }
+    if fragment_groups(mut r, some, agg, FragmentWish { asks: asks.clone() }, workers, pool)? is .Done(t) { .Some(t) } else { .None }
+}
+
+/// The values of `k`, if they are known and at most `limit`.
+priv fn key_values(r: Runner, k: Keys, limit: u64) -> Option<Vec<i64>> {
+    if k.bits is .Some((base, set)) {
+        let words: view Vec<u64> = r.sets[set]
+        let many: u64 = 0
+        for w in words { many += std.u64.popcount(w) }
+        if many == 0 || many > limit { return .None }
+        let out: Vec<i64> = []
+        for j in 0..words.len() {
+            let w = words[j]
+            while w != 0 { out.push(base + (j * 64 + std.u64.trailing_zeros(w)).to_i64()); w = w & (w - 1) }
+        }
+        return .Some(move out)
+    }
+    if k.far.len() == 0 || k.far.len() > limit { .None } else { .Some(k.far.clone()) }
+}
+
+/// The first `most` groups of a grouping in the order `keys`, as a pipe that gives the columns of `input`. Only if all runs on workers,
+/// and with `whole` only if they have whole groups: where parts of groups travel, it pays to leave wide columns behind first ([[joined_winners]]).
+@cold
+priv fn fragment_top(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, most: u64, whole: bool, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(workers) = fragment_workers(r) else { return .None }
+    let .Some((below, agg, aliases)) = named_groups(input) else { return .None }
+    if agg.keys.len() == 0 || most > PARTIAL_GROUPS { return .None }
+    let order: Vec<exec.SortKey> = []
+    for k in keys {
+        let id = k.id
+        if computed_as(aliases, k.id) is .Some(e) {
+            // A constant orders nothing.
+            if e.op != .Col { continue }
+            id = e.v.to_u64()
+        }
+        order.push(exec.SortKey { id: id, ..k.clone() })
+    }
+    let wish = FragmentWish { order: move order, most: most, whole: whole }
+    let .Done(t) = fragment_groups(mut r, below, agg, wish, workers, pool)? else { return .None }
+    let out = table_pipe(t)
+    if aliases.len() > 0 { out.steps.push(.Compute { items: move aliases }) }
+    .Some(move out)
+}
+
+/// The grouping under projections that only name its columns, and those names.
+priv fn named_groups(p: Plan) -> Option<(Plan, AggInfo, Vec<(u64, exec.Ex)>)> {
+    match p {
+        .Aggregate { input, agg } => .Some((input.clone(), agg.clone(), [])),
+        .Project { input, items } => {
+            let (below, agg, inner) = named_groups(input)?
+            .Some((move below, move agg, rank_aliases(items, inner)?))
+        }
+        _ => .None,
+    }
+}
+
+/// About how many values column `id` has if it is a COUNT of rows per group. Groups of k different sizes have at least k * (k - 1) / 2
+/// rows, and there are only so many.
+priv fn counted_values(r: Runner, p: Plan, id: u64) -> Option<f64> {
+    if p is .Project { input, items } { if computed_as(items, id) is .Some(e) { return if e.op == .Col { counted_values(r, input, e.v.to_u64()) } else { .None } } }
+    if p is .Aggregate { input, agg } {
+        for a in agg.aggs {
+            if a.id != id { continue }
+            if a.kind == .Count { return .Some(1.0 + std.f64.sqrt(2.0 * largest_rows(r, input))) }
+            // A sum of counts is a count.
+            return if a.kind == .Sum && a.arg[0].column_list().len() == 1 { counted_values(r, input, a.arg[0].column_list()[0]) } else { .None }
+        }
+    }
+    for q in p.inputs() { if counted_values(r, q, id) is .Some(n) { return .Some(n) } }
+    .None
+}
+
+/// The rows of the largest table below.
+priv fn largest_rows(r: Runner, p: Plan) -> f64 {
+    let most: f64 = 1.0
+    if p is .Scan { table, .. } { most = std.num.max(most, r.stats[table].rows) }
+    for q in p.inputs() { most = std.num.max(most, largest_rows(r, q)) }
+    most
+}

@@ -1,0 +1,395 @@
+/// Recoverable writes to Iceberg folder tables. A table version and a byte
+/// string are the entire commit decision. The exchange journal elects one
+/// such decision before any request to publish that version can leave.
+namespace engine
+
+pub fn durable_statement(s: sql.Statement) -> bool {
+    match s {
+        .Insert { name, query, overwrite, conflict, .. } =>
+            name.len() == 1 && !is_place(name) && !overwrite && conflict.len() == 0 &&
+            query.len() == 1 && is_steady(names_in(query[0])),
+        .CreateTable { make } => make.name.len() == 1 && !is_place(make.name) &&
+            !make.temp && !make.absent && !make.replace && make.options.len() == 0 &&
+            make.query.len() == 1 && is_steady(names_in(make.query[0])),
+        _ => false,
+    }
+}
+
+priv fn durable_writer(j: Job) -> bool {
+    j.limits.distributed is .Some(w) && w.view().distributed_writes && w.view().durable_id.len() > 0
+}
+
+@derive(std.Json)
+priv struct WriteDependency {
+    pub path: str,
+    pub size: u64,
+    pub digest: str,
+    @std.Json(omit_empty: true) pub tag: str = "",
+}
+
+@derive(std.Json)
+priv struct WriteDecision {
+    pub query: str,
+    pub dir: str,
+    pub version: u64,
+    pub base: str,
+    pub rows: u64,
+    pub files: Vec<WriteDependency>,
+    pub metadata: str,
+}
+
+priv fn write_base(o: ledger.Open) -> str fails { Error } {
+    let .Folder { dir, version } = o.home else { fail said("durable writes require an Iceberg folder") }
+    if o.branch.len() > 0 || dir != o.table.location || version == std.u64.MAX { fail said("unsupported durable write target") }
+    if version > 0 && (o.doc.text("table-uuid") ?? "").len() == 0 { fail said("durable append requires a table UUID") }
+    let state = if version == 0 { "create" } else { journal_hash(o.doc.encode()) }
+    "${journal_hash(dir)}/$version/$state"
+}
+
+priv fn durable_write_name(s: sql.Statement) -> Vec<str> fails { Error } {
+    match s {
+        .Insert { name, .. } => name.clone(),
+        .CreateTable { make } => make.name.clone(),
+        _ => fail said("unsupported durable write"),
+    }
+}
+
+/// Run before INSERT opens its input or CREATE tests for name collisions.
+/// A leader lost after its decision needs neither workers nor input files.
+priv fn run_durable_write(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool)
+    -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if !durable_statement(s) || lake.in_turn() || !lake.writes || lake.access.enabled || j.known.len() > 0 ||
+        j.returning.len() > 0 || !(lake.root.starts_with("/") || lake.root.starts_with("s3://")) {
+        fail said("durable writes need --folder and one INSERT SELECT or CREATE TABLE AS SELECT")
+    }
+    let .Some(workers) = j.limits.distributed else { fail said("missing durable write workers") }
+    let w: view WorkerPool = workers.view()
+    if w.on_objects() && !lake.root.starts_with("s3://") {
+        fail said("object-store recovery requires an S3 folder for distributed writes")
+    }
+    let name = durable_write_name(s)?
+    lake.guard(s)?
+    if in_catalog(name, lake) || !stays_inside(name) { fail said("durable writes require a folder table") }
+    let dir = folder_of(name, lake)?
+    let recorded = read_journal(w, "write-decision", pool) catch { e => fail located("", e) }
+    if recorded is .Some(body) {
+        let d = std.json.decode<WriteDecision>(body) catch { _ => fail said("invalid write decision") }
+        if dir != d.dir || (d.version == 0) != (s is .CreateTable { .. }) { fail said("wrong durable write destination") }
+        resume_write(w, d, name, pool)?
+        return counted(j, d.rows, pool)?
+    }
+    // A crash may have installed the reservation but not the decision.
+    // No other holder of this journal can cross that boundary meanwhile.
+    retire_pending(w, dir, .None, pool)?
+    match s {
+        .Insert { columns, by_name, query, alias, .. } => {
+            let o = open_rows(name, mut lake, pool)?
+            if o.table.rules.len() + o.table.triggers.len() + o.table.lookups.len() + o.table.generated.len() > 0 ||
+                o.table.external is .Some(_) || o.table.location != dir { fail said("unsupported durable write target") }
+            let done = fill(j, mut o, name, columns, by_name, query, mut lake, pool, false, alias)?
+            counted(j, done.count, pool)?
+        }
+        .CreateTable { make } => {
+            let n = create_table(j, make, mut lake, pool)? ?? fail said("durable CTAS requires a row count")
+            counted(j, n, pool)?
+        }
+        _ => fail said("unsupported durable write"),
+    }
+}
+
+/// A durable journal must never advance ahead of a local destination.
+priv fn sync_write_path(url: str) needs { std.sys.Fs } fails { Error } {
+    if !objstore.is_local(url) { return }
+    let path = objstore.local_path(url)
+    stable_file(path) catch { e => fail located("", e) }
+    let slash = path.rfind("/") ?? fail said("missing durable write parent")
+    sync_checkpoint(path[0..slash]) catch { e => fail located("", e) }
+}
+
+priv fn sync_write_version(d: WriteDecision) needs { std.sys.Fs } fails { Error } {
+    if !objstore.is_local(d.dir) { return }
+    sync_write_path("${d.dir}/metadata/v${d.version + 1}.metadata.json")?
+    sync_checkpoint(d.dir) catch { e => fail located("", e) }
+    let slash = d.dir.rfind("/") ?? fail said("missing durable table parent")
+    sync_checkpoint(if slash == 0 { "/" } else { d.dir[0..slash].clone() }) catch { e => fail located("", e) }
+}
+
+/// Coordinator-authored metadata and files promoted from a shared mount
+/// use byte digests. Direct writer dependencies carry an S3 validator.
+priv fn write_dependency(path: str, pool: objstore.Pool) -> WriteDependency
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let sizes = pool.sizes([path.clone()]) catch { e => fail said(objstore.error_text(e)) }
+    let size = sizes[0]
+    if size == 0 { fail said("empty durable write dependency") }
+    let h = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < size {
+        check_stopped(pool)?
+        let n = std.num.min(size - at, 1_048_576)
+        let part = pool.read_frozen_ranges([path.clone()], [objstore.Range { off: at, len: n }]) catch { e => fail said(objstore.error_text(e)) }
+        if part[0].len() != n { fail said("truncated durable write dependency") }
+        h.update(part[0])
+        at += n
+    }
+    WriteDependency { path: path.clone(), size: size, digest: std.enc.hex_str(h.finish()) }
+}
+
+priv fn check_write_decision(w: WorkerPool, d: WriteDecision, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let base = read_journal(w, "write-base", pool) catch { e => fail located("", e) }
+    validate_write_decision(w, d, base)?
+}
+
+/// The result collector reads both records at one observed head. A
+/// tombstone cannot be reopened by the publication or recovery path.
+priv fn validate_write_decision(w: WorkerPool, d: WriteDecision, base: Option<str>) fails { Error } {
+    if d.query != w.durable_id || d.version == std.u64.MAX || base != .Some(d.base.clone()) || d.files.len() == 0 {
+        fail said("invalid durable write identity")
+    }
+    let doc = ledger.Doc.parse(std.bytes.of_str(d.metadata)) catch { _ => fail said("invalid durable write metadata") }
+    let snaps = ledger.snaps_in(doc) catch { _ => fail said("invalid durable write snapshots") }
+    for snap in snaps {
+        if doc.long("current-snapshot-id") == .Some(snap.id) &&
+            snap.summary.text("iceblood.exchange-id") == .Some(d.query.clone()) &&
+            snap.summary.text("iceblood.exchange-rows") == .Some("${d.rows}") { return }
+    }
+    fail said("durable write snapshot identity mismatch")
+}
+
+priv fn unknown_write(d: WriteDecision) -> Error {
+    .Ledger { error: .Unsure { name: [objstore.shown_url(d.dir)] } }
+}
+
+/// Folder writers must arbitrate on one key. An alternate spelling of
+/// the target version cannot be excluded by the plain file's create-only PUT.
+priv fn write_version_bytes(d: WriteDecision, n: u64, pool: objstore.Pool) -> Option<Vec<u8>>
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let root = "${d.dir}/metadata/v$n"
+    let got = pool.read_each(["$root.metadata.json", "$root.gz.metadata.json", "$root.metadata.json.gz"]) catch { _ => fail unknown_write(d) }
+    let found: Option<Vec<u8>> = .None
+    let first = true
+    for item in move got {
+        match move item {
+            .Ok(bytes) => {
+                if found is .Some(_) || (!first && n != d.version) { fail unknown_write(d) }
+                found = .Some(move bytes)
+            }
+            .Err(e) => if !objstore.is_absent(e) { fail unknown_write(d) },
+        }
+        first = false
+    }
+    move found
+}
+
+/// A later commit may have retired the predecessor. If the file still
+/// exists, it must be the agreed base, even when the name was reused.
+priv fn write_base_present(d: WriteDecision, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let .Some(bytes) = write_version_bytes(d, d.version, pool)? else { return false }
+    let plain = iceberg.plain_metadata(bytes) catch { _ => fail unknown_write(d) }
+    let before = ledger.Doc.parse(plain) catch { _ => fail unknown_write(d) }
+    if "${journal_hash(d.dir)}/${d.version}/${journal_hash(before.encode())}" != d.base { fail unknown_write(d) }
+    true
+}
+
+/// A folder append can be withdrawn after its PUT if DROP removed the
+/// predecessor. Require that exact base or a later head of the same table
+/// which has already advanced past the decision.
+priv fn version_state(d: WriteDecision, pool: objstore.Pool) -> FolderVersion
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let .Some(bytes) = write_version_bytes(d, d.version + 1, pool)? else { return .Missing }
+    let doc = ledger.Doc.parse(std.bytes.of_str(d.metadata)) catch { _ => fail unknown_write(d) }
+    let uuid = doc.text("table-uuid") ?? fail unknown_write(d)
+    let head = ledger.open_folder([], d.dir, pool) catch { _ => fail unknown_write(d) }
+    let .Folder { version, .. } = head.home else { fail unknown_write(d) }
+    if uuid.len() == 0 || head.doc.text("table-uuid") != .Some(uuid.clone()) ||
+        head.table.location != d.dir || version <= d.version { fail unknown_write(d) }
+    if d.version > 0 && !write_base_present(d, pool)? && version == d.version + 1 { fail unknown_write(d) }
+    if bytes != std.bytes.of_str(d.metadata) {
+        let other = ledger.Doc.parse(bytes) catch { _ => fail unknown_write(d) }
+        if other.text("table-uuid") != .Some(uuid.clone()) { fail unknown_write(d) }
+        if objstore.is_local(d.dir) { sync_write_version(d)? }
+        return .Rival
+    }
+    sync_write_version(d)?
+    // A lost PUT receipt may leave the reservation for the successor.
+    if d.version == 0 { retire_create(d.dir, d.query, pool) ?? () }
+    .Ours
+}
+
+@derive(Copy, Eq)
+priv enum FolderVersion { Missing, Ours, Rival }
+
+priv fn version_present(d: WriteDecision, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    version_result(version_state(d, pool)?)?
+}
+
+priv fn version_result(state: FolderVersion) -> bool fails { Error } {
+    if state == .Rival { fail said("another writer committed the durable write version") }
+    state == .Ours
+}
+
+/// CTAS has no predecessor. DROP clears this query's reservation with
+/// the table directory. After the decision, a successor may only check it.
+priv fn reservation_path(dir: str, query: str) -> str {
+    "$dir/metadata/.iceblood-create/$query"
+}
+
+priv fn create_reservation(d: WriteDecision) -> str { reservation_path(d.dir, d.query) }
+
+priv fn retire_create(dir: str, query: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !partition_id(query) { fail said("invalid durable create ID") }
+    let path = reservation_path(dir, query)
+    if !objstore.is_local(dir) {
+        pool.retire_cleanup_marker(path, query) catch { e => fail said(objstore.error_text(e)) }
+        return
+    }
+    let id = std.sys.Fs.read_regular_bounded_nofollow(path, 32) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail said("cannot verify durable create reservation: $e"),
+    }
+    if id.view_of().to_vec() != std.bytes.of_str(query) { fail said("wrong durable create reservation") }
+    pool.remove_all([path]) catch { e => fail said(objstore.error_text(e)) }
+    sync_checkpoint("$dir/metadata/.iceblood-create") catch { e => fail located("", e) }
+}
+
+priv fn reserve_create(d: WriteDecision, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    // A stale hint cannot distinguish a dropped table from an interrupted
+    // create. Refuse it before journaling a decision we cannot recover.
+    let hints = pool.read_each(["${d.dir}/metadata/version-hint.text"]) catch { _ => fail unknown_write(d) }
+    let .Err(missing) = hints[0] else { fail said("durable create requires a directory without a version hint") }
+    if !objstore.is_absent(missing) { fail unknown_write(d) }
+    if !partition_id(d.query) { fail said("invalid durable create ID") }
+    let path = create_reservation(d)
+    let made = pool.put_new(path, std.bytes.of_str(d.query)) catch { e => fail said(objstore.error_text(e)) }
+    if !made { check_create_reservation(d, pool)? }
+    sync_write_path(path)?
+    if objstore.is_local(d.dir) {
+        sync_checkpoint("${d.dir}/metadata") catch { e => fail located("", e) }
+    }
+}
+
+priv fn check_create_reservation(d: WriteDecision, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let got = pool.read_each([create_reservation(d), "${d.dir}/metadata/version-hint.text"]) catch { _ => fail unknown_write(d) }
+    let .Ok(id) = got[0] else { fail unknown_write(d) }
+    let .Err(e) = got[1] else { fail unknown_write(d) }
+    if id != std.bytes.of_str(d.query) || !objstore.is_absent(e) { fail unknown_write(d) }
+}
+
+priv fn resume_write(w: WorkerPool, d: WriteDecision, name: Vec<str>, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    check_write_decision(w, d, pool)?
+    if completed_write(w, d, pool)? { return }
+    if !objstore.is_local(d.dir) {
+        let owner = object_write_owner(d, journal_hash(std.json.encode(d)))
+        let tag = ledger.object_write_slot(d.dir, owner, pool) catch { e => fail ledger_error(e) }
+        ensure_leader(w, pool) catch { e => fail located("", e) }
+        ledger.hold_object_write(d.dir, owner, tag, pool) catch { e => fail ledger_error(e) }
+        // DROP and recreation can reuse a cached version number.
+        pool.forget_meta(d.dir)
+    }
+    let held = Vec.new_linear<std.os.Fd>()
+    defer release_write_locks(move held)
+    ledger.protect_folder(d.dir, mut held) catch { _ => fail unknown_write(d) }
+    if resolved_write(w, d, pool)? { return }
+    let o: ledger.Open = if d.version == 0 {
+        // A removed v1 is not evidence that CREATE can be tried again.
+        match try ledger.open_folder(name, d.dir, pool) {
+            .Err(.NoTable { .. }) => check_create_reservation(d, pool)?,
+            .Err(_) => fail unknown_write(d),
+            .Ok(_) => {
+                if resolved_write(w, d, pool)? { return }
+                fail unknown_write(d)
+            }
+        }
+        ledger.pending_folder(name, d.dir, d.metadata) catch { e => fail ledger_error(e) }
+    } else {
+        ledger.open_folder(name, d.dir, pool) catch { _ => fail unknown_write(d) }
+    }
+    if write_base(o)? != d.base {
+        if resolved_write(w, d, pool)? { return }
+        fail unknown_write(d)
+    }
+    if objstore.is_local(d.dir) { reserve_pending(w, d, std.json.encode(d), pool)? }
+    for f in d.files {
+        if f.tag.len() > 0 { continue }
+        let seen = write_dependency(f.path, pool)?
+        if seen.size != f.size || seen.digest != f.digest { fail said("durable write dependency changed") }
+    }
+    apply_write(w, d, mut o, pool)?
+}
+
+priv fn apply_write(w: WorkerPool, d: WriteDecision, mut o: ledger.Open, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if resolved_write(w, d, pool)? { return }
+    if d.version == 0 {
+        check_create_reservation(d, pool)?
+    } else if !write_base_present(d, pool)? { fail unknown_write(d) }
+    // A worker or a previous coordinator may have disappeared. HEAD the
+    // immutable data again immediately before the conditional publication.
+    verify_direct_files(d, pool)?
+    // Past this check an in-flight PUT can still arrive after takeover.
+    // All leaders have selected exactly the same conditional PUT bytes.
+    ensure_leader(w, pool) catch { e => fail located("", e) }
+    if !objstore.is_local(d.dir) {
+        let owner = object_write_owner(d, journal_hash(std.json.encode(d)))
+        ledger.arm_object_write(d.dir, owner, w.generation, pool) catch { e => fail ledger_error(e) }
+        ensure_leader(w, pool) catch { e => fail located("", e) }
+    }
+    let attempt = try ledger.publish_append(mut o, d.metadata, pool)
+    if !resolved_write(w, d, pool)? {
+        if attempt is .Err(e) { fail ledger_error(e) }
+        fail unknown_write(d)
+    }
+}
+
+priv fn decide_write(w: WorkerPool, mut o: ledger.Open, work: ledger.Work, rows: u64, move files: Vec<WriteDependency>, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let .Folder { dir, version } = o.home.clone() else { fail said("unsupported durable target") }
+    let (metadata, used) = ledger.prepare_append(o, work, pool) catch { e => fail ledger_error(e) }
+    for url in used { files.push(write_dependency(url, pool)?) }
+    for f in files { sync_write_path(f.path)? }
+    let d = WriteDecision { query: w.durable_id.clone(), dir: move dir, version: version, base: write_base(o)?,
+        rows: rows, files: move files, metadata: move metadata }
+    check_write_decision(w, d, pool)?
+    verify_direct_files(d, pool)?
+    let body = std.json.encode(d)
+    let installed: Result<(), Error> = try {
+        reserve_pending(w, d, body, pool)?
+        if d.version == 0 {
+            // Persist the target before the marker PUT so a tombstone can
+            // retire this query's marker even when the decision loses its CAS.
+            if w.on_objects() {
+                bind_journal(w, JournalEntry { name: "create-target", attempt: w.generation.clone() }, d.dir, pool) catch { e => fail located("", e) }
+            }
+            reserve_create(d, pool)?
+        }
+        bind_journal(w, JournalEntry { name: "write-decision", attempt: w.generation.clone() }, body, pool) catch { e => fail located("", e) }
+    }
+    if move installed is .Err(e) {
+        forget_undecided(w, d.dir, pool)?
+        fail e
+    }
+    if !objstore.is_local(d.dir) {
+        // Maintenance may have won before the decision was durable. Reopen
+        // and verify the base and every dependency under the S3 claim.
+        resume_write(w, d, o.name, pool)?
+    } else { apply_write(w, d, mut o, pool)? }
+}

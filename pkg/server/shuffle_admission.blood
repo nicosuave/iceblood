@@ -1,0 +1,167 @@
+/// Receiver grants are local to a worker. The coordinator asks for every
+/// grant before dispatch and releases them all on a single "wait". Never
+/// wait on a worker thread or hold the line lock while taking the registry.
+namespace server
+
+/// execute_receiver uses half the turn's memory and requires at least 16 MiB.
+priv const READER_MIN: u64 = 33_554_432
+priv const READER_HOLD_NS: u64 = 60_000_000_000
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ReaderPhase {
+    Idle
+    /// The head ticket has a turn, but its coordinator has not retried.
+    Offered
+    Held
+    Running
+    Draining
+    Done
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ReaderGrant {
+    priv phase: ReaderPhase = .Idle,
+    priv booked: bool = false,
+    priv memory: u64 = 0,
+    priv until: u64 = 0,
+}
+
+@derive(Eq, Hash, Show)
+priv struct ReaderTicket {
+    priv id: str,
+    priv ticket: u64,
+    priv book: bool,
+    priv until: u64,
+}
+
+/// Retry in arrival order. A coordinator falling back to sealed runs removes
+/// its ticket with release, even on a peer that never granted its request.
+priv fn reserve_receiver(s: Site, mut q: Registry, id: str, now: u64) -> bool {
+    let .Some(lease) = q.shuffles.lookup(id) else { return false }
+    if lease.closing || s.cfg.queries < 2 || s.cfg.memory < READER_MIN { return false }
+    q.shuffles.insert(id.clone(), ShuffleLease { touched: std.num.max(lease.touched, now), ..lease })
+    if q.receiver == id { return true }
+    let until = std.u64.saturating_add(now, READER_HOLD_NS)
+    let deadline = std.u64.saturating_add(now, std.num.min(READER_HOLD_NS, s.cfg.wait_ns))
+    let ok = false
+    s.move_line { mut l => {
+        clear_reader_tickets(mut l, "", now)
+        let first = l.readers.len() == 0 || l.readers[0].id == id
+        if first && q.receiver.len() == 0 && q.inbox.sending == 0 {
+            if l.reader.phase == .Offered {
+                l.reader.phase = .Held
+                l.reader.until = until
+                ok = true
+            } else { ok = prepare_reader(mut l, s.fronts(), until) }
+        }
+        if ok {
+            if l.readers.len() > 0 { let _ = l.readers.try_remove(0) }
+        } else if deadline > now && l.readers.len() < std.num.min(MAX_ENTRIES, s.cfg.max_waiting) &&
+            !l.readers.any(|t: ReaderTicket| -> bool { t.id == id }) {
+            l.next += 1
+            l.readers.push(ReaderTicket { id: id.clone(), ticket: l.next, book: s.fronts(), until: deadline })
+        }
+    } }
+    if ok { q.receiver = id.clone() }
+    ok
+}
+
+/// The sweep and new admissions expire idle grants. A running engine
+/// returns its own turn. An in-process receiver has no booked turn.
+priv fn expire_receiver(s: Site, now: u64) {
+    s.queries.with(|mut q: Registry| {
+        s.move_line { mut l => clear_reader_tickets(mut l, "", now) }
+        if q.receiver.len() == 0 { return }
+        let stale = s.line.with(|mut l: Line| -> bool {
+            if !l.reader.booked && l.reader.phase == .Held && q.shuffles.lookup(q.receiver) is .Some(a) && a.active > 0 { return false }
+            (l.reader.phase == .Held || l.reader.phase == .Done) && now >= l.reader.until
+        })
+        if stale {
+            let id = q.receiver.clone()
+            release_receiver(s, mut q, id)
+        }
+    })
+}
+
+/// Check the actual RECEIVE query before giving it the turn held at reserve.
+/// The engine still validates its complete plan, peers and writer identities.
+priv fn activate_receiver(s: Site, r: Request, body: [u8], now: u64, who: u64) -> Share fails { Fault } {
+    let own = r.caller is .Some(ctx) && ctx.principal.auth_method is .StaticToken
+    if !own || s.cfg.shuffle_peers.len() == 0 || !engine.partition_id(r.query_id) { fail invalid_shuffle() }
+    let cur = std.json.Cursor.new(body)
+    let id = cur.str_or("query", "") catch { _ => fail invalid_shuffle() }
+    let owner = cur.u64_or("owner", std.u64.MAX) catch { _ => fail invalid_shuffle() }
+    let buffered = cur.bool_or("buffered", false) catch { _ => fail invalid_shuffle() }
+    if !engine.partition_id(id) || owner >= s.cfg.shuffle_peers.len() { fail invalid_shuffle() }
+    let got = s.queries.with(|mut q: Registry| -> Option<Share> {
+        if q.receiver != id || !shuffle_open(q, id) || q.is_cancelled(r.query_id) ||
+            (if buffered { q.inbox.owner != "$owner" } else { q.inbox.owner.len() > 0 }) { return .None }
+        s.line.with(|mut l: Line| -> Option<Share> { take_reader(mut l, now, who) })
+    })
+    got ?? fail invalid_shuffle()
+}
+
+/// Called with the registry lock. Count only successful reservations and
+/// leave room for one maximum incoming block even with a full inbox.
+priv fn book_inbox(s: Site, bytes: u64) -> bool {
+    if bytes == 0 || bytes > 64 * 1_048_576 { return false }
+    // The cache lender can occupy all but 1/16 of the query pool. Keep
+    // the inbox within the permanently unloaned part even between samples.
+    if s.cfg.divided > 0 && s.cfg.lent_most > 0 {
+        let loan = std.num.min(s.cfg.lent_most, s.cfg.divided - s.cfg.divided / 16)
+        if bytes > s.cfg.divided - loan { return false }
+    }
+    let before = s.bodies.load(.Acquire)
+    loop {
+        if before > BODIES - MAX_BODY - bytes { return false }
+        let (seen, won) = s.bodies.compare_exchange(before, before + bytes, .AcqRel, .Acquire)
+        if won { break }
+        before = seen
+    }
+    if s.cfg.divided == 0 || s.line.with(|mut l: Line| -> bool { hold_inbox(mut l, bytes, s.cfg.queries) }) { return true }
+    let _ = s.bodies.fetch_sub(bytes, .AcqRel)
+    false
+}
+
+priv fn engine_pool(s: Site, total: u64) -> u64 {
+    if total == 0 || s.cfg.shuffle_peers.len() == 0 { return total }
+    std.u64.saturating_sub(total, s.line.with(|mut l: Line| -> u64 { l.inbox }))
+}
+
+priv fn offer_inbox(s: Site, mut q: Registry, id: str, owner: str, bytes: u64) -> bool fails { Fault } {
+    if q.receiver != id { fail invalid_shuffle() }
+    if q.inbox.owner.len() > 0 {
+        if q.inbox.owner == owner && q.inbox.capacity == bytes { return true }
+        fail invalid_shuffle()
+    }
+    if s.line.with(|mut l: Line| -> bool { l.reader.phase == .Running || l.reader.phase == .Done }) { fail invalid_shuffle() }
+    if !book_inbox(s, bytes) { return false }
+    q.inbox = Inbox { owner: owner.clone(), room: bytes, capacity: bytes }
+    true
+}
+
+/// Close can race a pull's socket write. Only the last send may return the
+/// grant in that case. No new receiver may start until then.
+priv fn refund_inbox(s: Site, mut q: Registry) -> bool {
+    if q.inbox.sending > 0 { return false }
+    let bytes = q.inbox.capacity
+    q.inbox = Inbox {}
+    if bytes > 0 { let _ = s.bodies.fetch_sub(bytes, .AcqRel) }
+    bytes > 0 && s.cfg.divided > 0
+}
+
+priv fn release_receiver(s: Site, mut q: Registry, id: str) {
+    let owns = q.receiver == id
+    let refund = owns && refund_inbox(s, mut q)
+    s.move_line { mut l => {
+        clear_reader_tickets(mut l, id, 0)
+        if owns { release_reader(mut l, refund) }
+    } }
+    if owns { q.receiver = "" }
+}
+
+priv fn sent_payload(s: Site, mut q: Registry, bytes: u64) {
+    q.inbox.sending -= bytes
+    q.inbox.room += bytes
+    if q.receiver.len() == 0 && refund_inbox(s, mut q) { s.move_line { mut l => free_inbox(mut l) } }
+}

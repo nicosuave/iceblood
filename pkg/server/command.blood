@@ -34,6 +34,10 @@ priv const USAGE: str = "usage: iceblood serve [options]
   --oauth-audience X another name of this server in those tokens, beside the public address of /mcp
   --auth-config FILE who may sign in and what they may do: identity providers, API keys, users with passwords (or ICEBLOOD_AUTH_CONFIG)
   --allow-paths      let queries name any path or URL that the server can read, not only its tables
+  --shuffle-peers URLS  experimental, for workers (docs/distributed.md): ordered, comma-separated shuffle workers (requires --exchange-root and ICEBLOOD_TOKEN)
+  --recovery-store URL  experimental: accept S3 exchange tasks only under this s3://bucket/prefix
+  --write-root URL   experimental: permit direct Parquet uploads under this S3 warehouse (requires --recovery-store and ICEBLOOD_TOKEN)
+  --exchange-root DIR  experimental: write distributed query partitions under this trusted absolute directory (requires --allow-paths)
   --allow-writes     let statements make and change tables, not only read them
   --transactions N   transactions that may be open at once, each in a process of its own (default 4). Without --allow-writes only
                      PostgreSQL clients have any, which read
@@ -172,6 +176,10 @@ priv struct ServeOptions {
     @cli.Command(hidden: true) pub enforce_access: bool,
     @cli.Command(hidden: true) pub as_child: bool,
     @cli.Command(last_wins: true) pub temp: Option<str>,
+    @cli.Command(delimiter: ",") pub shuffle_peers: Vec<str>,
+    @cli.Command(last_wins: true) pub exchange_root: Option<str>,
+    @cli.Command(last_wins: true) pub recovery_store: str = "",
+    @cli.Command(last_wins: true) pub write_root: str = "",
     @cli.Command(last_wins: true, hidden: true) pub keep_disk: Option<str>,
     @cli.Command(last_wins: true) pub cert: Option<str>,
     @cli.Command(last_wins: true) pub key: Option<str>,
@@ -183,17 +191,48 @@ priv fn serve_options(xs: Vec<str>, stdio: bool) -> ServeOptions fails { cli.Usa
         for (flag, found) in [
             ("--listen", o.listen is .Some(_)), ("--pg-listen", o.pg_listen is .Some(_)), ("--flight-listen", o.flight_listen is .Some(_)), ("--cert", o.cert is .Some(_)), ("--key", o.key is .Some(_)),
             ("--oauth-issuer", o.oauth_issuer is .Some(_)), ("--public-url", o.public_url is .Some(_)), ("--oauth-audience", o.oauth_audience.len() > 0),
-            ("--auth-config", o.auth_config is .Some(_)),
+            ("--auth-config", o.auth_config is .Some(_)), ("--exchange-root", o.exchange_root is .Some(_)),
+            ("--write-root", o.write_root.len() > 0),
         ] {
             if found { fail cli.refuse("$flag is for iceblood serve: iceblood mcp doesn't listen") }
         }
         // A single client seldom asks for more at once.
         if o.queries is .None { o.queries = .Some("4") }
     }
+    if o.recovery_store.len() > 0 && (!engine.recovery_prefix(o.recovery_store) || !o.allow_paths) {
+        fail cli.refuse("--recovery-store requires s3://bucket/prefix and --allow-paths")
+    }
+    if o.write_root.len() > 0 && (!engine.recovery_prefix(o.write_root) || o.recovery_store.len() == 0 ||
+        o.write_root == o.recovery_store || o.write_root.starts_with("${o.recovery_store}/") ||
+        o.recovery_store.starts_with("${o.write_root}/")) {
+        fail cli.refuse("--write-root requires s3://bucket/warehouse and a separate --recovery-store prefix")
+    }
+    if o.shuffle_peers.len() > 0 && o.exchange_root is .None { fail cli.refuse("--shuffle-peers requires --exchange-root") }
+    if o.exchange_root is .Some(_) && !o.allow_paths { fail cli.refuse("--exchange-root requires --allow-paths") }
     move o
 }
 
-priv fn configure(o: ServeOptions, token: str, engine: bool = false) -> Args needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Machine } fails { BadArg } {
+/// Check each component without following links. A sticky parent such as /tmp protects entries owned by the worker.
+priv fn trusted_exchange_root(dir: str) -> bool needs { std.os.Libc } {
+    if dir.len() < 2 || !dir.starts_with("/") || dir.contains("\\") || dir.contains("\0") || objstore.has_pattern(dir) { return false }
+    let .Some(uid) = std.os.current_euid() else { return false }
+    let path: str = ""
+    let tail: str = dir[1..dir.len()].clone()
+    for part in tail.split("/") {
+        if part is "" | "." | ".." { return false }
+        path = "$path/$part"
+        let .Ok(st) = try std.os.lstat(path) else { return false }
+        let mode: u16 = std.sys.stat_mode(st)
+        let owner: u32 = std.sys.stat_uid(st)
+        if mode & 0o170000 != 0o040000 { return false }
+        // Only the worker may write here. Its per-query directories hold the private data.
+        if path == dir { return owner == uid && mode & 0o700 == 0o700 && mode & 0o022 == 0 }
+        if owner != uid && owner != 0 || mode & 0o022 != 0 && mode & 0o1000 == 0 { return false }
+    }
+    false
+}
+
+priv fn configure(o: ServeOptions, token: str, as_engine: bool = false) -> Args needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, objstore.Machine } fails { BadArg } {
     let a = Args {
         cfg: Config { token: token.clone(), temp: o.temp.clone() ?? std.sys.temp_dir(), shared: o.shared_cache.clone(), disk: o.disk_cache.clone(), audiences: o.oauth_audience.clone() },
         start: engine.Start { folder: o.folder.clone(), init: o.init.clone(), space: o.space.clone(), bare: o.no_init },
@@ -202,6 +241,24 @@ priv fn configure(o: ServeOptions, token: str, engine: bool = false) -> Args nee
     if o.listen is .Some(v) { a.cfg.address = v.clone() }
     if o.pg_listen is .Some(v) { a.cfg.pg_address = v.clone() }
     if o.flight_listen is .Some(v) { a.cfg.flight_address = v.clone() }
+    a.cfg.recovery_store = o.recovery_store.clone()
+    if o.write_root.len() > 0 && token.len() == 0 { fail BadArg { msg: "--write-root requires ICEBLOOD_TOKEN" } }
+    a.cfg.write_root = o.write_root.clone()
+    if o.exchange_root is .Some(dir) {
+        if !trusted_exchange_root(dir) { fail BadArg { msg: "--exchange-root needs a trusted absolute directory owned and writable only by the worker, without symbolic links" } }
+        a.cfg.exchange_root = .Some(dir.clone())
+    }
+    if o.shuffle_peers.len() > 0 {
+        if token.len() == 0 || engine.WorkerPool.new(o.shuffle_peers, token) is .None {
+            fail BadArg { msg: "--shuffle-peers requires ICEBLOOD_TOKEN and 2 to 32 distinct HTTPS servers or HTTP servers on 127.0.0.1" }
+        }
+        a.cfg.shuffle_peers = o.shuffle_peers.clone()
+        // The engine's own token is for the private connection from its front.
+        if as_engine {
+            a.cfg.shuffle_token = std.sys.Env.var("ICEBLOOD_TOKEN") ?? ""
+            if a.cfg.shuffle_token.len() == 0 { fail BadArg { msg: "--shuffle-peers requires ICEBLOOD_TOKEN" } }
+        }
+    }
     let workers: Option<u64> = if o.workers is .Some(v) { .Some(number("--workers", v, 256)?) } else { .None }
     let queries: Option<u64> = if o.queries is .Some(v) { .Some(number("--queries", v, 32)?) } else { .None }
     let trials: Option<u64> = if o.trials is .Some(v) { .Some(if v == "0" { 0 } else { number("--trials", v, 32)? }) } else { .None }
@@ -234,7 +291,7 @@ priv fn configure(o: ServeOptions, token: str, engine: bool = false) -> Args nee
     }
     a.cfg.requires_caller = o.requires_caller
     // An engine has no use for it. The secrets in it stay in one process.
-    let who: str = if engine { "" } else { o.auth_config.clone() ?? std.sys.Env.var("ICEBLOOD_AUTH_CONFIG") ?? "" }
+    let who: str = if as_engine { "" } else { o.auth_config.clone() ?? std.sys.Env.var("ICEBLOOD_AUTH_CONFIG") ?? "" }
     if who.len() > 0 {
         let raw: Vec<u8> = std.sys.Fs.read(who) catch { _ => fail BadArg { msg: "can't read $who" } }
         a.cfg.auth = auth.parse_config(raw) catch { auth.ConfigError { what } => fail BadArg { msg: "$who: $what" } }
@@ -414,6 +471,7 @@ priv fn parse_child_error(line: str) -> Option<str> {
 
 priv fn check_child_options(o: ServeOptions) needs { std.sys.Env } fails { BadArg } {
     for (flag, found) in [
+        ("--shuffle-peers", o.shuffle_peers.len() > 0),
         ("--listen", o.listen is .Some(_)), ("--pg-listen", o.pg_listen is .Some(_)), ("--flight-listen", o.flight_listen is .Some(_)),
         ("--cert", o.cert is .Some(_)), ("--key", o.key is .Some(_)), ("--auth-config", o.auth_config is .Some(_)),
         ("--oauth-issuer", o.oauth_issuer is .Some(_)), ("--public-url", o.public_url is .Some(_)), ("--oauth-audience", o.oauth_audience.len() > 0),

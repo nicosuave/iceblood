@@ -1,0 +1,133 @@
+namespace engine
+
+test "a local decision survives its writer, rejects a foreign journal and releases maintenance only after reconciliation" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let none: Vec<catalog.Catalog> = []
+        for conflict in [false, true] {
+            let dir = "$root/t-$conflict"
+            let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: "$root/journal-$conflict",
+                durable_id: "00112233445566778899aabbccddeeff", generation: "ffeeddccbbaa99887766554433221100" }
+            std.sys.Fs.make_dir_all(w.checkpoint_root())?
+            let lock = w.claim_query()?
+            defer std.sys.Fs.close_quiet(move lock)
+            let table = ledger.new_folder(ledger.NewTable { name: ["t"],
+                columns: [ledger.NewColumn { name: "a", typ: ledger.Shape.One { name: "long" } }] }, dir)?
+            ledger.create_empty(mut table, pool)?
+            let work = ledger.Work { operation: "append", pinned: true,
+                notes: [("iceblood.exchange-id", w.durable_id.clone()), ("iceblood.exchange-rows", "0")] }
+            let (metadata, files) = ledger.prepare_append(table, work, pool)?
+            let d = WriteDecision { query: w.durable_id.clone(), dir: dir.clone(), version: 1, base: write_base(table)?,
+                rows: 0, files: [write_dependency(path, pool)? for path in files], metadata: metadata.clone() }
+            let body = std.json.encode(d)
+            bind_record(w.checkpoint_root(), JournalEntry { name: "write-base", attempt: w.generation.clone() }, d.base)?
+            let marker = ledger.pending_write_path(dir, d.query)
+            reserve_pending(w, d, body, pool)?
+            // A pre-decision crash can be recovered without the previous attempt.
+            forget_undecided(w, dir, pool)?
+            assert !std.sys.Fs.exists(marker)?
+            reserve_pending(w, d, body, pool)?
+            bind_record(w.checkpoint_root(), JournalEntry { name: "write-decision", attempt: w.generation.clone() }, body)?
+            forget_undecided(w, dir, pool)?
+            let other = w.clone()
+            other.exchange_dir = "$root/other-$conflict"
+            std.sys.Fs.make_dir_all(other.checkpoint_root())?
+            assert (try reserve_pending(other, d, body, pool)).is_err()
+            assert (try retire_pending(other, dir, .None, pool)).is_err()
+            let hunt = ledger.OrphanHunt { older_than: std.i64.MAX }
+            assert (try ledger.remove_orphans(table, hunt, mut none, pool)) is .Err(.Wrong { .. })
+            assert std.sys.Fs.exists(marker)? && std.sys.Fs.exists(files[0])?
+            w.generation = "11223344556677889900aabbccddeeff"
+            if conflict {
+                ledger.commit_work(mut table, ledger.Work { operation: "append" }, mut none, pool)?
+                assert (try resume_write(w, d, ["t"], pool)) is .Err(.Query { what: "another writer committed the durable write version", .. })
+                assert ledger.remove_orphans(table, hunt, mut none, pool)?.contains(files[0])
+            } else {
+                let keep = std.sys.Fs.read(files[0])?
+                std.sys.Fs.remove(files[0])?
+                assert (try resume_write(w, d, ["t"], pool)).is_err()
+                assert std.sys.Fs.exists(marker)? && !std.sys.Fs.exists("$dir/metadata/v2.metadata.json")?
+                std.sys.Fs.write(files[0], keep)?
+                resume_write(w, d, ["t"], pool)?
+                assert std.sys.Fs.read_text("$dir/metadata/v2.metadata.json")? == metadata
+                assert ledger.remove_orphans(table, hunt, mut none, pool)?.len() == 0
+            }
+            assert !std.sys.Fs.exists(marker)?
+            assert ledger.drop_folder(table, pool)?
+            // A reconciled decision cannot recreate a dropped table.
+            assert (try resume_write(w, d, ["t"], pool)).is_err() == conflict
+            assert !std.sys.Fs.exists(dir)?
+        }
+    }
+}
+
+test "a durable writer protects its input until dispatch ends and refuses an already expired snapshot" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let none: Vec<catalog.Catalog> = []
+        let schema = ledger.NewTable { name: ["t"], columns: [ledger.NewColumn { name: "a", typ: ledger.Shape.One { name: "long" } }] }
+        let source = ledger.new_folder(schema, "$root/source")?
+        let dest = ledger.new_folder(schema, "$root/dest")?
+        ledger.create_empty(mut source, pool)?
+        ledger.commit_work(mut source, ledger.Work { operation: "append" }, mut none, pool)?
+        let inputs: Vec<TableInfo> = [TableInfo { path: [source.url.clone()], table: source.table.clone() }]
+        let expiry = ledger.Expiry { ids: [source.snaps()?[0].id] }
+        ledger.commit_work(mut source, ledger.Work { operation: "append" }, mut none, pool)?
+        {
+            let held = Vec.new_linear<std.os.Fd>()
+            defer release_write_locks(move held)
+            hold_write_folders(dest, inputs, pool, mut held)?
+            assert (try ledger.expire(mut source, expiry, 0, mut none, pool)) is .Err(.Wrong { .. })
+            assert (try ledger.drop_folder(source, pool)) is .Err(.Wrong { .. })
+        }
+        assert ledger.expire(mut source, expiry, 0, mut none, pool)?.snapshots == 1
+        let held = Vec.new_linear<std.os.Fd>()
+        defer release_write_locks(move held)
+        assert (try hold_write_folders(dest, inputs, pool, mut held)).is_err()
+    }
+}
+
+test "a durable local create records the catalog outcome before releasing both reservations" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let dir = "$root/new"
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: root.clone(),
+            durable_id: "00112233445566778899aabbccddeeff", generation: "ffeeddccbbaa99887766554433221100" }
+        let lock = w.claim_query()?
+        defer std.sys.Fs.close_quiet(move lock)
+        let table = ledger.new_folder(ledger.NewTable { name: ["new"],
+            columns: [ledger.NewColumn { name: "a", typ: ledger.Shape.One { name: "long" } }] }, dir)?
+        let work = ledger.Work { operation: "append", pinned: true,
+            notes: [("iceblood.exchange-id", w.durable_id.clone()), ("iceblood.exchange-rows", "0")] }
+        {
+            let held = Vec.new_linear<std.os.Fd>()
+            defer release_write_locks(move held)
+            hold_write_folders(table, [], pool, mut held)?
+            bind_record(w.checkpoint_root(), JournalEntry { name: "write-base", attempt: w.generation.clone() }, write_base(table)?)?
+            decide_write(w, mut table, work, 0, [], pool)?
+        }
+        let body = load_record(w.checkpoint_root(), "write-decision")? ?? ""
+        let d = std.json.decode<WriteDecision>(body)?
+        assert load_record(w.checkpoint_root(), "write-outcome")? == .Some("committed/${journal_hash(body)}")
+        assert !std.sys.Fs.exists(create_reservation(d))? && !std.sys.Fs.exists(ledger.pending_write_path(dir, d.query))?
+        assert std.sys.Fs.read_text("$dir/metadata/v1.metadata.json")? == d.metadata
+        assert ledger.drop_folder(table, pool)?
+        resume_write(w, d, ["new"], pool)?
+        assert !std.sys.Fs.exists(dir)?
+    }
+}

@@ -1,0 +1,265 @@
+/// Render only the part of a bound pipeline that each worker can run independently.
+/// The SQL endpoint binds it against the same immutable Iceberg metadata file. All literals and names
+/// come from the bound scan and assigned entries. No part of the client's SQL is spliced in.
+namespace engine
+
+/// An extra row distinguishes an oversized partial from one of exactly the allowed size.
+priv const PARTIAL_GROUPS: u64 = 65_536
+
+/// For exact DISTINCT send the tuple of keys and arguments, then deduplicate again
+/// in the original aggregate. Counts from different workers would count shared values twice.
+priv fn distinct_inputs(end: exec.Finish) -> Option<Vec<u64>> {
+    let .Aggregate { keys, aggs, sets, grouping } = end else { return .None }
+    if sets.len() > 0 || grouping.len() > 0 { return .None }
+    let ids: Vec<u64> = keys.clone()
+    for a in aggs {
+        if !a.distinct || a.arg.len() != 1 || a.filter.len() != 0 || a.second is .Some(_) || a.rest.len() != 0 { return .None }
+        if !(a.kind is .Count | .Sum | .Min | .Max | .Avg) || a.arg[0].op != .Col || a.arg[0].typ != .Int { return .None }
+        let id: u64 = a.arg[0].v.to_u64()
+        if !ids.contains(id) { ids.push(id) }
+    }
+    if ids.len() == 0 { return .None }
+    .Some(move ids)
+}
+
+/// Keep the hidden sort columns too. Each worker starts at zero and sends through OFFSET + LIMIT.
+priv fn partial_top(end: exec.Finish, names: Map<u64, str>, from: str, spill: bool = false) -> Option<(str, Vec<u64>, Vec<exec.Type>)> {
+    let .Top { ids, keys, limit, offset } = end else { return .None }
+    let most: u64 = std.u64.saturating_add(limit, offset)
+    if keys.len() == 0 || limit == 0 || most > std.i64.MAX.to_u64() || (!spill && most > PARTIAL_GROUPS) { return .None }
+    let read: Vec<u64> = ids.clone()
+    let order: Vec<str> = []
+    for key in keys {
+        if !read.contains(key.id) { read.push(key.id) }
+        let direction: str = if key.descending { "DESC" } else { "ASC" }
+        let nulls: str = if key.nulls_first { "FIRST" } else { "LAST" }
+        for i in 0..read.len() {
+            if read[i] == key.id { order.push("${i + 1} $direction NULLS $nulls"); break }
+        }
+    }
+    let (items, out, wire) = partial_items(read, [], names)?
+    .Some(("SELECT ${std.text.join(items, ", ")} $from ORDER BY ${std.text.join(order, ", ")} LIMIT $most", move out, move wire))
+}
+
+/// Encode a stable place for a second scan of the winning rows. The worker
+/// may prune, reorder or split the files, so its own file index isn't usable.
+priv fn worker_place(entries: Vec<tabular.Entry>, paths: Vec<str>) -> Option<str> {
+    if paths.len() == 0 || paths.len() > 128 || entries.len() > 8192 { return .None }
+    let bases: Map<str, i64> = Map.new()
+    for i in 0..entries.len() {
+        if entries[i].rows > scan.place_of(1, 0).to_u64() { return .None }
+        bases.insert(entries[i].url.clone(), scan.place_of(i, 0))
+    }
+    if paths.len() == 1 { return .Some("(t.file_row_number + ${bases.lookup(paths[0])?})") }
+    let arms: Vec<str> = []
+    for path in paths { arms.push("WHEN ${quoted_text(path)} THEN ${bases.lookup(path)?}") }
+    .Some("(t.file_row_number + CASE t.filename ${std.text.join(arms, " ")} END)")
+}
+
+/// A worker scan on an assigned subset of a pinned snapshot. A raw gather replays
+/// the pipeline locally. Every other exchange needs its complete predicate here.
+priv fn worker_source(p: exec.Pipeline, metadata: str, files: Vec<str>, span: Option<(u64, u64)>, raw: bool, typed: bool = false, places: bool = false) -> Option<(Map<u64, str>, str)> {
+    if files.len() == 0 || !metadata.ends_with(".metadata.json") || metadata.contains("\0") { return .None }
+    if p.leading is .Some(_) || p.ranked is .Some(_) || p.best is .Some(_) || p.unread.len() > 0 || p.ordered is .Some(_) { return .None }
+    let .Scan { rel, spec, ids, types } = p.source else { return .None }
+    let .Listed { table, files: entries, .. } = rel else { return .None }
+    let names: Map<u64, str> = partial_columns(table, spec, ids, types, typed)?
+    if spec.place is .Some(c) {
+        if !places || raw || c >= ids.len() || !lacks(table, [ROW_NUMBER], ROW_NUMBER) { return .None }
+        let .Top { ids: kept, keys, .. } = p.finish else { return .None }
+        let .Some(id) = ids[c] else { return .None }
+        if !kept.contains(id) || keys.any(|k: exec.SortKey| -> bool { k.id == id }) { return .None }
+        if spec.ranges.any(|r: scan.IntRange| -> bool { r.col == c }) || spec.members.any(|m: scan.Members| -> bool { m.col == c }) { return .None }
+        names.insert(id, worker_place(entries, files)?)
+    }
+    let paths: Vec<str> = []
+    for path in files {
+        if path.len() == 0 || path.contains("\0") { return .None }
+        paths.push(quoted_text(path))
+    }
+    let filters: Vec<str> = ["t.filename IN (${std.text.join(paths, ", ")})"]
+    if span is .Some((lo, hi)) {
+        if hi <= lo || files.len() != 1 || !lacks(table, [ROW_NUMBER], ROW_NUMBER) { return .None }
+        filters.push("t.file_row_number >= $lo AND t.file_row_number < $hi")
+    }
+    for c in spec.columns {
+        if c.one_of.len() > 0 {
+            let literals: Vec<str> = []
+            for bytes in c.one_of {
+                let .Ok(s) = try std.text.from_utf8(bytes) else { return .None }
+                if s.contains("\0") { return .None }
+                literals.push(quoted_text(s))
+            }
+            filters.push("t.${quoted_name(c.name)} IN (${std.text.join(literals, ", ")})")
+        }
+        if c.filled { filters.push("t.${quoted_name(c.name)} <> ''") }
+    }
+    for m in spec.members {
+        if m.col >= spec.columns.len() || types[m.col] == .Double { return .None }
+        let values = m.minus(scan.Members.listed(0, []), 4096)?
+        if values.len() == 0 { return .None }
+        let literals: Vec<str> = []
+        for v in values { literals.push(bound_literal(types[m.col], v)?) }
+        filters.push("t.${quoted_name(spec.columns[m.col].name)} IN (${std.text.join(literals, ", ")})")
+    }
+    for r in spec.ranges {
+        if r.col >= spec.columns.len() || r.or_null || types[r.col] == .Double { return .None }
+        let col: str = "t.${quoted_name(spec.columns[r.col].name)}"
+        if r.lo > std.i64.MIN { filters.push("$col >= ${bound_literal(types[r.col], r.lo)?}") }
+        if r.hi < std.i64.MAX { filters.push("$col <= ${bound_literal(types[r.col], r.hi)?}") }
+        if r.but is .Some(n) { filters.push("$col <> ${bound_literal(types[r.col], n)?}") }
+        // Even a range with both ends open rejects nulls.
+        if r.lo == std.i64.MIN && r.hi == std.i64.MAX && r.but is .None { filters.push("$col IS NOT NULL") }
+    }
+    let source: str = "FROM ${quoted_text(metadata)} AS t WHERE "
+    if !raw {
+        for step in p.steps {
+            match step {
+                .Compute { items } => for (id, e) in items {
+                    if !typed && e.typ != .Int { return .None }
+                    let name: str = if typed { projected_value(e, names)? } else { partial_value(e, names)? }
+                    names.insert(id, move name)
+                },
+                .Filter { all } => for e in all { filters.push(partial_predicate(e, names)?) },
+                _ => { return .None },
+            }
+        }
+    }
+    .Some((move names, "$source${std.text.join(filters, " AND ")}"))
+}
+
+/// Worker columns in the order that the coordinator reads them.
+priv fn partial_sql(p: exec.Pipeline, metadata: str, files: Vec<str>, span: Option<(u64, u64)> = .None, raw: bool = false, spill: bool = false, all_groups: bool = false) -> Option<(str, Vec<u64>, Vec<exec.Type>)> {
+    let (names, from) = worker_source(p, metadata, files, span, raw, spill, true)?
+    let .Scan { ids, .. } = p.source else { return .None }
+    let cap: str = if spill { "" } else { " LIMIT ${PARTIAL_GROUPS + 1}" }
+    if raw {
+        if p.finish is .Top { keys, .. } && keys.len() == 0 { return .None }
+        let read: Vec<u64> = []
+        for id in ids { if id is .Some(k) { read.push(k) } }
+        if read.len() == 0 { return .None }
+        let (items, out, wire) = partial_items(read, [], names)?
+        let sql: str = "SELECT ${std.text.join(items, ", ")} $from${cap}"
+        return .Some((move sql, move out, move wire))
+    }
+    if p.finish is .Top { .. } { return partial_top(p.finish, names, from, spill) }
+    if distinct_inputs(p.finish) is .Some(read) {
+        let (items, out, wire) = partial_items(read, [], names)?
+        return .Some(("SELECT DISTINCT ${std.text.join(items, ", ")} $from${cap}", move out, move wire))
+    }
+    let .Aggregate { keys, aggs, sets, grouping } = p.finish else { return .None }
+    if sets.len() > 0 || grouping.len() > 0 || aggs.len() == 0 { return .None }
+    let (items, out, wire) = partial_items(keys, aggs, names, spill && keys.len() == 0)?
+    let group: str = if keys.len() > 0 { " GROUP BY ${std.text.join(["${i + 1}" for i in 0..keys.len()], ", ")}" } else { "" }
+    let sql: str = "SELECT ${std.text.join(items, ", ")} $from${group}${if all_groups { "" } else { " LIMIT ${PARTIAL_GROUPS + 1}" }}"
+    .Some((move sql, move out, move wire))
+}
+
+/// A real column named filename shadows the virtual file path and would invalidate the split.
+/// Reject any filters that aren't carried by ranges or by residual pipeline steps.
+priv fn partial_columns(t: tabular.Table, s: scan.ScanSpec, ids: Vec<Option<u64>>, types: Vec<exec.Type>, typed: bool = false) -> Option<Map<u64, str>> {
+    if !lacks(t, [FILE_NAME], FILE_NAME) || t.generated.len() > 0 || t.external is .Some(_) { return .None }
+    if s.sieves.len() > 0 || s.inside.len() > 0 || s.among.len() > 0 || s.search.len() > 0 { return .None }
+    if s.nearest is .Some(_) || s.all_rows || s.whole || s.only is .Some(_) || s.has_cuts() || s.only_groups is .Some(_) { return .None }
+    if s.numbers is .Some(_) || s.limit_exact > 0 || s.emit_ordered || s.emit_trim is .Some(_) { return .None }
+    if s.columns.len() != ids.len() || types.len() != ids.len() { return .None }
+    let names: Map<u64, str> = Map.new()
+    for i in 0..ids.len() {
+        let c: view scan.Column = s.columns[i]
+        if s.place == .Some(i) {
+            if types[i] != .Int || c.field_id != -1 || c.name != "" || c.one_of.len() > 0 || c.filled { return .None }
+            continue
+        }
+        if c.field_id <= 0 || c.name.contains("\0") || (!typed && types[i] != .Int) { return .None }
+        let kind: scan.ColKind = match types[i] { .Text => .Str, .Double => .Float, _ => .Int }
+        if !exchange_value_type(types[i]) || c.kind != kind { return .None }
+        if types[i] == .Text && t.collations.len() > 0 { return .None }
+        if (c.one_of.len() > 0 || c.filled) && types[i] != .Text { return .None }
+        if c.one_of.len() > 4096 || c.known is .Some(_) || c.inherits || c.wide || c.scale != types[i].scale() { return .None }
+        let field: tabular.Field = t.field_by_id(c.field_id)?
+        if field.inside || field.hidden || field.name != c.name || exec.type_of(field.typ) != .Some(types[i]) { return .None }
+        if types[i] == .Int && !(field.typ is .Int | .Long) { return .None }
+        if types[i] == .Double && field.typ != .Double { return .None }
+        if ids[i] is .Some(id) {
+            let col: str = "t.${quoted_name(c.name)}"
+            names.insert(id, if types[i] == .Int { "CAST($col AS BIGINT)" } else { col })
+        }
+    }
+    .Some(move names)
+}
+
+/// Erasure leaves widening casts as column references. Reject every operation that could have
+/// different overflow or rounding behavior on rebinding.
+priv fn partial_integer(e: exec.Ex, names: Map<u64, str>) -> Option<str> {
+    if e.typ != .Int { return .None }
+    // A positive constant divisor is total even for MIN. Use the same
+    // expression in a residual predicate as in the corresponding projection.
+    if e.op == .Mod && e.args.len() == 2 && e.args[0].typ == .Int &&
+        e.args[1].op == .Const && e.args[1].typ == .Int && e.args[1].s.len() == 0 && e.args[1].v > 0 {
+        return .Some("(${projected_value(e.args[0], names)?} % ${partial_integer(e.args[1], names)?})")
+    }
+    match e.op {
+        .Col => names.lookup(e.v.to_u64()),
+        .Const if e.s.len() == 0 => .Some("CAST(${e.v} AS BIGINT)"),
+        .Null => .Some("CAST(NULL AS BIGINT)"),
+        .Cast if e.args.len() == 1 => partial_integer(e.args[0], names),
+        _ => .None,
+    }
+}
+
+priv fn partial_predicate(e: exec.Ex, names: Map<u64, str>) -> Option<str> {
+    if e.typ != .Bool { return .None }
+    if e.op is .Col | .Const | .Null { return partial_value(e, names) }
+    if e.op == .Not && e.args.len() == 1 { return .Some("(NOT ${partial_predicate(e.args[0], names)?})") }
+    if e.op == .IsNull && e.args.len() == 1 { return .Some("(${partial_value(e.args[0], names)?} IS NULL)") }
+    if e.op == .Like && e.args.len() == 1 && e.args[0].typ == .Text && e.v == 0 && e.w == 0 && !e.s.contains("\0") {
+        return .Some("(${partial_value(e.args[0], names)?} LIKE ${quoted_text(e.s)})")
+    }
+    if e.op == .In && e.args.len() > 1 {
+        let terms: Vec<str> = []
+        for i in 1..e.args.len() { terms.push(partial_value(e.args[i], names)?) }
+        return .Some("(${partial_value(e.args[0], names)?} IN (${std.text.join(terms, ", ")}))")
+    }
+    if (e.op == .And || e.op == .Or) && e.args.len() > 0 {
+        let terms: Vec<str> = []
+        for arg in e.args { terms.push(partial_predicate(arg, names)?) }
+        let op: str = if e.op == .And { " AND " } else { " OR " }
+        return .Some("(${std.text.join(terms, op)})")
+    }
+    if e.args.len() != 2 { return .None }
+    let op: str = match e.op { .Eq => "=", .Same => "IS NOT DISTINCT FROM", .NotEq => "<>", .Less => "<", .LessEq => "<=", _ => { return .None } }
+    .Some("(${partial_value(e.args[0], names)?} $op ${partial_value(e.args[1], names)?})")
+}
+
+priv fn partial_items(keys: Vec<u64>, aggs: Vec<exec.Agg>, names: Map<u64, str>, complete: bool = false) -> Option<(Vec<str>, Vec<u64>, Vec<exec.Type>)> {
+    let items: Vec<str> = []
+    let out: Vec<u64> = keys.clone()
+    let wire: Vec<exec.Type> = []
+    for id in keys {
+        items.push("${names.lookup(id)?} AS c${items.len()}")
+        wire.push(.Int)
+    }
+    for a in aggs {
+        if (a.distinct && (!complete || a.arg.len() == 0)) || a.second is .Some(_) || a.rest.len() > 0 { return .None }
+        let fun: str = match a.kind { .Count => "count", .Min => "min", .Max => "max", .Sum => "sum", .Avg if complete => "avg", _ => { return .None } }
+        if a.arg.len() == 1 && a.arg[0].typ != .Int && !complete { return .None }
+        let arg: str = if a.arg.len() == 1 { owner_argument(a.arg[0], names)? } else if a.kind == .Count && a.arg.len() == 0 { "*" } else { return .None }
+        let filters: Vec<str> = []
+        for e in a.filter { filters.push(partial_predicate(e, names)?) }
+        let filter: str = if filters.len() == 0 { "" } else { " FILTER (WHERE ${std.text.join(filters, " AND ")})" }
+        let unique: str = if a.distinct { "DISTINCT " } else { "" }
+        let result: str = "$fun($unique$arg)${filter}"
+        let typ = exchange_aggregate_type(a.kind, if a.arg.len() == 0 { .Int } else { a.arg[0].typ })?
+        // Answer.fitted_types widens an overflowing decimal product to 38 digits.
+        // Bind computed extrema at that precision on every owner, including
+        // owners whose results happen to fit the narrower declared precision.
+        if complete && a.kind is .Min | .Max && typ is .Int | .Decimal { .. } | .Timestamp | .TimestampTz {
+            if typ is .Decimal { scale, .. } && a.arg[0].op != .Col { typ = .Decimal { precision: 38, scale: scale } }
+            result = "CAST($result AS ${typ.name()})"
+        }
+        items.push("$result AS c${items.len()}")
+        out.push(a.id)
+        wire.push(typ)
+    }
+    .Some((move items, move out, move wire))
+}

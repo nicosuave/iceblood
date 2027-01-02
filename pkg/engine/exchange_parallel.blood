@@ -1,0 +1,136 @@
+/// Partitions a finished answer on all cores. Ranges of its rows are hashed and encoded side by side, straight from the
+/// answer's columns, and their runs are written in the order of the ranges. Runs are as large as those of one thread, and
+/// so are the owners, which a retry or another worker has to compute alike.
+namespace engine
+
+/// How many encoded ranges wait to be written, at most.
+priv const RANGES_AT_ONCE: u64 = 16
+
+/// The same with texts, whose bytes count toward [[EXCHANGE_TEXT_BYTES]] in each.
+priv const MOST_TEXT_RANGES: u64 = 8
+
+/// The runs of one range: of each its owner, its rows and its file.
+priv struct EncodedRange {
+    priv null_key: bool = false,
+    priv bytes: u64 = 0,
+    priv runs: Vec<(u64, u64, Vec<u8>)> = [],
+}
+
+/// Whether the runs of `s` depend only on the rows in them. Streams, relays, key domains, skew weights and sorted ranges
+/// are kept in the order of the rows.
+priv fn encodes_apart(s: ExchangeSpill, a: Answer, relayed: bool) -> bool needs { std.tasks.Tasks } {
+    !relayed && !s.streaming && !s.pipelined && !s.native && !s.buffered && !s.broadcast && s.order is .None && s.retained is .None &&
+        s.domain is .None && s.original_rows.len() == 0 && s.pending.n == 0 && a.rows() <= std.u32.MAX.to_u64() && std.tasks.Tasks.width() > 1
+}
+
+priv fn ranges_at_once(texts: u64) -> u64 needs { std.tasks.Tasks } {
+    std.num.min(2 * std.tasks.Tasks.width(), if texts > 0 { MOST_TEXT_RANGES } else { RANGES_AT_ONCE })
+}
+
+/// [[exchange_owner]]'s hash of rows `from..to`, a key at a time.
+priv fn key_hashes(a: Answer, keys: Vec<u64>, from: u64, to: u64) -> Vec<u64> {
+    let out = Vec.filled<u64>(to - from, 0)
+    let b: [u8; 8] = [0u8; 8]
+    for k in keys {
+        let c: view exec.Col = a.column(k)
+        if c.typ == .Text {
+            let dict: view parquet.StrTable = a.words(k)
+            for i in from..to { out[i - from] = if c.has(i) { std.hash.xxh64(dict.at(c.vals[i].to_u64()), out[i - from]) } else { std.hash.xxh64(b[0..0], out[i - from]) } }
+            continue
+        }
+        let real = a.types[k] == .Double
+        for i in from..to {
+            if !c.has(i) { out[i - from] = std.hash.xxh64(b[0..0], out[i - from]); continue }
+            std.bytes.store_u64_le_slice(mut b, 0, (if real { tabular.real_key(c.vals[i]) } else { c.vals[i] }).to_u64())
+            out[i - from] = std.hash.xxh64(b[0..8], out[i - from])
+        }
+    }
+    move out
+}
+
+priv fn encode_range(a: Answer, s: ExchangeSpill, texts: Vec<u64>, from: u64, to: u64) -> EncodedRange fails { Error } {
+    let hashes: Vec<u64> = if s.route is .None { key_hashes(a, s.keys, from, to) } else { [] }
+    let widths = exchange_text_widths(a, texts, from, to)
+    let out = EncodedRange {}
+    let first: view exec.Col = a.column(s.keys[0])
+    if first.nulls { for i in from..to { if !first.has(i) { out.null_key = true; break } } }
+    let sc = pqwrite.Scratch.new()
+    let start = from
+    while start < to {
+        let end = if texts.len() == 0 { to } else { start }
+        let size: u64 = 0
+        while end < to {
+            let more = widths[end - from]
+            if more > EXCHANGE_TEXT_BYTES - size { break }
+            size += more
+            end += 1
+        }
+        if end == start { fail said("distributed exchange row exceeds text budget") }
+        out.bytes += size
+        let by_owner: Vec<Vec<u32>> = [[] for _ in 0..s.rows.len()]
+        if s.route is .Some(way) {
+            let c: view exec.Col = a.column(way.at)
+            for i in start..end { by_owner[routed_owner(c, i, way.starts)].push(i.to_u32()) }
+        } else { for i in start..end { by_owner[s.buckets[hashes[i - from] % EXCHANGE_BUCKETS]].push(i.to_u32()) } }
+        encode_runs(a, s, by_owner, start, end, mut sc, mut out)?
+        start = end
+    }
+    move out
+}
+
+/// A file for each owner with rows in `start..end`.
+priv fn encode_runs(a: Answer, s: ExchangeSpill, by_owner: Vec<Vec<u32>>, start: u64, end: u64, mut sc: pqwrite.Scratch, mut out: EncodedRange) fails { Error } {
+    let none = parquet.StrTable.new()
+    let chunks: Vec<Vec<pqwrite.Chunk>> = [[] for _ in by_owner]
+    for k in 0..s.schema.fields.len() {
+        let c: view exec.Col = a.column(k)
+        let typ: exec.Type = a.types[k]
+        if c.high.len() != 0 && !(typ is .Decimal { precision: 38, .. }) { fail said("wide distributed exchange column c$k") }
+        // As exec.Col.bytes() counts them.
+        out.bytes += (end - start) * (if c.high.len() > 0 { 16 } else { 8 }) + (if c.nulls { (end - start + 63) / 64 * 8 } else { 0 })
+        if c.typ == typ && typ != .Text && !(typ is .Decimal { precision, .. } && precision <= 18) {
+            for d in 0..by_owner.len() { if by_owner[d].len() > 0 { put_run(s.schema, k, c, none, by_owner[d], mut sc, mut chunks[d])? } }
+            continue
+        }
+        let (own, words) = own_column(a, k, start, end)?
+        for d in 0..by_owner.len() {
+            if by_owner[d].len() == 0 { continue }
+            let order: Vec<u32> = [i - start.to_u32() for i in by_owner[d]]
+            put_run(s.schema, k, own, words, order, mut sc, mut chunks[d])?
+        }
+    }
+    for d in 0..by_owner.len() {
+        if by_owner[d].len() == 0 { continue }
+        let file = pqwrite.File.new(s.schema)
+        file.add_group(s.schema, by_owner[d].len(), chunks[d], RUN_OPTIONS)
+        file.finish(s.schema, RUN_OPTIONS)
+        out.runs.push((d, by_owner[d].len(), file.take()))
+    }
+}
+
+priv fn put_run(schema: pqwrite.Schema, k: u64, c: exec.Col, words: parquet.StrTable, order: Vec<u32>, mut sc: pqwrite.Scratch, mut chunks: Vec<pqwrite.Chunk>) fails { Error } {
+    exec.put_column(schema, k, c, words, order, (0, order.len()), run_options(schema, k), mut sc, mut chunks) catch { e => fail said("distributed exchange Parquet: $e") }
+}
+
+/// Encodes the `n` rows of a piece of `a` and writes their runs. Gives their decoded bytes.
+priv fn write_ranges(a: Answer, mut s: ExchangeSpill, texts: Vec<u64>, limit: u64, n: u64, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let most = ranges_at_once(texts.len())
+    let bytes: u64 = 0
+    let base: u64 = 0
+    while base < n {
+        check_stopped(pool)?
+        let starts: Vec<u64> = []
+        while base < n && starts.len() < most { starts.push(base); base += std.num.min(limit, n - base) }
+        let shared: view ExchangeSpill = s
+        let got = std.tasks.par_map_dynamic<u64, Result<EncodedRange, Error>>(starts, 1, |from: u64| -> Result<EncodedRange, Error> {
+            try encode_range(a, shared, texts, from, std.num.min(from + limit, n))
+        })
+        for r in move got {
+            let one = (move r)?
+            if one.null_key { s.null_key = true }
+            bytes = std.u64.saturating_add(bytes, one.bytes)
+            for (owner, rows, data) in one.runs { add_run(mut s, owner, rows, data) catch { e => fail located("", e) } }
+        }
+    }
+    bytes
+}

@@ -1,0 +1,91 @@
+/// A barrier can change placement while all producer runs are still private.
+/// Once a reader starts, its result or error belongs to that placement.
+namespace engine
+
+/// A filter may have dispatched the build first. Check coverage by original
+/// input and worker, including empty attempts, independently of reply order.
+priv fn sealed_join_inputs(w: WorkerPool, plan: ExchangePlan, tasks: Vec<ExchangeTask>, made: Vec<ExchangeReply>)
+    -> (u64, u64) fails { exec.Error }
+{
+    let seen: Vec<Vec<bool>> = [Vec.filled<bool>(side.producers.len(), false) for side in plan.inputs]
+    let rows = Vec.filled<u64>(plan.inputs.len(), 0)
+    let states = Vec.filled<u64>(plan.inputs.len(), 0)
+    let attempts: Vec<str> = []
+    if tasks.len() != made.len() { fail wrong("missing distributed join receipt") }
+    for i in 0..tasks.len() {
+        let task: view ExchangeTask = tasks[i]
+        let reply: view ExchangeReply = made[i]
+        let .Some(side) = task.input else { fail wrong("missing distributed join input") }
+        let .Some(s) = reply.spill else { fail wrong("missing distributed join spill") }
+        if side >= seen.len() || task.worker >= seen[side].len() || seen[side][task.worker] ||
+            !s.closed || s.failed || attempts.contains(s.dir) || s.streaming != w.stream_shuffle || s.broadcast != (w.stream_shuffle && side >= 2) ||
+            s.retained is .Some(_) || s.pipelined || s.keys != plan.inputs[side].keys ||
+            task.types != plan.inputs[side].types || task.max_rows != plan.inputs[side].producers[task.worker].max_rows ||
+            reply.rows > task.max_rows || s.bytes > task.quota || reply.rows > std.u64.MAX - rows[side] {
+            fail wrong("invalid distributed join receipt")
+        }
+        seen[side][task.worker] = true
+        attempts.push(s.dir.clone())
+        rows[side] += reply.rows
+        states[side] = std.u64.saturating_add(states[side], sealed_state(task, reply, w.worker_writes))
+    }
+    let reserve = exchange_transition(plan, 1)
+    let charge: u64 = 0
+    for i in 0..seen.len() {
+        if seen[i].len() == 0 || seen[i].contains(false) { fail wrong("incomplete distributed join input") }
+        if i > 0 {
+            let run = sealed_run_state(plan.inputs[i].types, rows[i], states[i])
+            reserve = std.u64.saturating_add(reserve, run)
+        }
+        if i >= 2 { charge = std.u64.saturating_add(charge, states[i]) }
+    }
+    (charge, reserve)
+}
+
+/// Return the logical routing width together with the tasks. Empty hash
+/// partitions can have no task, and skew helpers can share a partition.
+priv fn admitted_owners(w: WorkerPool, plan: ExchangePlan, tasks: Vec<ExchangeTask>, made: Vec<ExchangeReply>,
+    buckets: Vec<u64>, room: u64, cap: u64, terminal: bool, mut trace: Vec<str>)
+    -> (u64, Vec<ExchangeTask>) needs { std.sys.Fs } fails { exec.Error }
+{
+    let (charge, reserve) = if plan.kind == "join" { sealed_join_inputs(w, plan, tasks, made)? } else { (0u64, 0u64) }
+    let routes = destinations(tasks, made, w.urls.len(), plan.inputs.len(), buckets, plan.order)?
+    if plan.kind != "join" {
+        let owners = owner_tasks(plan, routes, false, w.stream_shuffle)?
+        return (routes.len(), move owners)
+    }
+    if reserve > room { fail wrong("not enough memory for a distributed join owner") }
+    // A skew split replaces one task with at most one tile per worker.
+    let skew = w.skew && !w.stream_shuffle && terminal && plan.inputs.len() == 2
+    let slots = if skew { routes.len() + routes.len() - 1 } else { routes.len() }
+    let limit = replica_allowance(plan, room, cap, slots, terminal, reserve)
+    if plan.inputs.len() > 2 {
+        if charge > limit {
+            // Streamed runs live in separate worker roots. A shared reader
+            // can instead open each sealed partition exactly once.
+            if w.stream_shuffle { fail wrong("distributed shuffle broadcast exceeds $limit bytes per owner") }
+            let together: Vec<Destination> = [combined_input(routes, i) for i in 0..plan.inputs.len()]
+            routes = [move together]
+            trace.push("exchange broadcast skipped: $charge bytes over $limit, one join owner")
+        } else {
+            trace.push("exchange broadcast: ${plan.inputs.len() - 2} complete inputs, $charge bytes charged per owner")
+        }
+        let owners = owner_tasks(plan, routes, false, w.stream_shuffle)?
+        return (routes.len(), move owners)
+    }
+    let build_null: bool = false
+    if plan.null_aware {
+        for i in 0..made.len() {
+            if tasks[i].input == .Some(1) && made[i].spill is .Some(s) && s.null_key { build_null = true }
+        }
+    }
+    // Keep a valid hash assignment until the entire alternative is admitted.
+    let hash = owner_tasks(plan, routes, build_null, w.stream_shuffle)?
+    if terminal && w.worker_writes && !w.stream_shuffle && !w.skew && w.durable_id.len() == 0 &&
+        broadcast_join(plan, routes, tasks, made, limit) is .Some((jobs, side, bytes)) {
+        trace.push("exchange broadcast: input $side, $bytes estimated bytes per owner, probe split by producer")
+        return (routes.len(), move jobs)
+    }
+    if skew { split_skew(plan, routes, tasks, made, limit, mut hash, mut trace)? }
+    (routes.len(), move hash)
+}

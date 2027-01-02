@@ -1,0 +1,180 @@
+namespace client
+
+test "pending shuffle writes require an ordered on-time ACK and close on cancellation or failure" {
+    for (receipt, cancel) in [(Receipt.Accepted, false), (.Accepted, true), (.Redirect, false), (.TooLong, false), (.Lost, false), (.Late, false)] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, std.sys.TlsRoots.Empty } {
+            std.sim.Env.seed(1)
+            std.sys.DnsTable.set("store", ["127.0.0.1"])
+            let door = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(8123), std.sys.ListenOptions {})?
+            provide { Owner(door, receipt) } {
+                let (c, _) = Client.connect(Config { url: "http://store:8123/proxy", token: "secret" })?
+                let clients = Vec.new_linear<Client>()
+                clients.push(move c)
+                defer { for owner in move clients { owner.close() } }
+                let w = ShufflePosts.new(1)?
+                defer w.close()
+                let flag = std.sync.Atomic.new(false)
+                let stop = Cancellation { query: flag, stage: flag }
+                let room = w.room()
+                w.submit(mut clients[0], 0, OWNER_BLOCK, sample_block(), stop)?
+                // The simulated owner received the whole body, but we have
+                // not read the acknowledgement or learned of any failure.
+                assert w.room() == room && w.busy(0) && !w.ready(0, 12)
+                assert (try w.submit(mut clients[0], 0, OWNER_BLOCK, sample_block(), stop)) is .Err(Error { kind: .Invalid, .. })
+                if cancel { flag.store(true, .Release) }
+                let result = try w.drain(mut clients, stop)
+                match receipt {
+                    .Accepted if cancel => assert result is .Err(Error { kind: .Cancelled, .. })
+                    .Accepted => assert result is .Ok(_) && w.ready(0, 12)
+                    .Redirect => assert result is .Err(Error { status: 307, .. })
+                    .TooLong => assert result is .Err(Error { kind: .Internal, .. })
+                    .Lost => assert result is .Err(Error { kind: .Io, .. })
+                    .Late => assert result is .Err(Error { kind: .Timeout, .. })
+                }
+                assert clients[0].resent == 0
+            }
+            std.sim.NetCtrl.close(door, std.sim.ClockCtrl.peek_ns())?
+            assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+    }
+}
+
+/// Let the real link register for write readiness, then resume it using
+/// the simulated socket when the producer polls.
+priv layer StallShuffleWrite: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+    }
+    ..
+}
+
+test "a blocked shuffle write holds transmit credit until the socket accepts the body" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(1)
+        std.sys.DnsTable.set("store", ["127.0.0.1"])
+        let door = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(8123), std.sys.ListenOptions {})?
+        provide { Owner(door, Receipt.Accepted) } {
+            let (c, _) = Client.connect(Config { url: "http://store:8123/proxy", token: "secret" })?
+            let clients = Vec.new_linear<Client>()
+            clients.push(move c)
+            defer { for owner in move clients { owner.close() } }
+            let w = ShufflePosts.new(1)?
+            defer w.close()
+            let flag = std.sync.Atomic.new(false)
+            let stop = Cancellation { query: flag, stage: flag }
+            let room = w.room()
+            provide { StallShuffleWrite } {
+                w.submit(mut clients[0], 0, OWNER_BLOCK, sample_block(), stop)?
+            }
+            assert w.room() == room - 12 && w.busy(0)
+            w.drain(mut clients, stop)?
+            assert w.room() == room && w.ready(0, 12) && clients[0].resent == 0
+        }
+        std.sim.NetCtrl.close(door, std.sim.ClockCtrl.peek_ns())?
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+/// The first owner closes after discovery. The other keeps the connection.
+priv layer ReopenShuffle(door: i32, sent: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net, std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let idle: std.sync.Atomic<i64> = std.sync.Atomic.new(-1i64)
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if from + n < tx.len() { return n }
+        let now = std.sim.ClockCtrl.peek_ns()
+        let kept = std.bytes.starts_with(tx.view_of(), "POST /kept/")
+        let peer = if kept { idle.load(.Acquire).to_i32() } else { std.sim.NetCtrl.accept(door, true, now, false)? }
+        let req = std.sim.NetCtrl.recv_chunk(peer, 65536, now, std.sim.NetDecision {})?
+        let keep = std.bytes.starts_with(req, "GET /kept/v1/server ")
+        let body: str = if keep || std.bytes.starts_with(req, "GET /closed/v1/server ") {
+            "{\"name\":\"iceblood\",\"version\":\"test\",\"protocol\":1}"
+        } else {
+            let prefix: str = if kept { "/kept" } else { "/closed" }
+            let prior = sent.fetch_add(1, .AcqRel)
+            if kept == (prior == 0) && std.bytes.starts_with(req, "POST ${prefix}$OWNER_BLOCK ") &&
+                header_value(req, "authorization") == .Some("Bearer secret") && std.bytes.ends_with(req, sample_block()) {
+                "ok"
+            } else { "wrong order or body" }
+        }
+        let close: str = if keep { "" } else { "Connection: close\r\n" }
+        let reply = "HTTP/1.1 200 OK\r\n${close}Content-Length: ${body.len()}\r\n\r\n$body"
+        let _ = std.sim.NetCtrl.send_chunk(peer, std.bytes.of_str(reply), now, std.sim.NetDecision {})?
+        if keep { idle.store(peer.to_i64(), .Release) } else { std.sim.NetCtrl.close(peer, now)? }
+        n
+    }
+    ..
+}
+
+test "a shuffle reconnect waits on the shared poller while a sibling sends immediately" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(1)
+        std.sys.DnsTable.set("store", ["127.0.0.1"])
+        let door = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(8123), std.sys.ListenOptions {})?
+        let sent = std.sync.Atomic.new(0u64)
+        verify_sibling(door, sent)?
+        std.sim.NetCtrl.close(door, std.sim.ClockCtrl.peek_ns())?
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "cancellation and the connect deadline discard an unsent shuffle reconnect" {
+    for cancel in [true, false] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, std.sys.TlsRoots.Empty } {
+            std.sim.Env.seed(1)
+            std.sys.DnsTable.set("store", ["127.0.0.1"])
+            let door = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(8123), std.sys.ListenOptions {})?
+            let sent = std.sync.Atomic.new(0u64)
+            verify_pending(door, sent, cancel)?
+            let now = std.sim.ClockCtrl.peek_ns()
+            while (try std.sim.NetCtrl.accept(door, true, now, false)) is .Ok(fd) { std.sim.NetCtrl.close(fd, now)? }
+            std.sim.NetCtrl.close(door, now)?
+            assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+    }
+}
+
+priv fn verify_sibling(door: i32, sent: std.sync.Atomic<u64>)
+    needs { client.Host, std.sim.NetCtrl, std.sim.ClockCtrl } fails { Error }
+{
+    provide { ReopenShuffle(door, sent) } {
+        let clients = Vec.new_linear<Client>()
+        defer { for owner in move clients { owner.close() } }
+        for base in ["closed", "kept"] {
+            let (c, _) = Client.connect(Config { url: "http://store:8123/$base", token: "secret" })?
+            clients.push(move c)
+        }
+        let w = ShufflePosts.new(2)?
+        defer w.close()
+        let flag = std.sync.Atomic.new(false)
+        let stop = Cancellation { query: flag, stage: flag }
+        let room = w.room()
+        w.submit(mut clients[0], 0, OWNER_BLOCK, sample_block(), stop)?
+        assert sent.load(.Acquire) == 0 && w.busy(0) && w.room() == room - 12
+        w.submit(mut clients[1], 1, OWNER_BLOCK, sample_block(), stop)?
+        assert sent.load(.Acquire) == 1 && w.busy(1) && w.room() == room - 12
+        w.drain(mut clients, stop)?
+        assert sent.load(.Acquire) == 2 && w.room() == room && w.ready(0, 12) && w.ready(1, 12)
+        assert clients[0].resent == 0 && clients[1].resent == 0
+    }
+}
+
+priv fn verify_pending(door: i32, sent: std.sync.Atomic<u64>, cancel: bool)
+    needs { client.Host, std.sim.NetCtrl, std.sim.ClockCtrl } fails { Error }
+{
+    provide { ReopenShuffle(door, sent) } {
+        let (c, _) = Client.connect(Config { url: "http://store:8123/closed", token: "secret" })?
+        let clients = Vec.new_linear<Client>()
+        clients.push(move c)
+        defer { for owner in move clients { owner.close() } }
+        let w = ShufflePosts.new(1)?
+        defer w.close()
+        let flag = std.sync.Atomic.new(false)
+        let stop = Cancellation { query: flag, stage: flag }
+        w.submit(mut clients[0], 0, OWNER_BLOCK, sample_block(), stop)?
+        if cancel { flag.store(true, .Release) } else { std.sim.ClockCtrl.advance(CONNECT_NS) }
+        let result = try w.drain(mut clients, stop)
+        if cancel { assert result is .Err(Error { kind: .Cancelled, .. }) }
+        else { assert result is .Err(Error { kind: .Timeout, .. }) }
+        assert sent.load(.Acquire) == 0
+    }
+}

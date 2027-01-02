@@ -1,0 +1,105 @@
+namespace engine
+
+test "a live durable scan fences a staged replacement and a cascade above its schema" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.folder(root)
+        for s in ["create schema s", "create schema s.deep", "create table s.a as select 7 as i",
+                  "create table s.deep.t as select 1 as i", "begin", "create or replace table s.deep.t as select 2 as i"] {
+            let _ = rows_of(s, mut lake, pool)?
+        }
+        let o = ledger.open_folder(["s", "deep", "t"], "$root/s/deep/t", pool)?
+        let moving = ledger.plan_rename(o, "$root/s/deep/u", pool)?
+        let inputs: Vec<TableInfo> = [TableInfo { path: [o.url.clone()], table: o.table.clone() }]
+        let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: root.clone(),
+            durable_id: "00112233445566778899aabbccddeeff", generation: "ffeeddccbbaa99887766554433221100" }
+        let lock = w.claim_query()?
+        defer std.sys.Fs.close_quiet(move lock)
+        let marker = ledger.pending_read_path(o.table.location, w.durable_id)
+        {
+            let held = Vec.new_linear<std.os.Fd>()
+            defer release_write_locks(move held)
+            hold_exchange_inputs(inputs, pool, mut held)?
+            assert failure("commit", mut lake, pool).contains("durable query")
+            assert (try ledger.finish_rename(moving, Map.new(), pool)) is .Err(.Wrong { .. })
+            for s in ["drop table s.deep.t", "alter table s.deep.t rename to u",
+                      "create or replace table s.deep.t (k bigint)", "drop schema s cascade"] {
+                assert refused(root, s)?.contains("durable query")
+            }
+            assert told_in(root, "select * from s.a")? == ["7"]
+            assert told_in(root, "select * from s.deep.t")? == ["1"]
+            pin_exchange_inputs(w, inputs, pool)?
+            let pins = load_record(w.checkpoint_root(), "snapshots")? ?? ""
+            assert pins == checkpoint_pins(inputs, false)?
+            assert pool.put_new(marker, std.bytes.of_str(pins))?
+        }
+        assert refused(root, "drop schema s cascade")?.contains("durable query")
+        assert refused(root, "create or replace table s.deep.t (k bigint)")?.contains("durable query")
+        assert std.sys.Fs.read_text(marker)? == checkpoint_pins(inputs, false)?
+        std.sys.Fs.remove(marker)?
+        told_in(root, "create or replace table s.deep.t as select 3 as i")?
+        assert told_in(root, "select * from s.deep.t")? == ["3"]
+        told_in(root, "drop schema s cascade")?
+        assert !std.sys.Fs.exists("$root/s")?
+    }
+}
+
+test "a durable decision fences DDL until its journal publishes the exact table version" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        for create in [false, true] {
+            told_in(root, "create schema s")?
+            told_in(root, "create table s.a as select 7 as i")?
+            let dir = "$root/s/t"
+            let name: Vec<str> = ["s", "t"]
+            let o = ledger.new_folder(ledger.NewTable { name: name.clone(),
+                columns: [ledger.NewColumn { name: "i", typ: ledger.Shape.One { name: "long" } }] }, dir)?
+            if !create { ledger.create_empty(mut o, pool)? }
+            let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: root.clone(),
+                durable_id: if create { "00112233445566778899aabbccddeeff" } else { "00112233445566778899aabbccddeefa" },
+                generation: "ffeeddccbbaa99887766554433221100" }
+            let lock = w.claim_query()?
+            defer std.sys.Fs.close_quiet(move lock)
+            let work = ledger.Work { operation: "append", pinned: true,
+                notes: [("iceblood.exchange-id", w.durable_id.clone()), ("iceblood.exchange-rows", "0")] }
+            let (metadata, files) = ledger.prepare_append(o, work, pool)?
+            let d = WriteDecision { query: w.durable_id.clone(), dir: dir.clone(), version: if create { 0 } else { 1 },
+                base: write_base(o)?, rows: 0, files: [write_dependency(path, pool)? for path in files], metadata: metadata.clone() }
+            let body = std.json.encode(d)
+            bind_record(w.checkpoint_root(), JournalEntry { name: "write-base", attempt: w.generation.clone() }, d.base)?
+            reserve_pending(w, d, body, pool)?
+            if create { reserve_create(d, pool)? }
+            bind_record(w.checkpoint_root(), JournalEntry { name: "write-decision", attempt: w.generation.clone() }, body)?
+            let marker = ledger.pending_write_path(dir, d.query)
+            let proof = std.sys.Fs.read(marker)?
+            let version = "$dir/metadata/v${d.version + 1}.metadata.json"
+            if create {
+                assert refused(root, "create table s.t (x int)")?.contains("durable query")
+                assert refused(root, "create view s.t as select 2 as x")?.contains("durable query")
+            } else {
+                assert refused(root, "drop table s.t")?.contains("durable query")
+                assert refused(root, "alter table s.t rename to u")?.contains("durable query")
+            }
+            assert refused(root, "create or replace table s.t as select 8 as x")?.contains("durable query")
+            assert refused(root, "drop schema s cascade")?.contains("durable query")
+            assert told_in(root, "select * from s.a")? == ["7"]
+            assert std.sys.Fs.read(marker)? == proof && !std.sys.Fs.exists(version)?
+            w.generation = "11223344556677889900aabbccddeeff"
+            resume_write(w, d, name, pool)?
+            assert std.sys.Fs.read_text(version)? == metadata && !std.sys.Fs.exists(marker)?
+            told_in(root, "alter table s.t rename to u")?
+            told_in(root, "drop schema s cascade")?
+            assert !std.sys.Fs.exists("$root/s")?
+        }
+    }
+}

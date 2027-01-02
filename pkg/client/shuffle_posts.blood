@@ -1,0 +1,227 @@
+/// One poller drives the producer's outstanding shuffle requests. Each link
+/// belongs to its original client except between submit and acknowledgement.
+namespace client
+
+priv struct ShufflePost {
+    priv link: Link,
+    priv path: str = "",
+    priv deadline: u64 = 0,
+    priv bytes: u64 = 0,
+    priv answer: Answer,
+}
+
+priv struct ShuffleDial {
+    priv opening: Option<Dial> = .None,
+    priv started: u64 = 0,
+    priv next: u64 = 0,
+}
+
+pub struct ShufflePosts {
+    priv dials: Vec<ShuffleDial>,
+    priv poller: std.sys.Poller,
+    priv posts: Vec<ShufflePost>,
+    priv events: Vec<std.sys.PollEvent> = [],
+    priv scratch: Scratch,
+    priv bytes: u64 = 0,
+    priv active: u64 = 0,
+}
+
+pub fn ShufflePosts.new(n: u64) -> ShufflePosts needs { std.sys.Poll } fails { Error } {
+    let poller = open_poller()?
+    let posts: Vec<ShufflePost> = Vec.new_linear<ShufflePost>()
+    let dials = Vec.new_linear<ShuffleDial>()
+    for _ in 0..n {
+        dials.push(ShuffleDial {})
+        posts.push(ShufflePost { link: new_link(.Gone), answer: Answer { status: 0, body: [] } })
+    }
+    ShufflePosts { poller: move poller, posts: move posts, dials: move dials, scratch: Scratch.new() }
+}
+
+/// On failure discard all in-flight links, including any with an ambiguous
+/// outcome. No request can be replayed under this producer attempt.
+pub fn ShufflePosts.close(move w: ShufflePosts) needs { std.sys.Net, std.sys.Poll } {
+    let ShufflePosts { poller, posts, dials, .. } = move w
+    for state in move dials {
+        if move state.opening is .Some(dial) { drop_dial(mut poller, move dial) }
+    }
+    for post in move posts { drop_link(mut poller, move post.link) }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+pub fn ShufflePosts.busy(w: ShufflePosts, d: u64) -> bool { w.posts[d].deadline != 0 }
+
+/// Bound aggregate transmit buffers even when a broadcast has many owners.
+/// Two maximum-sized bodies fit, so a single stalled peer cannot fill it.
+pub fn ShufflePosts.ready(w: ShufflePosts, d: u64, bytes: u64) -> bool {
+    !w.busy(d) && bytes <= w.room()
+}
+
+pub fn ShufflePosts.room(w: ShufflePosts) -> u64 { 33_554_432 - w.bytes }
+
+/// A fully written POST cannot be retried. Give its memory back immediately,
+/// but keep the owner busy and its deadline armed until the ACK is validated.
+/// For TLS, writing stays set while any ciphertext still needs to drain.
+priv fn release_shuffle_write(mut post: ShufflePost) -> u64 needs { std.sys.Net } {
+    if post.link.writing || post.link.tx_at < post.link.tx.len() || post.link.tx.len() == 0 { return 0 }
+    post.link.tx = std.bytes.Bytes.new()
+    post.link.tx_at = 0
+    match post.link.take() {
+        .Tls { s } => { s.release_empty(); post.link.put(.Tls { s: move s }) }
+        wire => post.link.put(move wire)
+    }
+    let bytes = post.bytes
+    post.bytes = 0
+    bytes
+}
+
+/// Only an owner without an idle link opens a socket. Retry addresses
+/// during TCP/TLS setup only, before any byte of this POST can be sent.
+priv fn shuffle_dial(mut state: ShuffleDial, s: Server, mut poller: std.sys.Poller, d: u64, deadline: u64, stop: Cancellation)
+    needs { client.Host } fails { Error }
+{
+    loop {
+        let _ = query_wait(deadline, .Some(stop))?
+        state.started = std.sys.Clock.now()
+        let dial = s.start(mut poller, d, s.addrs[state.next])
+        state.next += 1
+        match move dial {
+            .Failed { why } => { if state.next == s.addrs.len() { fail why } }
+            pending => {
+                if std.mem.replace<Option<Dial>>(mut state.opening, .Some(move pending)) is .Some(old) { drop_dial(mut poller, move old) }
+                return
+            }
+        }
+    }
+}
+
+priv fn step_shuffle_dial(mut state: ShuffleDial, mut s: Server, mut post: ShufflePost, mut poller: std.sys.Poller,
+                          d: u64, stop: Cancellation) needs { client.Host } fails { Error }
+{
+    let _ = query_wait(post.deadline, .Some(stop))?
+    let .Some(dial) = std.mem.replace<Option<Dial>>(mut state.opening, .None) else { return }
+    let next: Dial = if std.sys.Clock.now() - state.started >= CONNECT_NS {
+        drop_dial(mut poller, move dial)
+        .Failed { why: Error { kind: .Timeout, message: "connecting to ${authority(s.address)} took too long", sqlstate: "08001" } }
+    } else { s.step(mut poller, d, move dial, state.started) }
+    match move next {
+        .Failed { why } => {
+            if state.next == s.addrs.len() { fail why }
+            shuffle_dial(mut state, s, mut poller, d, post.deadline, stop)?
+        }
+        .Open { wire } => {
+            if state.next > 1 { s.addrs.swap(0, state.next - 1) }
+            post.link.put(move wire)
+            let _ = query_wait(post.deadline, .Some(stop))?
+            post.link.watch(mut poller, d)?
+            post.link.flush(mut poller)
+        }
+        pending => {
+            if std.mem.replace<Option<Dial>>(mut state.opening, .Some(move pending)) is .Some(old) { drop_dial(mut poller, move old) }
+        }
+    }
+}
+
+pub fn ShufflePosts.submit(mut w: ShufflePosts, mut c: Client, d: u64, path: str, data: [u8], stop: Cancellation)
+    needs { client.Host } fails { Error }
+{
+    if d >= w.posts.len() || !shuffle_path(path) || data.len() > 16_777_216 || !w.ready(d, data.len()) {
+        fail Error.new(.Invalid, "invalid pending shuffle request")
+    }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), CALL_NS)
+    let _ = query_wait(deadline, .Some(stop))?
+    let head = request_head_at(c.server.address, c.token, "POST", path, "Accept: text/plain\r\nContent-Type: application/octet-stream\r\nContent-Length: ${data.len()}\r\n")
+    if c.idle.try_pop() is .Some(l) {
+        drop_link(mut w.poller, std.mem.replace<Link>(mut w.posts[d].link, move l))
+        w.posts[d].link.watch(mut w.poller, d)?
+        w.posts[d].link.send(mut w.poller, "$head\r\n", data)
+    } else {
+        // Stage directly in the fresh link's transmit buffer. The dial
+        // owns the socket until it is ready to flush this exact request.
+        w.dials[d].next = 0
+        shuffle_dial(mut w.dials[d], c.server, mut w.poller, d, deadline, stop)?
+        w.posts[d].link.tx.reserve(head.len() + 2 + data.len())
+        w.posts[d].link.tx.push_str("$head\r\n")
+        w.posts[d].link.tx.push_bytes(data)
+    }
+    w.posts[d].path = path.clone()
+    w.posts[d].deadline = deadline
+    w.posts[d].bytes = data.len()
+    let released = release_shuffle_write(mut w.posts[d])
+    w.bytes += data.len() - released
+    w.active += 1
+}
+
+priv fn read_shuffle_reply(mut post: ShufflePost, mut poller: std.sys.Poller, mut scratch: Scratch, stop: Option<Cancellation>, limit: u64) -> bool
+    needs { client.Host } fails { Error }
+{
+    while !post.link.finished() {
+        let _ = query_wait(post.deadline, stop)?
+        let got = post.link.receive(mut poller, mut scratch)
+        if got is .Blocked { return false }
+        if got is .Ended {
+            if post.link.head is .None || post.link.body.framing != .Close { fail io("lost the shuffle connection") }
+            post.link.body.phase = .Done
+            break
+        }
+        if post.link.take_head(mut scratch)? && post.link.head is .Some(h) {
+            post.answer.status = h.status
+            if h.length > limit { fail protocol("the shuffle reply is too long") }
+            let at: u64 = 0
+            while post.link.body.next(scratch.plain.view_of(), mut at)? is .Some((from, to)) {
+                if to - from > limit - post.answer.body.len() { fail protocol("the shuffle reply is too long") }
+                post.answer.body.push_bytes(scratch.plain.view_range(from, to))
+            }
+        }
+        if got is .Some { more: false } { break }
+    }
+    if !post.link.finished() { return false }
+    if post.link.writing || post.link.tx_at < post.link.tx.len() { fail protocol("the shuffle response preceded the block") }
+    let _ = query_wait(post.deadline, stop)?
+    true
+}
+
+/// Service all ready sockets before the producer decides which queues to fill.
+pub fn ShufflePosts.progress(mut w: ShufflePosts, mut clients: Vec<Client>, stop: Cancellation, block: bool = true)
+    needs { client.Host } fails { Error }
+{
+    if !block && w.active == 0 { return }
+    if w.active == 0 || clients.len() != w.posts.len() { fail protocol("invalid shuffle sender state") }
+    let deadline = std.u64.MAX
+    for post in w.posts {
+        if post.deadline != 0 { deadline = std.num.min(deadline, post.deadline) }
+    }
+    let wait = query_wait(deadline, .Some(stop))?
+    for d in 0..w.dials.len() {
+        if w.dials[d].opening is .None { continue }
+        let elapsed = std.sys.Clock.now() - w.dials[d].started
+        if elapsed >= CONNECT_NS {
+            step_shuffle_dial(mut w.dials[d], mut clients[d].server, mut w.posts[d], mut w.poller, d, stop)?
+        } else { wait = .Some(std.num.min(wait ?? HEAR_NS, CONNECT_NS - elapsed)) }
+    }
+    if !block { wait = .Some(0) }
+    let _ = std.sys.Poll.wait(mut w.poller, mut w.events, wait) catch { _ => fail io("can't wait for the network") }
+    for event in w.events {
+        let d = event.token.raw
+        if d >= w.posts.len() || !w.busy(d) { continue }
+        let done = if w.dials[d].opening is .Some(_) {
+            step_shuffle_dial(mut w.dials[d], mut clients[d].server, mut w.posts[d], mut w.poller, d, stop)?
+            false
+        } else { read_shuffle_reply(mut w.posts[d], mut w.poller, mut w.scratch, .Some(stop), SHUFFLE_REPLY)? }
+        let released = release_shuffle_write(mut w.posts[d])
+        w.bytes -= released
+        if !done { continue }
+        let _ = shuffle_answer(w.posts[d].path, w.posts[d].answer)?
+        let l = std.mem.replace<Link>(mut w.posts[d].link, new_link(.Gone))
+        l.unwatch(mut w.poller)
+        client_keep(mut clients[d], move l)
+        w.active -= 1
+        w.posts[d].deadline = 0
+        w.posts[d].answer = Answer { status: 0, body: [] }
+    }
+}
+
+pub fn ShufflePosts.drain(mut w: ShufflePosts, mut clients: Vec<Client>, stop: Cancellation)
+    needs { client.Host } fails { Error }
+{
+    while w.active > 0 { w.progress(mut clients, stop)? }
+}

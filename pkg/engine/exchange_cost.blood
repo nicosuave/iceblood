@@ -1,0 +1,201 @@
+/// Exchange estimates guide placement. Only sealed receipts can establish
+/// coverage, and only the existing byte and frame limits enforce grants.
+namespace engine
+
+/// A result known to be larger than this is cheaper to make on the coordinator than to
+/// move there. Only for planning: what arrives goes to the coordinator's spill store,
+/// so a result that turns out larger is received all the same.
+priv const EXCHANGE_GATHER_BYTES: u64 = 1_073_741_824
+
+priv fn exchange_row_width(types: Vec<exec.Type>) -> u64 {
+    let width: u64 = 0
+    for t in types {
+        // Include validity, and estimate 32 bytes of payload for a text value.
+        width += if t == .Text { 41 } else if t is .Whole(.I128) | .Decimal { .. } { 17 } else { 9 }
+    }
+    width
+}
+
+priv fn exchange_input_rows(side: ExchangeInput) -> u64 {
+    let rows: u64 = 0
+    for p in side.producers { rows = std.u64.saturating_add(rows, p.max_rows) }
+    rows
+}
+
+/// A hash table can grow while the old slots and decoded columns are live.
+/// A spillable owner needs space for one run at the transition, a replicated
+/// build for all its rows. Charge string payloads again during conversion.
+priv fn replica_state(rows: u64, decoded: u64) -> u64 {
+    broadcast_charge(rows, std.u64.saturating_mul(decoded, 2))
+}
+
+priv fn exchange_run_rows(rows: u64, columns: u64) -> u64 {
+    std.num.min(rows, std.num.min(EXCHANGE_ROWS, EXCHANGE_CELLS / std.num.max(1, columns)))
+}
+
+/// Use the coordinator's remaining memory as a planning envelope. Workers
+/// enforce their own limits independently. A relay has no scan cardinality
+/// yet, so price a full run instead of mistaking it for an empty input.
+/// At the barrier, replace the estimates from first_replica onward with
+/// charges from sealed receipts, keeping the remaining transition costs.
+priv fn exchange_transition(plan: ExchangePlan, first_replica: u64 = std.u64.MAX) -> u64 {
+    let frame = frame_budget(plan.types, std.num.min(plan_owner_rows(plan), plan.expected))
+    let state: u64 = 0
+    let rows: u64 = 0
+    for i in 0..plan.inputs.len() {
+        let side: view ExchangeInput = plan.inputs[i]
+        let n = if side.producers.len() == 0 { EXCHANGE_ROWS } else { std.num.min(exchange_input_rows(side), std.u64.saturating_mul(plan.expected, side.producers.len())) }
+        frame = std.num.max(frame, frame_budget(side.types, n))
+        rows = std.u64.saturating_add(rows, n)
+        if (plan.kind is "join" | "joined_group" | "set") && i > 0 && i < first_replica {
+            let live = if i >= 2 { n } else { exchange_run_rows(n, side.types.len()) }
+            let bytes = std.u64.saturating_mul(live, exchange_row_width(side.types))
+            state = std.u64.saturating_add(state, replica_state(live, bytes))
+        }
+    }
+    if (plan.kind is "group" | "distinct") || plan.reduction.len() > 0 {
+        // Include the hidden accounting column. Use the receiver group's
+        // rehash and vector-growth allowances for one batch of new groups.
+        // A join can expand beyond the sum of its scan cardinalities.
+        let candidates: u64 = if plan.reduction.len() == 0 { rows } else if plan.by == 0 { 1 } else { EXCHANGE_ROWS }
+        let groups = exchange_run_rows(std.num.min(candidates, plan.expected), plan.types.len())
+        let per = 128 + 32 * plan.types.len()
+        state = std.u64.saturating_add(state, std.u64.saturating_mul(groups, per))
+    }
+    std.u64.saturating_add(exchange_memory(frame), state)
+}
+
+/// Full sorts and windows preserve cardinality. A Top-K can send K rows
+/// per owner. Joins and groups have no useful output estimate from scan
+/// bounds alone. In particular, never price their Cartesian upper bound.
+priv fn exchange_gather_estimate(plan: ExchangePlan) -> Option<u64> {
+    let rows: u64 = 0
+    if plan.top > 0 {
+        let owners: u64 = 0
+        for side in plan.inputs { owners = std.num.max(owners, side.producers.len()) }
+        if owners == 0 { return .None }
+        rows = std.u64.saturating_mul(plan.top, owners)
+    } else if (plan.kind is "sort" | "window") && plan.inputs.len() == 1 && plan.inputs[0].producers.len() > 0 {
+        rows = exchange_input_rows(plan.inputs[0])
+    } else { return .None }
+    .Some(std.u64.saturating_mul(rows, exchange_row_width(plan.types)))
+}
+
+/// Keep half the quota evenly split for headers and estimation error. Share
+/// the rest by projected payload in 64 KiB units, capped at 64 GiB per task.
+/// Rounding down each share can leave slack but can never overcommit.
+priv fn divide_exchange_quota(mut tasks: Vec<ExchangeTask>, quota: u64) {
+    if tasks.len() == 0 { return }
+    let base = quota / tasks.len() / 2
+    let pool = quota - base * tasks.len()
+    let total: u64 = 0
+    for task in mut tasks {
+        let bytes = std.u64.saturating_mul(task.max_rows, exchange_row_width(task.types))
+        task.quota = 1 + std.num.min(bytes / 65_536, 1_048_575)
+        total += task.quota
+    }
+    // At most 8 inputs of 32 tasks, each weight at most 2^20.
+    for task in mut tasks {
+        let weight = task.quota
+        task.quota = base + pool / total * weight + (pool % total) * weight / total
+    }
+}
+
+/// The spill grants of all tasks must fit together, also those of a prefix that is done.
+priv fn check_wave_quota(tasks: Vec<ExchangeTask>, done: Vec<ExchangeReply>, quota: u64) fails { exec.Error } {
+    if done.len() > tasks.len() { fail wrong("unexpected exchange task prefix") }
+    let spill = quota
+    for task in tasks {
+        if task.input is .None { continue }
+        if task.quota > spill { fail wrong("distributed exchange exceeds aggregate spill quota") }
+        spill -= task.quota
+    }
+}
+
+/// Checkpointed owner frames coexist with all retained producer runs. The
+/// checkpoint writer and restore path both divide this allowance by width.
+priv fn checkpoint_allowance(quota: u64, retained: u64, workers: u64, owners: u64) -> u64 fails { exec.Error } {
+    if retained > quota || workers == 0 { fail wrong("distributed exchange exceeds aggregate spill quota") }
+    let share = (quota - retained) / std.num.max(workers, owners)
+    if owners > 0 && share == 0 { fail wrong("no exchange spill quota left for owner checkpoints") }
+    share * workers
+}
+
+/// The same wave may start several owners at once. Leave enough for each
+/// spillable hash join to open its first run while the replica is live.
+/// A relay returns only a receipt on the coordinator, so all relay owners can run at once.
+priv fn replica_allowance(plan: ExchangePlan, room: u64, cap: u64, owners: u64, terminal: bool, reserve: u64) -> u64 {
+    let lane = if terminal { exchange_transition(plan) } else { receipt_lane(false, 0) }
+    let active = std.num.max(1, std.num.min(owners, room / lane))
+    std.num.min(cap, std.u64.saturating_sub(room / active, reserve))
+}
+
+/// A worker reports decoded bytes, whereas a coordinator writer received
+/// Arrow IPC. In either case a decoded column holds at least a word per row.
+priv fn sealed_state(task: ExchangeTask, reply: ExchangeReply, direct: bool) -> u64 {
+    if reply.rows == 0 { return 0 }
+    let fixed = std.u64.saturating_mul(reply.rows, 8 * task.types.len())
+    replica_state(reply.rows, std.num.max(fixed, if direct { reply.decoded } else { reply.ipc }))
+}
+
+/// Spilling needs one run of each build. The receipt covers every run,
+/// so bound the live part by the writer's row, cell and text limits. A
+/// wide text payload may require more than the planner's 32 bytes per row.
+priv fn sealed_run_state(types: Vec<exec.Type>, rows: u64, state: u64) -> u64 {
+    let n = exchange_run_rows(rows, types.len())
+    let estimate = replica_state(n, n * exchange_row_width(types))
+    if !types.contains(.Text) { return estimate }
+    let bound = replica_state(n, 9 * n * types.len() + EXCHANGE_TEXT_BYTES)
+    std.num.min(bound, std.num.max(estimate, state))
+}
+
+/// With n balanced workers, keeping the probe at its producers and reading
+/// every build run on each worker costs (n-1)B remote bytes. Reading both
+/// by hash costs (1-1/n)(P+B). Use encoded sizes for this comparison and
+/// expanded bytes for admission. Shared storage locality is an estimate.
+priv fn prefer_replica(probe: u64, build: u64, workers: u64, state: u64, room: u64) -> bool {
+    workers >= 2 && build > 0 && state <= room && probe > std.u64.saturating_mul(workers - 1, build)
+}
+
+/// Only a terminal mergeable reduction can give up key ownership here.
+/// The original hash routes remain available until all owner statements
+/// fit. Reordering tasks for a runtime filter does not change their side.
+priv fn broadcast_join(plan: ExchangePlan, routes: Vec<Vec<Destination>>, tasks: Vec<ExchangeTask>,
+    made: Vec<ExchangeReply>, room: u64) -> Option<(Vec<ExchangeTask>, u64, u64)>
+{
+    if plan.kind != "join" || plan.inputs.len() != 2 || plan.combine is .None || plan.reduction.len() == 0 ||
+        plan.check_keys.len() > 0 || plan.top > 0 || plan.null_aware || !(plan.join is .Inner | .Left | .Semi | .Anti) ||
+        routes.len() < 2 || tasks.len() != made.len() { return .None }
+    let bytes: Vec<u64> = [0, 0]
+    let state: Vec<u64> = [0, 0]
+    for i in 0..tasks.len() {
+        let .Some(side) = tasks[i].input else { return .None }
+        let .Some(s) = made[i].spill else { return .None }
+        if side > 1 || !s.closed || s.failed || s.streaming || s.broadcast || s.retained is .Some(_) ||
+            s.paths.len() != routes.len() || made[i].retries > 0 { return .None }
+        bytes[side] = std.u64.saturating_add(bytes[side], s.bytes)
+        state[side] = std.u64.saturating_add(state[side], sealed_state(tasks[i], made[i], true))
+    }
+    let build: u64 = if plan.join == .Inner && bytes[0] < bytes[1] { 0 } else { 1 }
+    let probe: u64 = 1 - build
+    if !prefer_replica(bytes[probe], bytes[build], routes.len(), state[build], room) { return .None }
+    // A single hash owner may be empty while the replicated build is not.
+    // Complete the build first and give every producer exactly one probe split.
+    let whole = combined_input(routes, build)
+    let split: Vec<Vec<Destination>> = [[Destination {}, Destination {}] for _ in 0..routes.len()]
+    for i in 0..tasks.len() {
+        if tasks[i].input != .Some(probe) { continue }
+        let worker = tasks[i].worker
+        if worker >= split.len() || split[worker][probe].rows > 0 { return .None }
+        let .Some(s) = made[i].spill else { return .None }
+        split[worker][probe].rows = made[i].rows
+        for paths in s.paths { split[worker][probe].files.append_cloned(paths) }
+    }
+    for pair in mut split {
+        if pair[probe].rows == 0 { return .None }
+        pair[build] = whole.clone()
+    }
+    // A longer replicated file list can exceed the SQL size limit.
+    let .Ok(owners) = try owner_tasks(plan, split) else { return .None }
+    .Some((move owners, build, state[build]))
+}

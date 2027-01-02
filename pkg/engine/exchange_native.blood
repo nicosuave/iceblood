@@ -1,0 +1,109 @@
+/// A scan, projection or join can feed the partitioner directly from its
+/// execution outlet. Only the final receipt leaves the worker via Arrow.
+namespace engine
+
+/// Prefix files grow upwards from zero, suffix files downwards from 8191.
+/// Leave a gap for the receiver's end-of-prefix check. Keep only the last
+/// batch of suffix blocks until the seal. Older ones go out with the next batch.
+priv fn queue_lanes(mut s: ExchangeSpill, logical: u64, n: u64, move data: Vec<u8>) fails { exec.Error } {
+    let d = logical % s.rows.len()
+    let early = logical < s.rows.len()
+    let count = s.paths[d].len()
+    if count >= 8191 || data.len() < 12 || data.len() > 16_777_216 { fail wrong("distributed shuffle block limit exceeded") }
+    if data.len() > s.quota - s.bytes { fail .Disk { what: "distributed exchange exceeds spill quota of ${s.quota} bytes" } }
+    let run = if early { s.early_runs[d] } else { 8191 - (count - s.early_runs[d]) }
+    s.bytes += data.len()
+    s.sent[d] += data.len()
+    s.rows[d] += n
+    s.paths[d].push("$d-$run.parquet")
+    if early {
+        s.early_runs[d] += 1
+        s.early_rows[d] += n
+        s.early_bytes[d] += data.len()
+    }
+    let block = ShuffleBlock { first: d, end: d + 1, run: run, data: move data }
+    if early { s.outgoing.push(move block) } else { s.deferred.push(move block) }
+}
+
+priv fn take_remainder(slot: view std.sync.Mutex<Option<Answer>>) -> Option<Answer> {
+    slot.with(|mut x: Option<Answer>| -> Option<Answer> { std.mem.take(mut x) })
+}
+
+/// The sink cannot seal a prefix until the statement succeeded. It owns the
+/// remaining answer after that point. Shut the flow on every writer failure to
+/// wake producers waiting for space, then join before dropping either side.
+priv fn execute_native(p: PartitionRequest, dir: str, id: str, width: u64, mut l: Lake, pool: objstore.Pool, most: Limits, peers: Vec<str>, token: str) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let f = std.sync.Shared.new<exec.Flow>(exec.Flow.for_batches())
+    defer exec.drop_flow(move f)
+    let slot = std.sync.Mutex.new<Option<Answer>>(.None)
+    let (ran, written): (Result<(), Error>, Result<(ExchangeSpill, u64), Error>) = scope {
+        let sink: std.tasks.Task<Result<(ExchangeSpill, u64), Error>, std.tasks.NoError> = fork {
+            let out = try drain_exchange(p, dir, id, width, pool, peers, token, f, slot)
+            if out is .Err(_) { f.with(|x: exec.Flow| { if !x.is_over() { x.shut() } }) }
+            move out
+        }
+        let ran: Result<(), Error> = try {
+            let a = execute_task(p.statement, [], mut l, pool, most, .Some(f), p.operators)?
+            f.with(|x: exec.Flow| {
+                if !x.has_any() { x.head(exec.Heading { names: a.names.clone(), types: a.types.clone() }) }
+                x.open()
+            })
+            let one: Vec<Answer> = [move a]
+            slot.with(|mut x: Option<Answer>| { x = one.try_pop() })
+        }
+        f.with(|x: exec.Flow| { x.end(ran is .Ok(_)) })
+        (move ran, sink.join_ok())
+    }
+    if slot.into_inner() is .Some(left) { left.close() }
+    if ran is .Err(e) && !f.with(|x: exec.Flow| -> bool { x.is_shut() }) { fail e.clone() }
+    let (s, bytes) = written?
+    ran?
+    partition_receipt(s, bytes)
+}
+
+priv fn drain_exchange(p: PartitionRequest, dir: str, id: str, width: u64, pool: objstore.Pool, peers: Vec<str>, token: str,
+                       f: std.sync.Shared<exec.Flow>, slot: view std.sync.Mutex<Option<Answer>>) -> (ExchangeSpill, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let sender = ShuffleSender { path: "/v1/shuffle/${p.query}/block/${p.index}/$id", clients: Vec.new_linear<client.Client>() }
+    defer close_sender(move sender)
+    start_sender(mut sender, peers, token, "/v1/shuffle/${p.query}/begin/${p.index}/$id", pool)?
+    let _ = f.with(|x: exec.Flow| -> bool { x.wait_first() })
+    let h = f.with(|x: exec.Flow| -> exec.Heading { x.heading() })
+    if h.names.len() != p.types.len() || h.types.len() != p.types.len() { fail said("invalid native exchange heading") }
+    for i in 0..h.names.len() {
+        if h.names[i] != "c$i" || !exchange_value_type(h.types[i]) { fail said("unexpected native column c$i") }
+    }
+    let s = partition_layout(p, dir, width, h.types)?
+    let remaining = p.max_rows
+    let bytes: u64 = 0
+    loop {
+        check_stopped(pool)?
+        let .Some(got) = f.with(|x: exec.Flow| -> Option<exec.Got> { x.take(0) }) else { continue }
+        if got is .End { break }
+        let .Batch(m) = move got else { fail said("incomplete native batch stream") }
+        let .Some(b) = move m.native else { fail said("expected native columns") }
+        if b.rows.n > p.max_rows - s.live_rows || b.rows.cols.len() != h.types.len() {
+            fail said("invalid distributed exchange batch")
+        }
+        s.live_rows += b.rows.n
+        s.batches += 1
+        bytes = std.u64.saturating_add(bytes, b.bytes)
+        if p.relay is .Some(r) {
+            check_relay(r, b.rows, b.words, mut remaining)?
+            b.rows.cols.truncate(r.visible)
+        }
+        spill_exchange(mut s, b.rows, b.words) catch { e => fail located("", e) }
+        send_blocks(mut sender, mut s, pool)?
+        if !f.with(|x: exec.Flow| -> bool { x.is_over() }) { s.in_flight = sender.acknowledged.len() }
+    }
+    if s.live_rows != f.with(|x: exec.Flow| -> u64 { x.rows() }) { fail said("lost native exchange rows") }
+    let .Some(a) = take_remainder(slot) else { fail said("missing native exchange remainder") }
+    defer a.close()
+    if a.types != h.types || a.names != h.names { fail said("native exchange heading changed") }
+    s.checked = p.max_rows - remaining
+    let rest = write_exchange_answer(mut a, mut s, p.max_rows, pool, p.relay, mut sender)?
+    (move s, std.u64.saturating_add(bytes, rest))
+}

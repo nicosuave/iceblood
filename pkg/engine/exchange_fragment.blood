@@ -1,0 +1,275 @@
+/// Version two adds bound operator tasks. Both payload kinds use UTC microseconds, binary text equality, canonical
+/// DOUBLE equality, ordered XXH64 keys and the fixed 256-bucket mapping.
+/// A changed semantic contract must advertise a new version.
+namespace engine
+
+pub const EXCHANGE_CODEC: u64 = 2
+pub const FOLDED_RELAYS: str = "folded-relays"
+
+/// IDs identify outputs of this fragment, never a worker's local context.
+@derive(std.Json)
+priv struct FragmentColumn {
+    pub id: u64,
+    pub kind: str,
+    pub precision: u64 = 0,
+    pub scale: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ScanFragment {
+    pub version: u64,
+    pub columns: Vec<FragmentColumn>,
+    pub partition_by: Vec<u64>,
+    pub sql: str,
+    /// One identity for both encodings. Only a native request needs the
+    /// digest of the SQL it replaced. Older v2 envelopes omitted both.
+    @std.Json(omit_empty: true) pub revision: str = "",
+    @std.Json(omit_empty: true) pub sql_digest: str = "",
+    @std.Json(omit_empty: true) pub native_decline: str = "",
+}
+
+/// Bind physical routing in hash order after the final projection is known.
+/// Quotas, host and attempt do not change the computation.
+priv fn scan_revision(f: ScanFragment, digest: str, rows: u64, partial: bool) -> str {
+    let layout = "${f.version}/$digest/$rows/$partial"
+    for c in f.columns { layout.push("/${std.json.encode(c)}") }
+    layout.push("/keys")
+    for key in f.partition_by { layout.push("/$key") }
+    journal_hash(layout)
+}
+
+priv fn fragment_column(id: u64, typ: exec.Type) -> FragmentColumn fails { exec.Error } {
+    if !exchange_value_type(typ) { fail wrong("unsupported scan fragment type") }
+    if typ is .Decimal { precision, scale } {
+        return FragmentColumn { id: id, kind: "DECIMAL", precision: precision.to_u64(), scale: scale.to_u64() }
+    }
+    FragmentColumn { id: id, kind: typ.name() }
+}
+
+priv fn fragment_type(c: FragmentColumn) -> str fails { Error } {
+    if c.kind == "DECIMAL" {
+        if c.precision == 0 || c.precision > 18 || c.scale > c.precision { fail said("invalid fragment decimal") }
+        return "DECIMAL(${c.precision},${c.scale})"
+    }
+    if c.precision != 0 || c.scale != 0 || !(c.kind is "BOOLEAN" | "BIGINT" | "DOUBLE" | "VARCHAR" | "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMP WITH TIME ZONE") {
+        fail said("unsupported scan fragment type")
+    }
+    c.kind.clone()
+}
+
+/// Move projection types, keys and SQL into one authoritative payload.
+/// A legacy worker sees an empty statement and cannot run a partial plan.
+priv fn bind_fragment(mut p: PartitionRequest, side: ExchangeInput) fails { exec.Error } {
+    if side.ids.len() == 0 || side.ids.len() > WORKER_COLUMNS || side.ids.len() != side.types.len() ||
+        side.types.len() != p.types.len() || has_twice(side.ids) || side.keys != p.keys ||
+        p.keys.len() == 0 || has_twice(p.keys) || p.fragment is .Some(_) || p.operators is .Some(_) ||
+        p.relay is .Some(_) || p.retain is .Some(_) || !p.statement.starts_with("SELECT ") || p.statement.len() > WORKER_STATEMENT { fail wrong("invalid bound fragment input") }
+    let columns: Vec<FragmentColumn> = []
+    for i in 0..side.ids.len() {
+        if side.types[i].name() != p.types[i] { fail wrong("fragment input type changed") }
+        columns.push(fragment_column(side.ids[i], side.types[i])?)
+    }
+    let keys: Vec<u64> = []
+    for k in p.keys {
+        if k >= side.ids.len() { fail wrong("missing bound fragment key") }
+        keys.push(side.ids[k])
+    }
+    p.types.clear()
+    p.keys.clear()
+    let sql = std.mem.take(mut p.statement)
+    let f = ScanFragment { version: EXCHANGE_CODEC, columns: move columns, partition_by: move keys, sql: move sql }
+    f.revision = scan_revision(f, journal_hash(f.sql), p.max_rows, p.partial_groups)
+    p.fragment = .Some(move f)
+}
+
+priv fn decode_fragment(mut p: PartitionRequest) fails { Error } {
+    let .Some(f) = std.mem.take(mut p.fragment) else {
+        if p.operators is .Some(_) { fail said("native fragment requires a typed envelope") }
+        return
+    }
+    if f.version != EXCHANGE_CODEC || f.columns.len() == 0 || f.columns.len() > WORKER_COLUMNS ||
+        f.partition_by.len() == 0 || f.partition_by.len() > f.columns.len() || has_twice(f.partition_by) ||
+        p.statement.len() > 0 || p.types.len() > 0 || p.keys.len() > 0 || p.relay is .Some(_) || p.retain is .Some(_) {
+        fail said("invalid typed scan fragment")
+    }
+    let ids: Vec<u64> = []
+    for column in f.columns {
+        if ids.contains(column.id) { fail said("duplicate scan fragment output") }
+        ids.push(column.id)
+        p.types.push(fragment_type(column)?)
+    }
+    for key in f.partition_by {
+        let .Some(pos) = place_in(ids, key) else { fail said("missing scan fragment output") }
+        p.keys.push(pos)
+    }
+    if std.mem.take(mut p.operators) is .Some(op) {
+        if f.sql.len() != 0 || f.native_decline.len() != 0 || p.partial_groups || op.outputs != ids ||
+            op.types != p.types || op.rows != p.max_rows || std.json.encode(op).len() > 524_288 {
+            fail said("invalid native fragment envelope")
+        }
+        if f.revision.len() > 0 || f.sql_digest.len() > 0 || op.binding.len() > 0 {
+            if f.sql_digest.len() != 64 || f.revision != scan_revision(f, f.sql_digest, p.max_rows, false) {
+                fail said("invalid native fragment envelope")
+            }
+            if !operator_matches(mut op, f.sql_digest) { fail said("invalid native fragment program") }
+        }
+        p.operators = .Some(move op)
+    } else {
+        if !f.sql.starts_with("SELECT ") || f.sql.len() > WORKER_STATEMENT || f.sql_digest.len() != 0 ||
+            (f.revision.len() != 0 && f.revision != scan_revision(f, journal_hash(f.sql), p.max_rows, p.partial_groups)) {
+            fail said("invalid typed SQL fragment")
+        }
+        p.statement = move f.sql
+    }
+}
+
+priv fn needs_exchange_codec(w: WorkerPool) -> bool {
+    w.worker_writes && (w.typed_fragments || w.reuse || w.filters || w.adaptive_groups || w.adaptive_stages || w.durable_id.len() > 0 || w.distributed_writes)
+}
+
+/// Probe the full peer set before opening any attempt, and check the actual
+/// connections again in case a worker has been replaced since discovery.
+priv fn check_exchange_codec(info: client.ServerInfo, folded: bool = false) fails { exec.Error } {
+    if info.name != "iceblood" || info.version != version.NUMBER || info.exchange_codec != EXCHANGE_CODEC {
+        fail wrong("incompatible worker exchange codec, expected version $EXCHANGE_CODEC")
+    }
+    if folded && !info.features.contains(FOLDED_RELAYS) { fail wrong("worker does not support folded exchange relays") }
+}
+
+priv fn probe_exchange_worker(w: WorkerPool, url: str, stop: client.Cancellation) -> Option<bool>
+    needs { objstore.Host } fails { exec.Error }
+{
+    let cfg = client.Config { url: url.clone(), token: w.token.clone() }
+    let (c, info) = client.Client.connect(cfg, .Some(stop)) catch { e => {
+        if movable_exchange(w) && unreachable_worker(w, e) { return .None }
+        fail remote_error(e)
+    } }
+    c.close()
+    if needs_exchange_codec(w) { check_exchange_codec(info)? }
+    else if info.name != "iceblood" || info.version != version.NUMBER { fail wrong("different engine version at exchange worker") }
+    .Some(info.features.contains(FOLDED_RELAYS))
+}
+
+priv fn preflight_exchange(w: WorkerPool, pool: objstore.Pool) -> Vec<u64>
+    needs { std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (unavailable, _) = exchange_capabilities(w, pool)?
+    move unavailable
+}
+
+/// Bounding the pre-planning discovery probe avoids delaying error paths when a peer stalls on `/v1/server`.
+priv const DISCOVERY_PROBE_NS: u64 = 2_000_000_000
+
+/// Keep the smallest advertised memory and thread count over reachable workers.
+/// A worker that omits a field falls back to the coordinator's own number.
+priv fn summarize_worker_caps(infos: Vec<Option<client.ServerInfo>>, coord_mem: u64, coord_threads: u64) -> (Option<u64>, Option<u64>) {
+    let any_mem: bool = false
+    let min_mem: u64 = std.u64.MAX
+    let any_threads: bool = false
+    let min_threads: u64 = std.u64.MAX
+    for got in infos {
+        let .Some(info) = got else { continue }
+        if info.worker_memory_bytes is .Some(m) && m > 0 {
+            any_mem = true
+            min_mem = std.num.min(min_mem, m)
+        } else if coord_mem < std.u64.MAX {
+            min_mem = std.num.min(min_mem, coord_mem)
+        }
+        if info.worker_threads is .Some(t) && t > 0 {
+            any_threads = true
+            min_threads = std.num.min(min_threads, t)
+        } else if coord_threads > 0 {
+            min_threads = std.num.min(min_threads, coord_threads)
+        }
+    }
+    (if any_mem && min_mem < std.u64.MAX { .Some(min_mem) } else { .None },
+     if any_threads && min_threads < std.u64.MAX { .Some(min_threads) } else { .None })
+}
+
+/// Probe `/v1/server` on all pool endpoints once before planning. Populates advertised
+/// worker memory and thread limits, and caches preflight/codec capabilities when every
+/// reachable peer passes cleanly so execution needs no extra round trip. Unreachable or
+/// incompatible peers leave `preflighted = false` so execution keeps today's errors/timeouts.
+priv fn discover_workers(mut w: WorkerPool, coord_mem: u64, coord_threads: u64, pool: objstore.Pool)
+    needs { std.tasks.Tasks, objstore.Host }
+{
+    if w.probed || pool.stopped() { return }
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    let peers: Vec<str> = exchange_peers(w).to_owned()
+    let peer_count = peers.len()
+    if peer_count == 0 { w.probed = true; return }
+    let indices: Vec<u64> = [i for i in 0..peer_count]
+    let probes = all_at_once<Result<client.ServerInfo, client.Error>>(indices, |i: u64| -> Result<client.ServerInfo, client.Error> {
+        let cfg = client.Config { url: peers[i].clone(), token: w.token.clone() }
+        try client.Client.probe(cfg, DISCOVERY_PROBE_NS, .Some(stop))
+    })
+    w.probed = true
+    let infos: Vec<Option<client.ServerInfo>> = []
+    let unavailable: Vec<u64> = []
+    let folded: bool = true
+    let clean: bool = true
+    let need_codec = needs_exchange_codec(w)
+    let movable = movable_exchange(w)
+    let i: u64 = 0
+    for probe in move probes {
+        match move probe {
+            .Ok(info) => {
+                let valid = if need_codec {
+                    (try check_exchange_codec(info)).is_ok()
+                } else { info.name == "iceblood" && info.version == version.NUMBER }
+                if !valid { clean = false }
+                if !info.features.contains(FOLDED_RELAYS) { folded = false }
+                infos.push(.Some(move info))
+            }
+            .Err(e) => {
+                folded = false
+                if movable && unreachable_worker(w, e) {
+                    unavailable.push(i)
+                } else {
+                    clean = false
+                }
+                infos.push(.None)
+            }
+        }
+        i += 1
+    }
+    let (mem, threads) = summarize_worker_caps(infos, coord_mem, coord_threads)
+    w.worker_memory = mem
+    w.worker_threads = threads
+    if clean && (unavailable.len() < peer_count || w.durable_id.len() > 0) {
+        w.unavailable = move unavailable
+        w.folded_relays = folded
+        w.preflighted = true
+    }
+}
+
+/// Probe physical endpoints once, in parallel, before computing any placements.
+/// Durable recovery may restore all winners without opening a new attempt.
+priv fn exchange_capabilities(w: WorkerPool, pool: objstore.Pool) -> (Vec<u64>, bool)
+    needs { std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    let peers: view Vec<str> = exchange_peers(w)
+    let indices: Vec<u64> = [i for i in 0..peers.len()]
+    let probes = all_at_once<Result<Option<bool>, exec.Error>>(indices, |i: u64| -> Result<Option<bool>, exec.Error> {
+        try probe_exchange_worker(w, peers[i], stop)
+    })
+    let (unavailable, folded) = relay_capabilities(move probes)?
+    if unavailable.len() == peers.len() && w.durable_id.len() == 0 { fail wrong("no reachable distributed exchange workers") }
+    (move unavailable, folded)
+}
+
+/// An unreachable peer may become a retry target. Until every endpoint
+/// advertises the folded map, keep widths that divide the writer count.
+priv fn relay_capabilities(move probes: Vec<Result<Option<bool>, exec.Error>>) -> (Vec<u64>, bool) fails { exec.Error } {
+    let unavailable: Vec<u64> = []
+    let folded = probes.len() > 0
+    let i: u64 = 0
+    for probe in move probes {
+        let feature = probe?
+        if feature is .None { unavailable.push(i) }
+        if feature != .Some(true) { folded = false }
+        i += 1
+    }
+    (move unavailable, folded)
+}

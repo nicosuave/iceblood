@@ -1,0 +1,201 @@
+/// Workers with a separate S3 warehouse grant can create immutable table
+/// data files. The coordinator owns all manifests and metadata publication.
+namespace engine
+
+@derive(std.Json)
+priv struct TableSink {
+    pub ids: Vec<i32>,
+    pub names: Vec<str>,
+    pub required: Vec<bool>,
+    pub partitions: Vec<u64>,
+    pub target: u64,
+    @std.Json(omit_empty: true) pub data_root: str = "",
+}
+
+priv fn check_table_sink(p: PartitionRequest, t: TableSink, warehouse: str = "") fails { Error } {
+    if p.store.len() > 0 {
+        if warehouse.len() == 0 || !recovery_prefix(t.data_root) || !t.data_root.starts_with("$warehouse/") ||
+            !t.data_root.ends_with("/data") || t.data_root.len() <= warehouse.len() + 5 {
+            fail said("worker write prefix mismatch")
+        }
+    } else if t.data_root.len() > 0 { fail said("direct table writes require S3 recovery") }
+    let width = p.types.len()
+    if width == 0 || width > WORKER_COLUMNS || t.ids.len() != width || t.names.len() != width ||
+        t.required.len() != width || t.target == 0 || t.target > std.i64.MAX.to_u64() ||
+        p.collect_domain || p.partial_groups || p.shuffle is .Some(_) || p.relay is .Some(_) ||
+        p.retain is .Some(_) || p.bounds.len() > 0 || t.partitions.len() > width || has_twice(t.partitions) {
+        fail said("invalid distributed table sink")
+    }
+    for i in 0..width {
+        if t.ids[i] <= 0 || t.ids[i] > 2147483447 || t.names[i].len() == 0 || t.names[i].contains("\0") {
+            fail said("invalid distributed table field")
+        }
+        for j in 0..i {
+            if t.ids[j] == t.ids[i] || t.names[j] == t.names[i] { fail said("duplicate distributed table field") }
+        }
+    }
+    for c in t.partitions { if c >= width { fail said("invalid distributed table partition") } }
+}
+
+/// Charge a new file including its header, subsequent row groups and then its
+/// footer. Each charge precedes any upload of those bytes by FileSink.
+@derive(Copy)
+priv struct StageQuota {
+    priv room: u64,
+    priv files: u64 = 0,
+}
+
+priv fn charge_stage(mut staged: Option<StageQuota>, fresh: bool, bytes: u64) fails { Error } {
+    let .Some(prior) = staged else { fail said("missing distributed file budget") }
+    let q = prior
+    if fresh {
+        if q.files >= 8192 { fail said("distributed table sink exceeds 8192 files") }
+        q.files += 1
+    }
+    if bytes > q.room { fail said("distributed table sink exceeds spill quota") }
+    q.room -= bytes
+    staged = .Some(q)
+}
+
+priv fn table_sink_fields(t: TableSink, a: Answer) -> Vec<tabular.Field> fails { Error } {
+    if a.types.len() != t.ids.len() || a.names.len() != t.ids.len() || a.ids.len() != t.ids.len() {
+        fail said("unexpected distributed table sink width")
+    }
+    let fields: Vec<tabular.Field> = []
+    for i in 0..t.ids.len() {
+        if a.names[i] != "c$i" || !exchange_value_type(a.types[i]) { fail said("unexpected table sink column c$i") }
+        let typ = stored_type(a.types[i]) catch { e => fail located("", e) }
+        fields.push(tabular.Field {
+            id: t.ids[i], name: t.names[i].clone(), typ: typ, required: t.required[i], initial: .Null, nested: [],
+        })
+    }
+    move fields
+}
+
+priv fn fill_table_sink(mut k: FileSink, mut a: Answer, by: Vec<exec.Split>, pool: objstore.Pool, workers: u64) -> Vec<iceberg.FileRecord>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let left = a.rows()
+    let at = Piece { rows: EXCHANGE_ROWS, unordered: true }
+    while a.open_piece(mut at)? {
+        let n = a.rows()
+        if n > left || n > std.u32.MAX.to_u64() { fail said("invalid table sink piece size") }
+        left -= n
+        let start: u64 = 0
+        while start < n {
+            check_stopped(pool)?
+            let end = std.num.min(start + EXCHANGE_ROWS, n)
+            let p = Picked {}
+            if start > 0 || end < n { p.rows = [i.to_u32() for i in start..end] }
+            let spread = spread_by(a, p, by)
+            if spread.parts.len() > 8192 { fail said("distributed table sink exceeds 8192 partitions") }
+            k.add(a, p, spread, pool, workers)?
+            start = end
+        }
+    }
+    a.rewind(at)
+    if left != 0 { fail said("incomplete distributed table sink input") }
+    check_stopped(pool)?
+    k.finish(pool)?
+}
+
+priv fn stage_table_files(mut a: Answer, mut s: ExchangeSpill, limit: u64, t: TableSink, pool: objstore.Pool, most: Limits) -> Vec<iceberg.FileRecord>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if a.rows() > limit { fail said("distributed table sink returned too many rows") }
+    let fields = table_sink_fields(t, a)?
+    let by: Vec<exec.Split> = [exec.Split { column: i, typ: fields[i].typ, transform: .Identity } for i in t.partitions]
+    let layout = Layout { base: "${s.dir}/data", most_bytes: t.target }
+    let k = FileSink.new(layout, fields, Picked {})?
+    k.staged = .Some(StageQuota { room: s.quota })
+    k.room = std.num.min(k.room, most.memory / 8)
+    k.batch = std.num.min(k.batch, most.memory / 16)
+    let files = fill_table_sink(mut k, mut a, by, pool, most.scan.workers) catch { e => {
+        k.undo(pool)
+        fail e
+    } }
+    let .Some(q) = k.staged else { fail said("missing table file totals") }
+    if files.len() != q.files { fail said("incorrect distributed table file count") }
+    for f in mut files {
+        check_stopped(pool)?
+        if f.rows <= 0 || f.rows.to_u64() > a.rows() - s.rows[0] || f.size <= 0 || f.size.to_u64() > s.quota - s.bytes {
+            fail said("invalid distributed table file totals")
+        }
+        let path = "${s.dir}/0-${s.paths[0].len()}.parquet"
+        std.sys.Fs.rename(f.url, path) catch { e => fail said("cannot finalize staged data file: $e") }
+        f.url = path.clone()
+        s.paths[0].push(move path)
+        s.rows[0] += f.rows.to_u64()
+        s.bytes += f.size.to_u64()
+    }
+    if s.rows[0] != a.rows() || s.bytes != s.quota - q.room { fail said("incomplete distributed table files") }
+    finish_spill(mut s) catch { e => fail located("", e) }
+    move files
+}
+
+/// Both sides reconstruct the URL from the request and the attempt id.
+/// The worker chooses no directory and the inventory carries no file names.
+priv fn table_object(data_root: str, query: str, index: u64, attempt: str, file: u64) -> str {
+    "$data_root/iceblood-$query-$index-$attempt-$file.parquet"
+}
+
+/// Read only the Thrift footer and trailing length and magic. Check it
+/// against the writer's own counts and partition before sending any data.
+priv fn table_footer(t: TableSink, table: tabular.Table, f: iceberg.FileRecord, room: u64)
+    -> str needs { std.sys.Fs } fails { Error }
+{
+    if f.size < 12 || f.rows <= 0 || f.partition.len() != t.partitions.len() {
+        fail said("invalid distributed table file")
+    }
+    let size = f.size.to_u64()
+    let len = parquet.footer_length(local_part(f.url, size - 8, 8)?)
+    if len > size - 4 || (len + 2) / 3 * 4 > room { fail said("distributed table footer exceeds inventory budget") }
+    let footer = local_part(f.url, size - len, len)?
+    let got = parquet.read_metadata_for(footer, size, .None) catch { _ => fail said("invalid distributed Parquet footer") }
+    let .Ok(meta) = move got else { fail said("incomplete distributed Parquet footer") }
+    let m = measure(meta, table)
+    if !m.ids || m.has != t.ids || m.rows != f.rows { fail said("distributed table footer disagrees with writer") }
+    for k in 0..t.ids.len() {
+        if t.required[k] && of_id(m.nulls, t.ids[k]) != .Some(0) { fail said("missing required values in distributed file") }
+    }
+    for i in 0..t.partitions.len() {
+        let id = t.ids[t.partitions[i]]
+        let value: view tabular.Datum = f.partition[i]
+        if value == .Null {
+            if of_id(m.nulls, id) != .Some(m.rows) { fail said("invalid distributed null partition") }
+        } else if !m.exact.contains(id) || of_id(m.nulls, id) != .Some(0) ||
+            of_id(m.lows, id) != .Some(value.to_owned()) || of_id(m.highs, id) != .Some(value.to_owned()) {
+            fail said("distributed table file crosses partition boundary")
+        }
+    }
+    std.enc.base64_str(footer, .Standard)
+}
+
+/// A failed upload can leave an unreferenced object. Never remove a final
+/// key on an ambiguous response, even when this attempt has been cancelled.
+priv fn upload_table_files(s: ExchangeSpill, p: PartitionRequest, t: TableSink, id: str,
+    files: Vec<iceberg.FileRecord>, table: tabular.Table, pool: objstore.Pool)
+    -> Vec<u8> needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !s.closed || s.failed || s.streaming || s.paths[0].len() != files.len() {
+        fail said("incomplete distributed table writer")
+    }
+    let inv = RunInventory { attempt: id.clone(), counts: s.rows.clone(), runs: [paths.len() for paths in s.paths], files: [] }
+    // Leave room for the journal's task key, generation and owner counts.
+    let owner = record_writer(p, t, id, files, pool)?
+    let room = RECORD_LIMIT - 65_536
+    for k in 0..files.len() {
+        check_stopped(pool)?
+        let f: view iceberg.FileRecord = files[k]
+        let saved = file_info(f.url) catch { e => fail located("", e) }
+        if saved.bytes != f.size.to_u64() { fail said("distributed table file changed size") }
+        saved.footer = table_footer(t, table, f, room)?
+        let url = table_object(t.data_root, p.query, p.index, id, k)
+        saved.tag = pool.create_table_file(url, f.url, saved.bytes, owner, "${p.store}/uploads/$id-$k") catch { e => fail said(objstore.error_text(e)) }
+        let bytes = std.json.encode(saved).len() + 1
+        if bytes > room { fail said("distributed table inventory too large") }
+        room -= bytes
+        inv.files.push(move saved)
+    }
+    put_inventory(pool, "${p.store}/p${p.index}-$id", inv) catch { e => fail located("", e) }
+}

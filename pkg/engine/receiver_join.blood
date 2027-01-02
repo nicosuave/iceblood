@@ -1,0 +1,114 @@
+/// Incremental inner join on the first BIGINT column. All left runs build
+/// one table before any right run probes it. A failed attempt keeps no output.
+namespace engine
+
+priv struct ReceiverJoin {
+    priv keys: exec.Groups,
+    priv left: exec.Rows,
+    /// One-based row numbers. Zero terminates a key's chain.
+    priv heads: Vec<u32> = [],
+    priv previous: Vec<u32> = [],
+}
+
+priv fn receiver_join() -> ReceiverJoin {
+    ReceiverJoin { keys: exec.Groups.new(1, 16), left: exec.Rows.of(0, []) }
+}
+
+/// Reserve the initial direct or hash table and batch scratch. Even when all
+/// rows are distinct, allow eight hash slots per key, the old slots at rehash,
+/// keys, null marks and both chain vectors. Columns include growth and validity.
+priv fn receiver_build_bytes(n: u64, width: u64) -> u64 {
+    524_288 + n * (160 + 32 * width)
+}
+
+priv fn receive_build(mut j: ReceiverJoin, spec: ReceiverSpec, rows: exec.Rows, budget: u64) fails { exec.Error } {
+    let width = spec.widths[0]
+    if rows.cols.len() != width { fail wrong("unexpected receiver build width") }
+    let total = j.left.n + rows.n
+    if total > std.u32.MAX.to_u64() || receiver_build_bytes(total, width) > budget { fail wrong("receiver capacity") }
+    if j.left.cols.len() == 0 { j.left.cols = [exec.Col.new(.Int, 0) for _ in 0..width] }
+    for k in 0..width { j.left.cols[k].join(rows.cols[k]) }
+    let key: Vec<exec.Reg> = [exec.Reg.new()]
+    let ids = Vec.filled<u32>(exec.BATCH, 0)
+    let from: u64 = 0
+    while from < rows.n {
+        let n = std.num.min(exec.BATCH, rows.n - from)
+        key[0].load(rows.cols[0], from, n)
+        if !j.keys.assign_rows(key, [0], n, mut ids) { fail wrong("receiver capacity") }
+        for i in 0..n {
+            let id = ids[i].to_u64()
+            if id == j.heads.len() { j.heads.push(0) }
+            j.previous.push(j.heads[id])
+            j.heads[id] = j.previous.len().to_u32()
+        }
+        from += n
+    }
+    j.left.n = total
+}
+
+@inline(always)
+priv fn receiver_matches(left: exec.Rows, l: u64, right: exec.Rows, r: u64, comparisons: Vec<ReceiverPredicate>) -> bool {
+    for p in comparisons {
+        let a: view exec.Col = left.cols[p.left]
+        let b: view exec.Col = right.cols[p.right]
+        if !a.has(l) || !b.has(r) { return false }
+        let (x, y) = (a.vals[l], b.vals[r])
+        let ok: bool = match p.op {
+            "eq" => x == y, "lt" => x < y, "le" => x <= y,
+            "gt" => x > y, "ge" => x >= y, "ne" => x != y,
+            _ => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn append_receiver_pair(left: exec.Rows, l: u64, right: exec.Rows, r: u64, outputs: Vec<u64>, mut out: exec.Rows) {
+    let width = left.cols.len()
+    for k in 0..outputs.len() {
+        let x = outputs[k]
+        let c: view exec.Col = if x < width { left.cols[x] } else { right.cols[x - width] }
+        let i = if x < width { l } else { r }
+        out.cols[k].add_one(if c.has(i) { .Some(c.vals[i]) } else { .None })
+    }
+    out.n += 1
+}
+
+priv fn receive_probe(j: ReceiverJoin, spec: ReceiverSpec, rows: exec.Rows, mut out: exec.Rows, budget: u64, pool: objstore.Pool)
+    needs { objstore.Host } fails { exec.Error }
+{
+    if rows.cols.len() != spec.widths[1] || out.cols.len() != spec.outputs.len() || out.cols.len() == 0 {
+        fail wrong("unexpected receiver probe width")
+    }
+    let used = receiver_build_bytes(j.left.n, spec.widths[0])
+    if used > budget { fail wrong("receiver capacity") }
+    let limit = (budget - used) / (32 * out.cols.len())
+    let key: Vec<exec.Reg> = [exec.Reg.new()]
+    let codes = Vec.filled<u64>(exec.BATCH, 0)
+    let guess = Vec.filled<u32>(exec.BATCH, 0)
+    let ids = Vec.filled<i64>(exec.BATCH, 0)
+    let from: u64 = 0
+    let pairs: u64 = 0
+    while from < rows.n {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let n = std.num.min(exec.BATCH, rows.n - from)
+        key[0].load(rows.cols[0], from, n)
+        // same_nulls=false excludes both null keys, including in the direct table.
+        j.keys.find(key, [0], false, n, mut codes, mut guess, mut ids)
+        for i in 0..n {
+            if ids[i] < 0 { continue }
+            let next = j.heads[ids[i].to_u64()]
+            while next != 0 {
+                let l = next.to_u64() - 1
+                next = j.previous[l]
+                pairs += 1
+                if pairs % exec.BATCH == 0 && pool.stopped() { fail .Scan { error: .Cancelled } }
+                if !receiver_matches(j.left, l, rows, from + i, spec.comparisons) { continue }
+                if out.n >= limit { fail wrong("receiver capacity") }
+                append_receiver_pair(j.left, l, rows, from + i, spec.outputs, mut out)
+            }
+        }
+        from += n
+    }
+}

@@ -1,0 +1,312 @@
+/// Each destination has one ordered connection. A slow acknowledgement
+/// holds that connection while the other destinations continue sending.
+namespace engine
+
+priv struct ShuffleBlock {
+    priv first: u64,
+    priv end: u64,
+    priv run: u64,
+    priv data: Vec<u8>,
+}
+
+/// A broadcast keeps a single body until all its destinations have taken it.
+priv struct QueuedRun {
+    priv remaining: u64,
+    priv run: u64,
+    priv data: Vec<u8>,
+    priv batch: u64,
+}
+
+/// Two stacks give each destination a FIFO of indices into the shared runs.
+/// A stalled connection costs one head check per pass, regardless of depth.
+priv struct ShuffleLane {
+    priv newer: Vec<u64> = [],
+    priv older: Vec<u64> = [],
+    priv posted: u64 = 0,
+}
+
+priv struct ShuffleBacklog {
+    priv lanes: Vec<ShuffleLane> = [],
+    priv runs: Vec<QueuedRun> = [],
+    priv free: Vec<u64> = [],
+    priv copies: u64 = 0,
+    priv bytes: u64 = 0,
+    priv turn: u64 = 0,
+}
+
+priv struct ShuffleSender {
+    priv pending: ShuffleBacklog = ShuffleBacklog {},
+    priv acknowledged: Set<u64> = Set.new(),
+    priv path: str,
+    priv clients: Vec<client.Client>,
+    priv posts: Option<client.ShufflePosts> = .None,
+}
+
+priv fn close_sender(move sender: ShuffleSender) needs { objstore.Host } {
+    let ShuffleSender { posts, clients, .. } = move sender
+    if move posts is .Some(w) { w.close() }
+    for c in move clients { c.close() }
+}
+
+priv fn shuffle_client(url: str, token: str, stop: Option<client.Cancellation>) -> client.Client needs { objstore.Host } fails { exec.Error } {
+    let cfg = client.Config { url: url.clone(), token: token.clone() }
+    let (c, info) = client.Client.connect(cfg, stop) catch { e => fail remote_error(e) }
+    if info.name != "iceblood" || info.version != version.NUMBER {
+        c.close()
+        fail wrong("different engine version at shuffle worker")
+    }
+    move c
+}
+
+priv fn start_sender(mut sender: ShuffleSender, peers: Vec<str>, token: str, path: str, pool: objstore.Pool)
+    needs { objstore.Host } fails { Error }
+{
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    for url in peers {
+        let c = shuffle_client(url, token, .Some(stop)) catch { e => fail located("", e) }
+        sender.clients.push(move c)
+    }
+    let w = take_posts(mut sender)?
+    let result: Result<(), client.Error> = try {
+        for d in 0..peers.len() { w.submit(mut sender.clients[d], d, path, [], stop)? }
+        w.drain(mut sender.clients, stop)?
+    }
+    return_posts(mut sender, move w, result)?
+}
+
+/// write_exchange_batch supplies at most one flush of fixed-width cells or
+/// one text batch. A broadcast keeps one buffer and charges every copy.
+priv fn queue_block(mut s: ExchangeSpill, owner: u64, n: u64, move data: Vec<u8>) fails { exec.Error } {
+    // A small compressed run can still exceed the receiver's decoded batch.
+    if !lane_counts(n, 1, data.len()) || n > EXCHANGE_ROWS || n > EXCHANGE_CELLS / s.schema.fields.len() {
+        fail wrong("distributed shuffle block limit exceeded")
+    }
+    if s.native && s.pipelined { return queue_lanes(mut s, owner, n, move data)? }
+    let run = s.paths[owner].len()
+    let end = if s.broadcast { s.rows.len() } else { owner + 1 }
+    if run >= 8192 { fail wrong("distributed shuffle block limit exceeded") }
+    // Reserve all copies before recording a run on any destination.
+    let charge = data.len() * (end - owner)
+    if charge > s.quota - s.bytes { fail .Disk { what: "distributed exchange exceeds spill quota of ${s.quota} bytes" } }
+    s.bytes += charge
+    for d in owner..end {
+        s.sent[d] += data.len()
+        s.rows[d] += n
+        s.paths[d].push("$d-$run.parquet")
+    }
+    s.outgoing.push(ShuffleBlock { first: owner, end: end, run: run, data: move data })
+}
+
+priv fn enqueue_runs(mut q: ShuffleBacklog, owners: u64, batch: u64, move blocks: Vec<ShuffleBlock>) {
+    if q.lanes.len() == 0 { q.lanes = [ShuffleLane {} for _ in 0..owners] }
+    for b in move blocks {
+        let slot = q.free.try_pop() ?? q.runs.len()
+        for d in b.first..b.end { q.lanes[d].newer.push(slot) }
+        q.copies += b.end - b.first
+        q.bytes += b.data.len()
+        let run = QueuedRun { remaining: b.end - b.first, run: b.run, batch: batch, data: move b.data }
+        if slot == q.runs.len() { q.runs.push(move run) } else { q.runs[slot] = move run }
+    }
+}
+
+priv fn next_run(mut lane: ShuffleLane) -> Option<u64> {
+    if lane.older.len() == 0 {
+        if lane.newer.len() == 0 { return .None }
+        std.mem.swap(mut lane.older, mut lane.newer)
+        lane.older.reverse()
+    }
+    .Some(lane.older[lane.older.len() - 1])
+}
+
+/// Only the last submit releases a broadcast body. Each link owns its
+/// transmit buffer until the socket has accepted all its bytes.
+priv fn posted_run(mut q: ShuffleBacklog, d: u64, slot: u64) {
+    let _ = q.lanes[d].older.try_pop()
+    q.lanes[d].posted = q.runs[slot].batch
+    q.copies -= 1
+    q.runs[slot].remaining -= 1
+    if q.runs[slot].remaining == 0 {
+        q.bytes -= q.runs[slot].data.len()
+        q.runs[slot].data = []
+        q.free.push(slot)
+    }
+}
+
+/// Pool the 32 queue entries per destination so a skewed partition can
+/// borrow idle entries. Carry at most 32 MiB of queued bodies and pending
+/// writes across flushes, in addition to the batch being partitioned.
+priv fn shuffle_pressure(q: ShuffleBacklog, room: u64) -> bool {
+    q.copies > 32 * q.lanes.len() || q.bytes > room
+}
+
+priv fn dispatch_blocks(mut w: client.ShufflePosts, mut sender: ShuffleSender, s: ExchangeSpill, drain: bool,
+                        stop: client.Cancellation) needs { objstore.Host } fails { client.Error }
+{
+    w.progress(mut sender.clients, stop, false)?
+    loop {
+        let start = sender.pending.turn
+        let blocked = false
+        let submitted = false
+        for i in 0..sender.pending.lanes.len() {
+            let d = (start + i) % sender.pending.lanes.len()
+            if w.busy(d) { continue }
+            // Count each native batch once, on its first successful ACK.
+            let batch = sender.pending.lanes[d].posted
+            if batch != 0 {
+                let _ = sender.acknowledged.insert(batch)
+                sender.pending.lanes[d].posted = 0
+            }
+            let .Some(slot) = next_run(mut sender.pending.lanes[d]) else { continue }
+            let b: view QueuedRun = sender.pending.runs[slot]
+            if !w.ready(d, b.data.len()) {
+                // Give the first skipped head first choice of the next credit.
+                if !blocked { sender.pending.turn = d; blocked = true }
+                continue
+            }
+            let live: str = if s.live && s.pipelined && b.run < s.early_runs[d] { if s.buffered { "/memory" } else { "/live" } } else { "" }
+            w.submit(mut sender.clients[d], d, "${sender.path}/$d/${b.run}$live", b.data, stop)?
+            posted_run(mut sender.pending, d, slot)
+            submitted = true
+        }
+        if sender.pending.copies == 0 { break }
+        let wait = drain || shuffle_pressure(sender.pending, w.room())
+        // Let ready ACKs advance the next live run in this same flush.
+        // Once no head can advance, return to the producer unless full.
+        if !wait && !submitted { break }
+        w.progress(mut sender.clients, stop, wait)?
+    }
+    if drain { w.drain(mut sender.clients, stop)? }
+}
+
+priv fn take_posts(mut sender: ShuffleSender) -> client.ShufflePosts needs { objstore.Host } fails { Error } {
+    if std.mem.replace<Option<client.ShufflePosts>>(mut sender.posts, .None) is .Some(w) { return move w }
+    client.ShufflePosts.new(sender.clients.len()) catch { e => fail located("", remote_error(e)) }
+}
+
+priv fn return_posts(mut sender: ShuffleSender, move w: client.ShufflePosts, result: Result<(), client.Error>)
+    needs { objstore.Host } fails { Error }
+{
+    if result is .Err(e) {
+        w.close()
+        fail located("", remote_error(e))
+    }
+    if std.mem.replace<Option<client.ShufflePosts>>(mut sender.posts, .Some(move w)) is .Some(old) { old.close() }
+}
+
+priv fn send_blocks(mut sender: ShuffleSender, mut s: ExchangeSpill, pool: objstore.Pool) needs { objstore.Host } fails { Error } {
+    check_stopped(pool)?
+    if s.outgoing.len() == 0 && !s.closed && sender.pending.copies == 0 && sender.posts is .None { return }
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    enqueue_runs(mut sender.pending, sender.clients.len(), s.batches, std.mem.take(mut s.outgoing))
+    let w = take_posts(mut sender)?
+    let result = try dispatch_blocks(mut w, mut sender, s, s.closed, stop)
+    return_posts(mut sender, move w, result)?
+}
+
+/// Counts remain cumulative so the next run on each connection starts immediately
+/// after its sealed prefix. No sender can extend the prefix while it is being read.
+priv fn snapshot_shuffle(mut s: ExchangeSpill) fails { Error } {
+    if s.pending.n != 0 || s.outgoing.len() != 0 || s.early_runs.len() != 0 { fail said("invalid shuffle seal") }
+    s.early_rows = s.rows.clone()
+    s.early_runs = [paths.len() for paths in s.paths]
+    s.early_bytes = s.sent.clone()
+}
+
+priv fn seal_shuffle(mut sender: ShuffleSender, mut s: ExchangeSpill, pool: objstore.Pool) needs { objstore.Host } fails { Error } {
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    // A seal must never overtake a failed or outstanding prefix, including
+    // the last non-native batch, which precedes finish_spill.
+    let w = take_posts(mut sender)?
+    defer w.close()
+    dispatch_blocks(mut w, mut sender, s, true, stop) catch { e => fail located("", remote_error(e)) }
+    if !s.native { snapshot_shuffle(mut s)? }
+    let seal = sender.path.replace("/block/", "/seal/")
+    for d in 0..s.rows.len() {
+        let path = "$seal/$d/${s.early_rows[d]}/${s.early_runs[d]}/${s.early_bytes[d]}"
+        w.submit(mut sender.clients[d], d, path, [], stop) catch { e => fail located("", remote_error(e)) }
+    }
+    w.drain(mut sender.clients, stop) catch { e => fail located("", remote_error(e)) }
+}
+
+priv fn shuffle_control(url: str, token: str, path: str, stop: Option<client.Cancellation>) -> str needs { objstore.Host } fails { exec.Error } {
+    let c = shuffle_client(url, token, stop)?
+    defer c.close()
+    c.shuffle(path, [], stop) catch { e => fail remote_error(e) }
+}
+
+/// Final cleanup must still run after cancellation. A retry, on the other
+/// hand, is abandoned as soon as its stage stops.
+priv fn shuffle_cleanup(owners: Vec<client.Server>, token: str, query: str, action: str) needs { objstore.Host } fails { exec.Error } {
+    if owners.len() == 0 { return }
+    let _ = client.shuffle_resolved(owners, token, "/v1/shuffle/$query/$action", version.NUMBER) catch { e => fail remote_error(e) }
+}
+
+priv fn drop_shuffle_attempt(w: WorkerPool, query: str, index: u64, id: str, stop: client.Cancellation)
+    needs { objstore.Host } fails { exec.Error }
+{
+    exchange_going(stop)?
+    if w.shuffle_owners.len() != w.urls.len() { fail wrong("incomplete shuffle owner inventory") }
+    let result = try client.shuffle_resolved(w.shuffle_owners, w.token, "/v1/shuffle/$query/drop/$index/$id", version.NUMBER, .Some(stop))
+    exchange_going(stop)?
+    if result is .Err(e) { fail remote_error(e) }
+}
+
+priv fn shuffled_stages(mut cx: exec.Context, w: WorkerPool, query: str, root: str, plan: ExchangePlan, pool: objstore.Pool, mut trace: Vec<str>, later: Vec<ExchangePlan>) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    // Start before the first open. A slow peer can keep earlier owners
+    // idle even before receiver admission or the first producer wave.
+    let opened = std.sync.Mutex.new<Vec<client.Server>>([])
+    let done = std.sync.WaitFlag.new()
+    let closing = std.sync.Atomic.new(false)
+    let stop = client.Cancellation { query: pool.halted(), stage: closing }
+    let got: Result<Option<u64>, exec.Error> = scope {
+        let watch: std.tasks.Task<(), std.tasks.NoError> = fork {
+            renew_shuffles(opened, w.token, query, done, stop)
+        }
+        defer watch.join_ok()
+        defer done.notify_all()
+        defer closing.store(true, .Release)
+        try run_shuffled_stages(mut cx, w, query, root, plan, pool, mut trace, later, opened, stop)
+    }
+    let owners = opened.into_inner()
+    let cleanup = try shuffle_cleanup(owners, w.token, query, "close")
+    if got is .Ok(_) | .Err(.Retry(.Exchange)) && cleanup is .Err(e) { fail e.clone() }
+    got?
+}
+
+priv fn run_shuffled_stages(mut cx: exec.Context, w: WorkerPool, query: str, root: str, plan: ExchangePlan, pool: objstore.Pool,
+    mut trace: Vec<str>, later: Vec<ExchangePlan>, opened: view std.sync.Mutex<Vec<client.Server>>, stop: client.Cancellation) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let workers = w.clone()
+    for url in w.urls {
+        let dir = open_shuffle_owner(url, w.token, query, opened, stop)?
+        workers.shuffle_roots.push(move dir)
+    }
+    workers.shuffle_owners = opened.with(|mut owners: Vec<client.Server>| -> Vec<client.Server> { owners.clone() })
+    reserve_shuffle_scratch(workers, query, stop)?
+    workers.receivers = w.receivers && later.len() == 0 && plan.receiver is .Some(_) &&
+        plan.types.all(|t: exec.Type| -> bool { t == .Int }) && can_pipeline(cx, plan, later)
+    let requested = workers.receivers
+    if workers.receivers {
+        workers.receivers = client.shuffle_resolved(workers.shuffle_owners, w.token, "/v1/shuffle/$query/reserve",
+            version.NUMBER, .Some(stop)) catch { e => fail remote_error(e) }
+    }
+    // Activate only after every peer has granted a receiver slot.
+    if workers.receivers && w.receiver_mb > 0 {
+        for d in 0..w.urls.len() {
+            let granted = client.shuffle_resolved([workers.shuffle_owners[d].clone()], w.token,
+                "/v1/shuffle/$query/buffer/${w.receiver_mb}/$d", version.NUMBER, .Some(stop)) catch { e => fail remote_error(e) }
+            if !granted {
+                workers.receivers = false
+                break
+            }
+        }
+    }
+    if requested && !workers.receivers {
+        shuffle_cleanup(workers.shuffle_owners, w.token, query, "release")?
+        trace.push("exchange receiver admission declined, using sealed runs")
+    }
+    exchange_stages(mut cx, workers, root, plan, pool, mut trace, later)?
+}

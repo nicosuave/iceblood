@@ -1,0 +1,198 @@
+/// Copy-on-write radix tree over SHA-256 of the complete layout key. Only
+/// task winners move out of the head. A heartbeat or takeover carries one
+/// reference, and the existing terminal transitions discard it with the tasks.
+namespace engine
+
+priv const WINNER_INDEX: str = "winner-index"
+priv const WINNER_LEAF: u64 = 32
+priv const WINNER_DEPTH: u64 = 8
+priv const WINNER_PAGE_BYTES: u64 = 8192
+priv const WINNER_DIGITS: str = "0123456789abcdef"
+
+@derive(std.Json)
+priv struct WinnerPage {
+    pub prefix: str,
+    pub records: Vec<JournalRef> = [],
+    // A branch has one slot per hex digit. Empty slots have no subtree.
+    pub children: Vec<str> = [],
+}
+
+priv fn journal_digest(d: str) -> bool {
+    d.len() == 64 && std.text.is_ascii(d) && partition_id(d[0..32]) && partition_id(d[32..64])
+}
+
+priv fn winner_slot(hash: str, depth: u64) -> u64 {
+    let b = hash.byte(depth).to_u64()
+    if b <= 57 { b - 48 } else { b - 87 }
+}
+
+priv fn check_winner_page(page: WinnerPage, prefix: str) fails { exec.Error } {
+    if prefix.len() > WINNER_DEPTH || page.prefix != prefix { fail wrong("wrong exchange winner page prefix") }
+    if page.children.len() > 0 {
+        if page.children.len() != 16 || page.records.len() != 0 || prefix.len() == WINNER_DEPTH {
+            fail wrong("invalid exchange winner branch")
+        }
+        let seen: Map<str, bool> = Map.new()
+        for d in page.children {
+            if d.len() == 0 { continue }
+            if !journal_digest(d) || seen.lookup(d) is .Some(_) { fail wrong("invalid exchange winner child") }
+            seen.insert(d.clone(), true)
+        }
+        if seen.len() == 0 { fail wrong("empty exchange winner branch") }
+        return
+    }
+    if page.records.len() == 0 || page.records.len() > WINNER_LEAF { fail wrong("invalid exchange winner leaf") }
+    let seen: Map<str, bool> = Map.new()
+    for r in page.records {
+        if !r.name.ends_with(".winner") || r.name.len() > 128 || r.page_version is .Some(_) ||
+            !journal_digest(r.digest) || !journal_hash(r.name).starts_with(prefix) || seen.lookup(r.name) is .Some(_) {
+            fail wrong("invalid exchange winner binding")
+        }
+        seen.insert(r.name.clone(), true)
+    }
+}
+
+/// The create may have succeeded despite a lost reply. In all cases require
+/// the exact bytes under a bounded, uncached GET before publishing a pointer.
+priv fn put_journal_blob(pool: objstore.Pool, url: str, bytes: Vec<u8>)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    for retry in 0..5u64 {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let put = try pool.compare_object(url, "", bytes)
+        let got = pool.read_object(url, bytes.len()) catch { e => fail store_error(e) }
+        if move got is .Some(body) {
+            if body == bytes { return }
+            fail wrong("exchange journal object changed after upload")
+        }
+        if put is .Err(e) { fail store_error(e) }
+        if put is .Ok(true) { fail wrong("missing exchange journal object after upload") }
+        // A conflicting create (409) may leave no object at all.
+        std.sys.Clock.sleep(std.time.millis(5 * (retry.to_i64() + 1)))
+    }
+    fail wrong("repeated exchange journal object conflicts without progress")
+}
+
+priv fn read_winner_page(w: WorkerPool, pool: objstore.Pool, digest: str, prefix: str)
+    -> WinnerPage needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let got = pool.read_object("${w.object_root}/pages/$digest", WINNER_PAGE_BYTES) catch { e => fail store_error(e) }
+    let .Some(bytes) = move got else { fail wrong("missing exchange winner page") }
+    let body = std.text.from_utf8(bytes) catch { _ => fail wrong("invalid exchange winner page text") }
+    if journal_hash(body) != digest { fail wrong("exchange winner page checksum mismatch") }
+    let page = std.json.decode<WinnerPage>(body) catch { _ => fail wrong("invalid exchange winner page") }
+    check_winner_page(page, prefix)?
+    move page
+}
+
+priv fn put_winner_page(w: WorkerPool, pool: objstore.Pool, page: WinnerPage)
+    -> str needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    check_winner_page(page, page.prefix)?
+    let body = std.json.encode(page)
+    if body.len() > WINNER_PAGE_BYTES { fail wrong("exchange winner page exceeds limit") }
+    let digest = journal_hash(body)
+    put_journal_blob(pool, "${w.object_root}/pages/$digest", std.bytes.of_str(body))?
+    move digest
+}
+
+/// A missing slot is a negative lookup. A missing object under a nonempty
+/// slot is corruption. Retain only this path for a possible insertion.
+priv fn binding_path(w: WorkerPool, pool: objstore.Pool, h: JournalHead, name: str)
+    -> (Option<str>, Vec<WinnerPage>) needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if name == WINNER_INDEX { fail wrong("reserved exchange record name") }
+    if !name.ends_with(".winner") { return (record_digest(h, name), []) }
+    let .Some(root) = record_digest(h, WINNER_INDEX) else { return (record_digest(h, name), []) }
+    let hash = journal_hash(name)
+    let pages: Vec<WinnerPage> = []
+    let digest = move root
+    loop {
+        let depth = pages.len()
+        let prefix = hash[0..depth].clone()
+        if digest.len() == 0 {
+            pages.push(WinnerPage { prefix: move prefix })
+            return (.None, move pages)
+        }
+        let page = read_winner_page(w, pool, digest, prefix)?
+        if page.children.len() == 0 {
+            for r in page.records { if r.name == name { return (.Some(r.digest.clone()), []) } }
+            pages.push(move page)
+            return (.None, move pages)
+        }
+        digest = page.children[winner_slot(hash, depth)].clone()
+        pages.push(move page)
+    }
+}
+
+/// A legacy head is partitioned once in bulk. Thereafter splitting a leaf
+/// repartitions at most WINNER_LEAF + 1 bindings, never the whole index.
+priv fn split_winners(w: WorkerPool, pool: objstore.Pool, move leaf: WinnerPage)
+    -> str needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if leaf.records.len() <= WINNER_LEAF { return put_winner_page(w, pool, leaf)? }
+    let depth = leaf.prefix.len()
+    if depth >= WINNER_DEPTH { fail wrong("exchange winner index depth exceeded") }
+    let buckets: Vec<Vec<JournalRef>> = [[] for _ in 0..16]
+    for r in move leaf.records {
+        let slot = winner_slot(journal_hash(r.name), depth)
+        buckets[slot].push(move r)
+    }
+    let branch = WinnerPage { prefix: move leaf.prefix }
+    for slot in 0..16u64 {
+        if buckets[slot].len() == 0 { branch.children.push(""); continue }
+        let digit: view str = WINNER_DIGITS[slot..slot + 1]
+        let child = WinnerPage { prefix: "${branch.prefix}$digit", records: std.mem.take(mut buckets[slot]) }
+        branch.children.push(split_winners(w, pool, move child)?)
+    }
+    put_winner_page(w, pool, branch)?
+}
+
+priv fn inline_winners(h: JournalHead) -> u64 {
+    let count: u64 = 0
+    for r in h.records { if r.name.ends_with(".winner") { count += 1 } }
+    count
+}
+
+priv fn legacy_winner_page(h: JournalHead) -> WinnerPage {
+    let page = WinnerPage { prefix: "" }
+    for r in h.records { if r.name.ends_with(".winner") { page.records.push(r.clone()) } }
+    move page
+}
+
+priv fn index_winner(w: WorkerPool, pool: objstore.Pool, h: JournalHead, move path: Vec<WinnerPage>, move entry: JournalRef)
+    -> str needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let hash = journal_hash(entry.name)
+    let leaf = path.try_pop() ?? legacy_winner_page(h)
+    leaf.records.push(move entry)
+    let digest = split_winners(w, pool, move leaf)?
+    loop {
+        let .Some(branch) = path.try_pop() else { break }
+        let slot = winner_slot(hash, branch.prefix.len())
+        branch.children[slot] = move digest
+        digest = put_winner_page(w, pool, branch)?
+    }
+    move digest
+}
+
+/// A heartbeat may have won while a split was uploading. Reuse the verified
+/// pages only if the winner set is unchanged. A concurrent selection instead
+/// requires a fresh lookup and path copy under the new root.
+priv struct WinnerUpdate {
+    priv base: str,
+    priv root: str,
+}
+
+priv fn winner_base(h: JournalHead) -> Option<str> {
+    if record_digest(h, WINNER_INDEX) is .Some(root) { return .Some("page/$root") }
+    if inline_winners(h) < WINNER_LEAF { return .None }
+    let entries = ""
+    for r in h.records { if r.name.ends_with(".winner") { entries.push(std.json.encode(r)) } }
+    .Some("inline/${journal_hash(entries)}")
+}
+
+priv fn install_winner_root(mut h: JournalHead, root: str) {
+    h.records.retain(|r: JournalRef| -> bool { !r.name.ends_with(".winner") && r.name != WINNER_INDEX })
+    h.records.push(JournalRef { name: WINNER_INDEX, digest: root.clone(), page_version: .Some(1) })
+}

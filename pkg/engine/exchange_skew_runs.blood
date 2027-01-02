@@ -1,0 +1,137 @@
+/// Cost immutable runs after the producer barrier. The footer supplies the row
+/// count of each indivisible file. Only its owning task can consume that file
+/// unless an entire axis of an inner join is explicitly replicated.
+namespace engine
+
+priv struct SkewRun {
+    priv rows: u64 = 0,
+    priv bytes: u64 = 0,
+    priv charge: u64 = 0,
+    priv work: u64 = 0,
+    priv counts: Vec<u64> = [],
+}
+
+priv struct SkewSample {
+    priv keys: Vec<Option<i64>> = [],
+    priv bytes: u64 = 0,
+    priv rows: u64 = 0,
+    priv limit: u64,
+}
+
+/// One witnessed key per slot, shared by both inputs. Ignore collisions and
+/// nulls. The dot product counts actual equal-key pairs before the residual
+/// for the observed subset. Never use it to discard a row or skip a tile.
+priv fn skew_count(mut s: SkewSample, mut run: SkewRun, key: i64, n: u64) {
+    let slot = parquet.hash_words(key.to_u64(), 0) % s.keys.len()
+    if s.keys[slot] is .None { s.keys[slot] = .Some(key) }
+    if s.keys[slot] == .Some(key) { run.counts[slot] += n }
+}
+
+/// A constant BIGINT column needs no data read. Limit both bytes and decoded
+/// rows for mixed runs. An unavailable sample only loses a cost estimate.
+priv fn skew_keys(path: str, meta: parquet.FileMetaData, key: u64, mut s: SkewSample, mut run: SkewRun) needs { std.sys.Fs } {
+    if s.keys.len() == 0 || key >= meta.row_groups[0].columns.len() { return }
+    let .Some(chunk) = meta.row_groups[0].columns[key].meta_data else { return }
+    if chunk.phys_type != .Int64 || !(chunk.codec is .Snappy | .Uncompressed) || chunk.num_values != meta.num_rows { return }
+    if chunk.statistics is .Some(st) && st.null_count is .Some(nulls) && nulls >= 0 && nulls <= meta.num_rows {
+        if nulls == meta.num_rows { return }
+        if st.has_min_value && st.has_max_value && st.min_value.len() == 8 && st.min_value == st.max_value {
+            let n = run.rows - nulls.to_u64()
+            skew_count(mut s, mut run, std.bytes.load_u64_le(st.min_value, 0).to_i64(), n)
+            return
+        }
+    }
+    if s.rows + run.rows > 1_048_576 { return }
+    let .Ok((start, len)) = try parquet.chunk_span(meta, 0, key, run.bytes) else { return }
+    if len > 1_048_576 || len > s.limit - s.bytes { return }
+    s.bytes += len
+    s.rows += run.rows
+    let .Ok(data) = try local_part(path, start, len) else { return }
+    let none = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    let source = parquet.Source { bytes: data, verify: .Always, kept: none }
+    let .Ok(col) = try receiver_column(source, meta, key, 0, len) else { return }
+    for i in 0..col.vals.len() {
+        if col.has(i) { skew_count(mut s, mut run, col.vals[i], 1) }
+    }
+}
+
+priv fn skew_footer(path: str, bytes: u64) -> Option<parquet.FileMetaData> needs { std.sys.Fs } {
+    let n = std.num.min(4096, bytes)
+    let .Ok(tail) = try local_part(path, bytes - n, n) else { return .None }
+    let .Ok(result) = try parquet.read_metadata_tail(tail, bytes) else { return .None }
+    match move result {
+        .Ok(meta) => .Some(move meta),
+        .Err(more) => {
+            if more > 65_536 || more > bytes { return .None }
+            let .Ok(full) = try local_part(path, bytes - more, more) else { return .None }
+            let .Ok(.Ok(meta)) = try parquet.read_metadata_tail(full, bytes) else { return .None }
+            .Some(move meta)
+        }
+    }
+}
+
+/// Helpers keep their hash build. Count its encoded runs as well as the
+/// decoded rows and index already reserved in skew_owners. If the file
+/// budget is exhausted, do not place another tile on this worker.
+priv fn skew_build_bytes(d: Destination, mut remaining: u64) -> u64 needs { std.sys.Fs } {
+    if d.files.len() > remaining { return std.u64.MAX }
+    remaining -= d.files.len()
+    let bytes: u64 = 0
+    for path in d.files {
+        if !objstore.is_local(path) { return std.u64.MAX }
+        let .Ok(st) = try std.sys.Fs.stat(path) else { return std.u64.MAX }
+        bytes = std.u64.saturating_add(bytes, st.len)
+    }
+    bytes
+}
+
+/// A missing or oversized footer leaves the original SQL and its ordinary
+/// validation in charge. Charge encoded reads in addition to decoded cells
+/// and the build index. Work is in 8-byte reads, cells and hash operations.
+priv fn skew_runs(d: Destination, input: SkewInput, build: bool, mut s: SkewSample) -> Option<Vec<SkewRun>> needs { std.sys.Fs } {
+    let runs: Vec<SkewRun> = []
+    let left = d.rows
+    for path in d.files {
+        if !objstore.is_local(path) { return .None }
+        let .Ok(st) = try std.sys.Fs.stat(path) else { return .None }
+        let meta = skew_footer(path, st.len)?
+        if meta.num_rows <= 0 || meta.num_rows.to_u64() > EXCHANGE_ROWS || meta.num_rows.to_u64() > left ||
+            meta.row_groups.len() != 1 || meta.row_groups[0].num_rows != meta.num_rows ||
+            meta.row_groups[0].columns.len() != input.columns { return .None }
+        let rows = meta.num_rows.to_u64()
+        left -= rows
+        let decoded = std.u64.saturating_add(st.len, 9 * input.width * rows)
+        let run = SkewRun {
+            rows: rows, bytes: st.len, counts: Vec.filled<u64>(s.keys.len(), 0),
+            charge: if build { broadcast_charge(rows, decoded) } else { decoded },
+            work: rows * (input.width + if build { 8 } else { 0 }) + st.len / 8,
+        }
+        if input.key is .Some(k) { skew_keys(path, meta, k, mut s, mut run) }
+        runs.push(move run)
+    }
+    if left != 0 { return .None }
+    .Some(move runs)
+}
+
+priv fn skew_sum(runs: Vec<SkewRun>, part: Vec<u64>) -> SkewRun {
+    let out = SkewRun {}
+    if runs.len() > 0 { out.counts = Vec.filled<u64>(runs[0].counts.len(), 0) }
+    for i in part {
+        let run: view SkewRun = runs[i]
+        out.rows += run.rows
+        out.bytes = std.u64.saturating_add(out.bytes, run.bytes)
+        out.charge = std.u64.saturating_add(out.charge, run.charge)
+        out.work = std.u64.saturating_add(out.work, run.work)
+        for k in 0..run.counts.len() { out.counts[k] += run.counts[k] }
+    }
+    move out
+}
+
+priv fn skew_pairs(a: SkewRun, b: SkewRun) -> u64 {
+    let pairs: u64 = 0
+    for k in 0..std.num.min(a.counts.len(), b.counts.len()) {
+        pairs = std.u64.saturating_add(pairs, std.u64.saturating_mul(a.counts[k], b.counts[k]))
+    }
+    pairs
+}

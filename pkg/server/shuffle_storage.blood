@@ -1,0 +1,183 @@
+/// Reserve encoded run bytes before writing them. One ledger covers every
+/// shuffle using this front's exchange root, including sealed-run fallback.
+/// A buffered block that cannot be queued needs the same room as a disk run.
+namespace server
+
+@derive(Eq, Hash, Show)
+priv struct ShuffleStorage {
+    priv limit: u64 = 0,
+    priv used: u64 = 0,
+    priv grants: Vec<ScratchGrant> = [],
+    priv attempts: Vec<RunCharge> = [],
+}
+
+@derive(Eq, Hash, Show)
+priv struct RunCharge {
+    priv query: str,
+    priv key: str,
+    priv bytes: u64 = 0,
+    priv writes: u64 = 0,
+    priv removed: bool = false,
+}
+
+/// Claim the ID before filesystem work, including the free-space check.
+/// A concurrent close can now revoke the opening without removing a
+/// pre-existing directory we have not yet proved belongs to this query.
+priv fn claim_shuffle(s: Site, id: str, now: u64) fails { Fault } {
+    let claimed = s.queries.with(|mut q: Registry| -> Result<(), Fault> {
+        if q.shuffles.lookup(id) is .Some(_) { return .Err(fault(409, "42710", "shuffle query already exists")) }
+        if q.shuffles.len() >= MAX_ENTRIES ||
+            s.line.with(|mut l: Line| -> bool { l.storage.attempts.any(|a: RunCharge| -> bool { a.query == id }) }) {
+            return .Err(fault(503, "53300", "too many shuffles at once"))
+        }
+        q.shuffles.insert(id.clone(), ShuffleLease { touched: now, opening: true })
+        .Ok(())
+    })
+    claimed?
+}
+
+/// Snapshot the budget once per overlapping set of shuffles. Only the
+/// first completed open initializes the ledger, even with concurrent opens.
+priv fn finish_shuffle_open(s: Site, id: str, root: str, limit: u64) needs { std.sys.Fs } fails { Fault } {
+    let ready = s.queries.with(|mut q: Registry| -> bool {
+        let .Some(a) = q.shuffles.lookup(id) else { return false }
+        let first = [1u64 for (_, lease) in q.shuffles.entries() if !lease.opening].len() == 0
+        if first {
+            s.line.with(|mut l: Line| {
+                if l.storage.attempts.len() == 0 { l.storage.limit = limit }
+            })
+        }
+        a.opening = false
+        q.shuffles.insert(id.clone(), a)
+        !a.closing
+    })
+    if !ready {
+        close_shuffle(s, id, root, .Some(0))?
+        fail no_shuffle()
+    }
+}
+
+priv fn open_shuffle(s: Site, id: str, root: str, now: u64) needs { objstore.Memory, std.sys.Fs } fails { Fault } {
+    claim_shuffle(s, id, now)?
+    std.sys.Fs.create_dir_mode("$root/iceblood-shuffle-$id", 0o700) catch { e => {
+        s.queries.with(|mut q: Registry| { let _ = q.shuffles.remove(id) })
+        fail shuffle_error(e)
+    } }
+    // Leave half the space for local spills. Without a disk reading allow
+    // one default exchange per turn.
+    let limit = if objstore.Memory.free_disk(root) is .Some(n) { n / 2 } else { std.u64.saturating_mul(s.cfg.queries, 1_073_741_824) }
+    finish_shuffle_open(s, id, root, limit)?
+}
+
+priv fn register_runs(s: Site, id: str, key: str) fails { Fault } {
+    let ok = s.queries.with(|mut q: Registry| -> bool {
+        if q.shuffles.lookup(id) is .None { return false }
+        s.line.with(|mut l: Line| -> bool {
+            if l.storage.attempts.len() >= MAX_ENTRIES * 64 ||
+                l.storage.attempts.any(|a: RunCharge| -> bool { a.key == key }) { return false }
+            l.storage.attempts.push(RunCharge { query: id.clone(), key: key.clone() })
+            true
+        })
+    })
+    if !ok { fail fault(503, "53300", "too many shuffle attempts or attempt still draining") }
+}
+
+priv fn charge_run(mut store: ShuffleStorage, key: str, bytes: u64) fails { Fault } {
+    for a in mut store.attempts {
+        if a.key != key || a.removed { continue }
+        spend_scratch(mut store.grants, a.query, store.limit - store.used, bytes)?
+        a.bytes += bytes
+        a.writes += 1
+        store.used += bytes
+        return
+    }
+    fail fault(404, "02000", "no such shuffle attempt")
+}
+
+/// Files may still be open after unlink. Return their capacity only when
+/// both deletion and the last outstanding write have finished.
+priv fn collect_runs(mut store: ShuffleStorage) {
+    for a in store.attempts {
+        if a.removed && a.writes == 0 {
+            store.used -= a.bytes
+            refund_scratch(mut store.grants, a.query, a.bytes)
+        }
+    }
+    store.attempts.retain { a => !a.removed || a.writes > 0 }
+}
+
+priv fn forget_runs(s: Site, id: str, key: str) {
+    s.line.with(|mut l: Line| {
+        for a in mut l.storage.attempts {
+            if a.query == id && (key.len() == 0 || a.key == key) { a.removed = true }
+        }
+        collect_runs(mut l.storage)
+        // A dropped attempt returns its bytes to this query for a retry.
+        // Only close, after deleting the root, returns the grant to the front.
+        if key.len() == 0 { l.storage.grants.retain { grant => grant.query != id } }
+    })
+}
+
+priv fn finish_run(mut store: ShuffleStorage, key: str, unused: u64) {
+    let removed = false
+    for a in mut store.attempts {
+        if a.key != key { continue }
+        a.writes -= 1
+        a.bytes -= unused
+        store.used -= unused
+        if unused > 0 { refund_scratch(mut store.grants, a.query, unused) }
+        removed = a.removed
+        break
+    }
+    if removed { collect_runs(mut store) }
+}
+
+/// The normal memory path never takes a disk reservation. When a queue
+/// is full, reserve the whole possible spill, even if a concurrent pull
+/// makes space before buffer_push rechecks the queue.
+priv fn accept_run(s: Site, p: Vec<str>, attempt: str, buffered: bool, body: [u8])
+    needs { std.sys.Fs } fails { Fault }
+{
+    let memory = p.len() == 9 && p[8] == "memory"
+    if memory {
+        if !buffered { fail invalid_shuffle() }
+        let rows = engine.receiver_block_rows(body) ?? fail invalid_shuffle()
+        let queued = s.queries.with(|mut q: Registry| -> Result<bool, Fault> {
+            if body.len() > q.inbox.room { return .Ok(false) }
+            try buffer_run(mut q, p, body, rows, false)
+        })?
+        if queued { return }
+    } else {
+        if buffered && p.len() == 9 { fail invalid_shuffle() }
+        if !std.bytes.starts_with(body, "PAR1") || !std.bytes.ends_with(body, "PAR1") { fail invalid_shuffle() }
+    }
+    spill_run(s, p, attempt, memory, body)?
+}
+
+priv fn spill_run(s: Site, p: Vec<str>, attempt: str, memory: bool, body: [u8])
+    needs { std.sys.Fs } fails { Fault }
+{
+    s.line.with(|mut l: Line| -> Result<(), Fault> { try charge_run(mut l.storage, attempt, body.len()) })?
+    let unused: u64 = 0
+    defer { s.line.with(|mut l: Line| { finish_run(mut l.storage, attempt, unused) }) }
+    if memory {
+        let stored = buffer_push(s, p, "$attempt/runs", body) catch { f => {
+            // A cancelled owner can disappear after a successful write.
+            // Keep its charge if the file may still need cleanup.
+            let file = "$attempt/runs/${p[6]}-${p[7]}.bin"
+            if f.status == 409 || !(std.sys.Fs.exists(file) ?? true) { unused = body.len() }
+            fail f
+        } }
+        if stored == .Memory { unused = body.len() }
+        return
+    }
+    // CreateNew. A failed write may have left a partial file, so only
+    // refund errors that prove nothing was created.
+    scan.write_file("$attempt/runs/${p[6]}-${p[7]}.parquet", body) catch { e => {
+        if e.kind is .Exists | .NotFound { unused = body.len() }
+        fail shuffle_error(e)
+    } }
+    if p.len() == 9 {
+        scan.write_file("$attempt/runs/${p[6]}-${p[7]}.done", []) catch { e => fail shuffle_error(e) }
+    }
+}

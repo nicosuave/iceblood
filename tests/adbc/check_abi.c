@@ -72,6 +72,29 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri, const c
     assert(memcmp(child.buffers[2], "tableview", 9) == 0);
     child.release(&child);
     assert(!child.release);
+
+    // A schema-only result still owns its schema after EOF. Each export is independent.
+    struct AdbcStatement empty = {0};
+    struct ArrowSchema after = {0};
+    assert(d.StatementNew(&cn, &empty, &err) == ADBC_STATUS_OK);
+    assert(d.StatementSetSqlQuery(&empty, "select cast(null as decimal(38,9)) as amount where false", &err) == ADBC_STATUS_OK);
+    assert(d.StatementExecuteQuery(&empty, &stream, NULL, &err) == ADBC_STATUS_OK);
+    assert(stream.get_schema(&stream, &schema) == 0 && schema.release);
+    assert(schema.n_children == 1 && strcmp(schema.children[0]->format, "d:38,9") == 0);
+    while (1) {
+        assert(stream.get_next(&stream, &rows) == 0);
+        if (!rows.release) break;
+        assert(rows.length == 0);
+        rows.release(&rows);
+    }
+    assert(stream.get_next(&stream, &rows) == 0 && !rows.release);
+    assert(stream.get_schema(&stream, &after) == 0 && after.release);
+    schema.release(&schema);
+    stream.release(&stream);
+    assert(d.StatementRelease(&empty, &err) == ADBC_STATUS_OK);
+    assert(after.n_children == 1 && strcmp(after.children[0]->format, "d:38,9") == 0);
+    assert(strcmp(after.children[0]->name, "amount") == 0);
+    after.release(&after);
     assert(d.ConnectionRelease(&cn, &err) == ADBC_STATUS_OK && !cn.private_data);
     assert(d.DatabaseRelease(&db, &err) == ADBC_STATUS_OK && !db.private_data);
 

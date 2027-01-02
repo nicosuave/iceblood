@@ -1,0 +1,368 @@
+/// Object mode has one linearization point. Every heartbeat, change of leader
+/// and publication replaces the same S3 object under the observed strong ETag.
+/// Bytes in any other object are inert until a head references their digest.
+namespace engine
+
+priv const HEAD_LIMIT: u64 = 8 * 1_048_576
+
+@derive(std.Json)
+priv struct JournalRef {
+    pub name: str,
+    pub digest: str,
+    // Omitted for every legacy binding. A reader unaware of pages cannot
+    // verify an indexed head's seal and mistake its tasks for missing work.
+    @std.Json(omit_empty: true) pub page_version: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct JournalHead {
+    pub identity: str,
+    pub generation: str,
+    pub revision: u64,
+    pub lease_ms: u64,
+    pub records: Vec<JournalRef> = [],
+    @std.Json(omit_empty: true) pub expiry: Option<QueryExpiry> = .None,
+    @std.Json(omit_empty: true) pub result_policy: Option<ResultPolicy> = .None,
+    pub seal: str = "",
+}
+
+priv struct ObservedHead {
+    priv state: JournalHead,
+    priv tag: str,
+}
+
+priv fn record_digest(h: JournalHead, name: str) -> Option<str> {
+    for entry in h.records { if entry.name == name { return .Some(entry.digest.clone()) } }
+    .None
+}
+
+priv fn head_bytes(move h: JournalHead) -> Vec<u8> fails { exec.Error } {
+    h.seal = ""
+    h.seal = journal_hash(std.json.encode(h))
+    let body = std.bytes.of_str(std.json.encode(h))
+    if body.len() > HEAD_LIMIT { fail wrong("exchange journal head exceeds limit") }
+    move body
+}
+
+priv fn parse_head(move body: Vec<u8>) -> JournalHead fails { exec.Error } {
+    let text = std.text.from_utf8(body) catch { _ => fail wrong("invalid exchange head text") }
+    let h = std.json.decode<JournalHead>(text) catch { _ => fail wrong("invalid exchange journal head") }
+    let seal = std.mem.take(mut h.seal)
+    if seal != journal_hash(std.json.encode(h)) { fail wrong("exchange journal head checksum mismatch") }
+    if !partition_id(h.generation) || h.revision == 0 || h.identity.len() == 0 ||
+        h.lease_ms == 0 || h.lease_ms > 3_600_000 { fail wrong("invalid exchange leader") }
+    let seen: Map<str, bool> = Map.new()
+    let has_winners = false
+    for entry in h.records {
+        if entry.name.ends_with(".winner") { has_winners = true }
+        if entry.name == WINNER_INDEX {
+            if entry.page_version != .Some(1) { fail wrong("unsupported exchange winner index") }
+        } else if entry.page_version is .Some(_) { fail wrong("unexpected exchange winner index") }
+        if entry.name.len() == 0 || !journal_digest(entry.digest) ||
+            seen.lookup(entry.name) is .Some(_) || seen.lookup("result") is .Some(_) {
+            fail wrong("invalid exchange journal record")
+        }
+        seen.insert(entry.name.clone(), true)
+    }
+    if seen.lookup(WINNER_INDEX) is .Some(_) && (has_winners || expired_head(h) || seen.lookup("result") is .Some(_)) {
+        fail wrong("invalid exchange winner index root")
+    }
+    move h
+}
+
+priv fn observe_head(w: WorkerPool, pool: objstore.Pool) -> Option<ObservedHead>
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let got = pool.tagged_object("${w.object_root}/head", HEAD_LIMIT) catch { e => fail store_error(e) }
+    let .Some(reply) = move got else { return .None }
+    let h = parse_head(move reply.body)?
+    if (h.result_policy is .Some(policy) && policy.root != journal_hash(w.object_root)) ||
+        (h.expiry is .Some(expiry) && expiry.root != journal_hash(w.object_root)) {
+        fail wrong("wrong exchange journal root")
+    }
+    .Some(ObservedHead { state: move h, tag: move reply.tag })
+}
+
+priv fn require_head(w: WorkerPool, pool: objstore.Pool) -> ObservedHead
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let head = observe_head(w, pool)? ?? fail wrong("missing exchange journal head")
+    if expired_head(head.state) { fail wrong("durable query expired") }
+    move head
+}
+
+/// An S3 facade that ignores a condition could otherwise grant two leaders.
+/// Probe with different bodies under a private throwaway key before taking over.
+priv fn probe_conditions(w: WorkerPool, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let key = "${w.object_root}/probe-${w.generation}"
+    let bytes = std.bytes.of_str(w.generation)
+    if !(pool.put_new(key, bytes) catch { e => fail store_error(e) }) ||
+        (pool.compare_object(key, "", [1]) catch { e => fail store_error(e) }) ||
+        (pool.compare_object(key, "\"iceblood-stale-validator\"", [2]) catch { e => fail store_error(e) }) {
+        fail wrong("exchange store must enforce conditional PUT")
+    }
+    let got = pool.tagged_object(key, 256) catch { e => fail store_error(e) }
+    if !(got is .Some(r) && r.body == bytes) { fail wrong("exchange conditional PUT probe failed") }
+}
+
+/// Outcomes after an ambiguous transmission or a rejected precondition.
+/// Reobserve means only that somebody advanced the head. The caller still
+/// needs to validate the generation, revision and any attempted binding.
+@derive(Copy, Eq)
+priv enum HeadOutcome {
+    Applied
+    Reobserve
+    Unchanged
+}
+
+priv fn resolve_head(tag: str, bytes: Vec<u8>, got: Option<objstore.Reply>) -> HeadOutcome fails { exec.Error } {
+    if got is .Some(r) {
+        if r.tag == tag {
+            if r.body == bytes { fail wrong("exchange head changed without a new validator") }
+            return .Unchanged
+        }
+        return if r.body == bytes { .Applied } else { .Reobserve }
+    }
+    if tag.len() > 0 { fail wrong("exchange journal head disappeared") }
+    .Unchanged
+}
+
+/// A precondition failure can follow a successful write whose response was
+/// lost. On an ambiguous response, only identical bytes with a new validator
+/// prove that exact update. A 409 without progress has a finite retry budget.
+priv fn replace_head(w: WorkerPool, pool: objstore.Pool, tag: str, move next: JournalHead) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    // Old journals can already be at HEAD_LIMIT. Even incrementing the
+    // revision may need another byte. Migrate on the first active CAS.
+    if next.records.len() > WINNER_LEAF && inline_winners(next) > WINNER_LEAF &&
+        !expired_head(next) && record_digest(next, "result") is .None {
+        let root = split_winners(w, pool, legacy_winner_page(next))?
+        install_winner_root(mut next, root)
+    }
+    match compare_head(w, pool, tag, move next)? {
+        .Applied => true,
+        .Reobserve => false,
+        .Unchanged => fail wrong("repeated exchange head conflicts without progress"),
+    }
+}
+
+priv fn compare_head(w: WorkerPool, pool: objstore.Pool, tag: str, move next: JournalHead) -> HeadOutcome
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let bytes = head_bytes(move next)?
+    let url = "${w.object_root}/head"
+    for retry in 0..5u64 {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let changed = try pool.compare_object(url, tag, bytes)
+        if changed is .Ok(true) { return .Applied }
+        let got = pool.tagged_object(url, HEAD_LIMIT) catch { e => fail store_error(e) }
+        match resolve_head(tag, bytes, got)? {
+            .Applied => return .Applied,
+            .Reobserve => return .Reobserve,
+            .Unchanged => {
+                if changed is .Err(e) { fail store_error(e) }
+                std.sys.Clock.sleep(std.time.millis(5 * (retry.to_i64() + 1)))
+            },
+        }
+    }
+    .Unchanged
+}
+
+priv fn advance_head(mut h: JournalHead) fails { exec.Error } {
+    if h.revision == std.u64.MAX { fail wrong("exchange revision exhausted") }
+    h.revision += 1
+}
+
+/// No wall clocks are compared. The contender observes one unchanged
+/// revision for a full lease on its own monotonic clock. Only winning the
+/// conditional replacement confers authority. An earlier observation never
+/// authorizes a publication after another contender changes the head.
+pub fn WorkerPool.elect(w: WorkerPool, pool: objstore.Pool, identity: str, lease_ms: u64) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if !partition_id(w.generation) || !w.object_root.starts_with("s3://") || identity.len() == 0 ||
+        lease_ms == 0 || lease_ms > 3_600_000 { fail wrong("invalid exchange election parameters") }
+    let last: str = ""
+    let revision: u64 = 0
+    let since: u64 = 0
+    let checked = false
+    loop {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let observed = observe_head(w, pool)?
+        if move observed is .Some(head) {
+            check_cancelled_request(head.state, identity)?
+            if expired_head(head.state) { fail wrong("durable query expired") }
+            if head.state.identity != identity { fail wrong("durable query request mismatch") }
+            if record_digest(head.state, "result") is .Some(_) {
+                check_replay_window(w, head, pool)?
+                return false
+            }
+            if head.state.generation == w.generation { return true }
+            let now = std.sys.Clock.now()
+            if head.state.revision < revision || (head.state.revision == revision) != (last == head.tag) {
+                fail wrong("inconsistent exchange journal revision")
+            }
+            if last != head.tag {
+                since = now
+                last = head.tag.clone()
+                revision = head.state.revision
+            }
+            // The current leader sets this interval. A more impatient contender
+            // must not preempt a healthy writer between two normal heartbeats.
+            let active_ms = head.state.lease_ms
+            if std.u64.saturating_sub(now, since) < active_ms * 1_000_000 {
+                std.sys.Clock.sleep(std.time.millis(std.num.max(1, std.num.min(250, active_ms / 5)).to_i64()))
+                continue
+            }
+            if !checked { probe_conditions(w, pool)?; checked = true }
+            let next = move head.state
+            next.generation = w.generation.clone()
+            next.lease_ms = lease_ms
+            advance_head(mut next)?
+            if replace_head(w, pool, head.tag, move next)? { return true }
+        } else {
+            if last.len() > 0 { fail wrong("exchange journal head disappeared") }
+            if !checked { probe_conditions(w, pool)?; checked = true }
+            let first = JournalHead { identity: identity.clone(), generation: w.generation.clone(), revision: 1, lease_ms: lease_ms }
+            let policy = register_query(w, pool)?
+            first.result_policy = .Some(ResultPolicy { root: policy.root.clone(), retain_ms: w.result_retention_ms, cutoff: RESULT_CUTOFF })
+            if w.abandon_after_ms > 0 { first.expiry = .Some(move policy) }
+            if replace_head(w, pool, "", move first)? { return true }
+        }
+    }
+}
+
+priv fn is_current_leader(w: WorkerPool, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let head = require_head(w, pool)?
+    head.state.generation == w.generation && record_digest(head.state, "result") is .None
+}
+
+@derive(Copy, Eq)
+priv enum Renewal { Active, Published, Fenced, Contended }
+
+priv fn renewal_state(w: WorkerPool, h: JournalHead) -> Renewal {
+    if h.generation != w.generation { return .Fenced }
+    if record_digest(h, "result") is .Some(_) { .Published } else { .Active }
+}
+
+/// Any intervening publication in our own generation also renews the lease.
+/// Leave page migration to takeover, which runs before renewal starts.
+priv fn renew_head(w: WorkerPool, pool: objstore.Pool) -> Renewal
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let head = require_head(w, pool)?
+    let state = renewal_state(w, head.state)
+    if state != .Active { return state }
+    let revision = head.state.revision
+    let next = move head.state
+    advance_head(mut next)?
+    match compare_head(w, pool, head.tag, move next)? {
+        .Applied => return .Active,
+        .Unchanged => return .Contended,
+        .Reobserve => {},
+    }
+    let seen = require_head(w, pool)?
+    if seen.state.revision <= revision { fail wrong("exchange heartbeat made no progress") }
+    renewal_state(w, seen.state)
+}
+
+pub fn WorkerPool.heartbeat(w: WorkerPool, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    match renew_head(w, pool)? {
+        .Active => true,
+        .Published => false,
+        .Fenced => fail wrong("stale exchange leader"),
+        .Contended => fail wrong("repeated exchange head conflicts without progress"),
+    }
+}
+
+priv fn temporary_renewal_error(e: exec.Error) -> bool {
+    let .Scan { error: .Store { error: .Http { status, .. } } } = e else { return false }
+    status is 408 | 429 | 500 | 502 | 503 | 504 || status == objstore.FAULT_IO ||
+        status == objstore.FAULT_CONNECT || status == objstore.FAULT_TIMEOUT || status == objstore.FAULT_DNS
+}
+
+/// Only the committed digest is authoritative. A missing referenced object
+/// is corruption, never an invitation to recreate that logical winner.
+priv fn object_record(w: WorkerPool, pool: objstore.Pool, name: str) -> Option<str>
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let head = require_head(w, pool)?
+    // Only replay can read across generations. A new leader may already
+    // have published its answer and discarded the old task records.
+    if name != "result" && head.state.generation != w.generation { fail wrong("stale exchange leader") }
+    observed_record(w, pool, head.state, name)?
+}
+
+/// Callers holding a sealed observation can still verify immutable evidence
+/// after the ID has been permanently fenced against execution.
+priv fn observed_record(w: WorkerPool, pool: objstore.Pool, h: JournalHead, name: str) -> Option<str>
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let (found, _) = binding_path(w, pool, h, name)?
+    let .Some(digest) = move found else { return .None }
+    let got = pool.read_object("${w.object_root}/records/$digest", RECORD_LIMIT) catch { e => fail store_error(e) }
+    let .Some(bytes) = move got else { fail wrong("missing exchange journal record") }
+    let body = std.text.from_utf8(bytes) catch { _ => fail wrong("invalid exchange journal text") }
+    if journal_hash(body) != digest { fail wrong("exchange journal checksum mismatch") }
+    .Some(body.clone())
+}
+
+priv fn publish_record(w: WorkerPool, pool: objstore.Pool, name: str, body: str)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if name.len() == 0 || body.len() > RECORD_LIMIT { fail wrong("invalid exchange journal record size") }
+    let digest = journal_hash(body)
+    let uploaded = false
+    let pending: Option<WinnerUpdate> = .None
+    for _ in 0..256 {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let head = require_head(w, pool)?
+        if head.state.generation != w.generation { fail wrong("stale exchange leader") }
+        let base: Option<str> = if name.ends_with(".winner") { winner_base(head.state) } else { .None }
+        if pending is .Some(update) && base is .Some(key) && update.base == key {
+            if record_digest(head.state, "result") is .Some(_) { fail wrong("exchange journal already closed") }
+            let next = move head.state
+            install_winner_root(mut next, update.root)
+            advance_head(mut next)?
+            if replace_head(w, pool, head.tag, move next)? { return }
+            pool.publication_retry.store(true, .Release)
+            continue
+        }
+        let (found, path) = binding_path(w, pool, head.state, name)?
+        if found is .Some(previous) {
+            if previous != digest { fail wrong("durable query $name mismatch") }
+            if object_record(w, pool, name)? is .Some(saved) && saved == body { return }
+            fail wrong("durable query $name mismatch")
+        }
+        if record_digest(head.state, "result") is .Some(_) { fail wrong("exchange journal already closed") }
+        if !uploaded {
+            let url = "${w.object_root}/records/$digest"
+            put_journal_blob(pool, url, std.bytes.of_str(body))?
+            uploaded = true
+        }
+        let next = move head.state
+        let entry = JournalRef { name: name.clone(), digest: digest.clone() }
+        if move base is .Some(key) {
+            let root = index_winner(w, pool, next, move path, move entry)?
+            install_winner_root(mut next, root)
+            pending = .Some(WinnerUpdate { base: move key, root: move root })
+        } else {
+            if name == "result" {
+                if next.result_policy is .Some(_) { compact_result(mut next)? }
+                else { next.records.retain(|r: JournalRef| -> bool { r.name != WINNER_INDEX }) }
+            }
+            next.records.push(move entry)
+        }
+        advance_head(mut next)?
+        if replace_head(w, pool, head.tag, move next)? { return }
+        pool.publication_retry.store(true, .Release)
+    }
+    fail wrong("too many concurrent exchange journal updates")
+}

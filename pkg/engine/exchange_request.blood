@@ -1,0 +1,135 @@
+/// Cancellation wraps the immutable request identity. A published CSV
+/// has no partitioned inputs left to restore at the original width.
+namespace engine
+
+priv struct RequestFingerprint {
+    priv statement: str,
+    priv context: str,
+    priv write: bool,
+}
+
+priv fn request_fingerprint(w: WorkerPool, text: str, target: Start) -> RequestFingerprint {
+    let session = "${journal_hash(target.folder)}/${journal_hash(target.space)}"
+    let context = if w.distributed_writes { move session }
+        else { journal_hash("$session/${target.bare}/${target.safe}/${journal_hash(target.init)}") }
+    RequestFingerprint { statement: "${w.durable_id}/${journal_hash(text)}", context: move context, write: w.distributed_writes }
+}
+
+priv fn RequestFingerprint.identity(f: RequestFingerprint, width: u64, legacy: bool) -> str {
+    if legacy || f.write {
+        let old = "v1/${version.NUMBER}/$EXCHANGE_CODEC/$width/${f.statement}"
+        if f.write { old.push("/write/${f.context}") }
+        return move old
+    }
+    "v2/read/${version.NUMBER}/${f.statement}/${f.context}/csv/$EXCHANGE_CODEC/$width"
+}
+
+priv fn query_identity(w: WorkerPool, text: str, target: Start, width: u64, legacy: bool = false) -> str {
+    request_fingerprint(w, text, target).identity(width, legacy)
+}
+
+/// Reconstruct the whole record, including the canonical decimal width.
+/// Never match a prefix of a write identity or accept an unknown layout.
+priv fn check_query_identity(w: WorkerPool, text: str, target: Start, stored: str) -> u64 fails { exec.Error } {
+    let mismatch = wrong("durable query request mismatch")
+    if w.distributed_writes {
+        if stored != query_identity(w, text, target, w.urls.len()) { fail mismatch }
+        return w.urls.len()
+    }
+    if stored.len() > 512 { fail mismatch }
+    let fields = stored.split("/")
+    let legacy = stored.starts_with("v1/")
+    if fields.len() != (if legacy { 6u64 } else { 9u64 }) { fail mismatch }
+    let width = std.text.parse_u64(fields[if legacy { 3u64 } else { 8u64 }]) catch { _ => fail mismatch }
+    if width < 2 || width > 32 || stored != query_identity(w, text, target, width, legacy) { fail mismatch }
+    width
+}
+
+@derive(Copy, Eq)
+priv enum QueryAdmission { Active { width: u64 }, Published, Cancelled }
+
+/// The caller holds the exclusive coordinator lock. A missing request must
+/// never let a new statement adopt a surviving result or write decision.
+priv fn begin_shared_query(w: WorkerPool, text: str, target: Start) -> QueryAdmission needs { std.sys.Fs } fails { exec.Error } {
+    let root = w.checkpoint_root()
+    let ready = load_record(root, "result")? is .Some(_)
+    let width = w.urls.len()
+    let stored = load_record(root, "request")?
+    let legacy = load_record(root, "cancelled")?
+    if stored is .Some(body) {
+        let fenced = body.starts_with(CANCELLED_REQUEST)
+        let identity = if fenced { body[CANCELLED_REQUEST.len()..body.len()].clone() } else { body.clone() }
+        width = check_query_identity(w, text, target, identity)?
+        if legacy is .Some(digest) && digest != journal_hash(identity) { fail wrong("invalid durable query cancellation") }
+        if fenced || legacy is .Some(_) {
+            if ready || load_record(root, "write-decision")? is .Some(_) { fail wrong("invalid durable query cancellation") }
+            fence_shared_request(w, body)?
+            return .Cancelled
+        }
+        if w.distributed_writes { return if ready { .Published } else { .Active { width: width } } }
+    }
+    if load_record(root, "write-base")? is .Some(_) || load_record(root, "write-decision")? is .Some(_) {
+        fail wrong("durable query request mismatch")
+    }
+    if stored is .None {
+        if ready || legacy is .Some(_) || load_record(root, "snapshots")? is .Some(_) ||
+            load_record(root, "write-owner")? is .Some(_) { fail wrong("missing durable query request") }
+        let entry = JournalEntry { name: "request", attempt: w.generation.clone() }
+        install_record(root, entry, query_identity(w, text, target, w.urls.len()))?
+    }
+    if ready { .Published } else { .Active { width: width } }
+}
+
+priv fn check_read_head(w: WorkerPool, text: str, target: Start, h: JournalHead) -> u64 fails { exec.Error } {
+    if cancelled_head(h) {
+        // A tombstone retains only the digest, including the original width.
+        let request = request_fingerprint(w, text, target)
+        for width in 2..33u64 {
+            for legacy in [false, true] {
+                let identity = request.identity(width, legacy)
+                if h.identity == "expired/cancelled/${journal_hash(identity)}" { fail wrong("durable query cancelled") }
+            }
+        }
+        fail wrong("durable query request mismatch")
+    }
+    if expired_head(h) { fail wrong("durable query expired") }
+    if w.distributed_writes || record_digest(h, "write-base") is .Some(_) ||
+        record_digest(h, "write-decision") is .Some(_) || record_digest(h, "create-target") is .Some(_) {
+        fail wrong("durable query request mismatch")
+    }
+    check_query_identity(w, text, target, h.identity)?
+}
+
+/// Never offer an incompatible layout to the election, even if a result
+/// disappears between observations. Active v1 reads retain their exact ID.
+priv fn begin_object_query(w: WorkerPool, text: str, target: Start, pool: objstore.Pool) -> QueryAdmission
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if !partition_id(w.generation) || !w.object_root.starts_with("s3://") || w.lease_ms == 0 || w.lease_ms > 3_600_000 {
+        fail wrong("invalid exchange election parameters")
+    }
+    if pool.stopped() { fail .Scan { error: .Cancelled } }
+    if !w.distributed_writes && observe_head(w, pool)? is .Some(head) {
+        let width = check_read_head(w, text, target, head.state)?
+        if record_digest(head.state, "result") is .Some(_) {
+            check_replay_window(w, head, pool)?
+            return .Published
+        }
+        if !w.elect(pool, head.state.identity, w.lease_ms)? { return .Published }
+        return .Active { width: width }
+    }
+    let width = w.urls.len()
+    let elected = w.elect(pool, query_identity(w, text, target, width), w.lease_ms) catch {
+        exec.Error.Query { what: "durable query request mismatch", .. } if !w.distributed_writes => {
+            // Another width may have created the head since the first GET.
+            // Validate every semantic field before following that election.
+            let winner = require_head(w, pool)?
+            let logical = check_read_head(w, text, target, winner.state)?
+            if !w.elect(pool, winner.state.identity, w.lease_ms)? { return .Published }
+            return .Active { width: logical }
+        },
+        e => fail e,
+    }
+    if !elected { return .Published }
+    .Active { width: width }
+}

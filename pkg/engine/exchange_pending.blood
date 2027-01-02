@@ -1,0 +1,208 @@
+/// Shared mounts use two kinds of protection. Advisory locks cover the
+/// entire active scan, staging and publication. A create-only reservation
+/// bridges process loss between the decision and its catalog outcome.
+namespace engine
+
+priv fn release_write_locks(move held: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    held.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+}
+
+priv fn hold_write_folders(o: ledger.Open, tables: Vec<TableInfo>, pool: objstore.Pool, mut held: Vec<std.os.Fd>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let dir: str = o.table.location.clone()
+    if objstore.is_local(dir) {
+        let base = write_base(o)?
+        if o.is_coming() { std.sys.Fs.make_dir_all(dir) catch { e => fail said("cannot create durable table directory: $e") } }
+        ledger.protect_folder(dir, mut held) catch { e => fail ledger_error(e) }
+        if !o.is_coming() {
+            let current = ledger.open_folder(o.name, dir, pool) catch { e => fail ledger_error(e) }
+            if write_base(current)? != base { fail said("durable write base changed before dispatch") }
+        }
+        let root = objstore.plain_place(dir)
+        if objstore.plain_place(o.data_dir()) != "$root/data" || objstore.plain_place(o.metadata_dir()) != "$root/metadata" {
+            fail said("durable local writes require the table's own data and metadata directories")
+        }
+    } else { ledger.mark_object_writes(objstore.plain_place(dir), pool) catch { e => fail ledger_error(e) } }
+    hold_exchange_inputs(tables, pool, mut held)?
+}
+
+priv fn hold_exchange_inputs(tables: Vec<TableInfo>, pool: objstore.Pool, mut held: Vec<std.os.Fd>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    // Expiry may have completed while the plan was being bound. Reopen
+    // under the lock and require the exact retained snapshot, even for a
+    // scan bound by an explicit old metadata URL.
+    let seen: Vec<str> = []
+    for info in tables {
+        let t: view tabular.Table = info.table
+        if !objstore.is_local(t.location) { continue }
+        if t.location.len() == 0 || t.uuid.len() == 0 { fail said("missing durable folder input identity") }
+        if !seen.contains(t.location) {
+            ledger.protect_folder(t.location, mut held) catch { e => fail ledger_error(e) }
+            seen.push(t.location.clone())
+        }
+        let now = ledger.open_folder([], t.location, pool) catch { e => fail ledger_error(e) }
+        let .Some(s) = t.snapshot else { fail said("missing durable folder input snapshot") }
+        let snaps = now.snaps() catch { e => fail ledger_error(e) }
+        if now.table.uuid != t.uuid || !snaps.any(|x: ledger.Snap| -> bool { x.id == s.id && x.seq == s.seq && x.list == s.list && x.manifests == s.manifests }) {
+            fail said("durable folder input snapshot is no longer retained")
+        }
+    }
+}
+
+/// The query ID alone is public and can be reused in a different journal.
+/// Bind the marker to a random nonce retained in the owning journal,
+/// the table name and the digest of the complete immutable decision.
+priv fn pending_proof(owner: str, query: str, dir: str, digest: str) -> str {
+    "$digest/${journal_hash("$owner/$query/${journal_hash(dir)}/$digest")}"
+}
+
+priv fn pending_owner(w: WorkerPool) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let token = load_record(w.checkpoint_root(), "write-owner") catch { e => fail located("", e) }
+    if token is .Some(value) && !partition_id(value) { fail said("invalid durable write owner") }
+    move token
+}
+
+/// A v1 journal may have only the owner and a hash of the destination.
+/// Recover the path from the matching statement before a retry can be
+/// interrupted. The write base must name that exact table.
+priv fn recover_pending_target(w: WorkerPool, text: str, start: Start, lake: Option<view Lake>)
+    needs { std.sys.Fs } fails { Error }
+{
+    let root = w.checkpoint_root()
+    if pending_owner(w)? is .None { return }
+    let saved = load_record(root, "write-target") catch { e => fail located("", e) }
+    if saved is .Some(_) { return }
+    let decision = load_record(root, "write-decision") catch { e => fail located("", e) }
+    if decision is .Some(_) { return }
+    let .Ok((s, 0)) = try sql.parse_statement(text) else { fail said("invalid durable write request") }
+    let name = durable_write_name(s)?
+    if name.len() != 1 || is_place(name) || !stays_inside(name) { fail said("invalid durable write target") }
+    let dir = if lake is .Some(l) { folder_of(name, l)? } else {
+        let folder = start.folder.clone()
+        if folder.len() > 1 && folder.ends_with("/") { folder = folder[0..folder.len() - 1].clone() }
+        "$folder/${name[0]}"
+    }
+    check_pending_target(w, dir)?
+    bind_record(root, JournalEntry { name: "write-target", attempt: w.generation.clone() }, dir) catch { e => fail located("", e) }
+}
+
+priv fn check_pending_target(w: WorkerPool, dir: str) needs { std.sys.Fs } fails { Error } {
+    let base = load_record(w.checkpoint_root(), "write-base") catch { e => fail located("", e) }
+    if !dir.starts_with("/") || !(base is .Some(id) && id.starts_with("${journal_hash(dir)}/")) {
+        fail said("wrong durable write reservation target")
+    }
+}
+
+/// The cancellation fence and absence of a decision were verified under
+/// the same lock. A failed retirement is retried on the next matching begin.
+priv fn retire_cancelled(w: WorkerPool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if pending_owner(w)? is .None { return }
+    let saved = load_record(w.checkpoint_root(), "write-target") catch { e => fail located("", e) }
+    let .Some(dir) = saved else { fail said("missing durable write reservation target") }
+    check_pending_target(w, dir)?
+    retire_pending(w, dir, .None, pool)?
+}
+
+priv fn reserve_pending(w: WorkerPool, d: WriteDecision, body: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !objstore.is_local(d.dir) { return }
+    let root = w.checkpoint_root()
+    let owner = match pending_owner(w)? {
+        .Some(token) => token.clone(),
+        .None => client.new_query_id() catch { e => fail located("", remote_error(e)) },
+    }
+    if !partition_id(owner) || !partition_id(w.durable_id) || d.query != w.durable_id || w.on_objects() { fail unknown_write(d) }
+    bind_record(root, JournalEntry { name: "write-target", attempt: w.generation.clone() }, d.dir) catch { e => fail located("", e) }
+    bind_record(root, JournalEntry { name: "write-owner", attempt: w.generation.clone() }, owner) catch { e => fail located("", e) }
+    sync_checkpoint(root) catch { e => fail located("", e) }
+    let path = ledger.pending_write_path(d.dir, d.query)
+    let proof = pending_proof(owner, d.query, d.dir, journal_hash(body))
+    let made = pool.put_new(path, std.bytes.of_str(proof)) catch { e => fail said(objstore.error_text(e)) }
+    if !made {
+        let old = std.sys.Fs.read_regular_bounded_nofollow(path, 129) catch { _ => fail unknown_write(d) }
+        if old.view_of().to_vec() != std.bytes.of_str(proof) { fail unknown_write(d) }
+    }
+    sync_write_path(path)?
+    // A CTAS directory and the metadata and data directories may all be
+    // new. Sync the path to the reservation before installing the decision.
+    let slash = d.dir.rfind("/") ?? fail unknown_write(d)
+    sync_checkpoint(if slash == 0 { "/" } else { d.dir[0..slash].clone() }) catch { e => fail located("", e) }
+}
+
+/// Only called while holding the local coordinator lock. A digest is
+/// absent only if the previous leader died before installing its decision.
+priv fn retire_pending(w: WorkerPool, dir: str, digest: Option<str>, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !objstore.is_local(dir) { return }
+    let .Some(owner) = pending_owner(w)? else { return }
+    let path = ledger.pending_write_path(dir, w.durable_id)
+    let old = std.sys.Fs.read_regular_bounded_nofollow(path, 129) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail said("cannot read durable write reservation: $e"),
+    }
+    let proof = std.bytes.to_str(old.view_of()) catch { _ => fail said("invalid durable write reservation") }
+    if proof.len() != 129 || !std.text.is_ascii(proof) || !partition_id(proof[0..32]) || !partition_id(proof[32..64]) ||
+        proof != pending_proof(owner, w.durable_id, dir, proof[0..64]) || (digest is .Some(id) && id != proof[0..64]) {
+        fail said("durable write reservation belongs to another decision")
+    }
+    let base = load_record(w.checkpoint_root(), "write-base") catch { e => fail located("", e) }
+    if base == .Some("${journal_hash(dir)}/0/create") { retire_create(dir, w.durable_id, pool)? }
+    std.sys.Fs.remove(path) catch { e => fail said("cannot retire durable write reservation: $e") }
+    sync_checkpoint(dir) catch { e => fail located("", e) }
+}
+
+/// A failed link or fsync need not mean the decision is absent. Leave
+/// protection in place if the journal cannot rule out a successful link.
+priv fn forget_undecided(w: WorkerPool, dir: str, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if !objstore.is_local(dir) { return }
+    let decision = load_record(w.checkpoint_root(), "write-decision") catch { e => fail located("", e) }
+    if decision is .None { retire_pending(w, dir, .None, pool)? }
+}
+
+/// The query ID alone is reusable at a different recovery root. The
+/// complete decision includes the table, immutable files and snapshot.
+priv fn object_write_owner(d: WriteDecision, digest: str) -> str {
+    "write/${d.query}/$digest"
+}
+
+priv fn release_decision(w: WorkerPool, d: WriteDecision, digest: str, conflict: bool, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if objstore.is_local(d.dir) { retire_pending(w, d.dir, .Some(digest.clone()), pool)? }
+    else {
+        ledger.release_object_write(d.dir, object_write_owner(d, digest), w.generation, conflict, pool) catch { e => fail ledger_error(e) }
+    }
+}
+
+/// Preserve the verdict before releasing exclusion. The winning version
+/// may be expired or dropped before the result reaches the client.
+priv fn completed_write(w: WorkerPool, d: WriteDecision, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let saved = read_journal(w, "write-outcome", pool) catch { e => fail located("", e) }
+    let .Some(body) = move saved else { return false }
+    let digest = journal_hash(std.json.encode(d))
+    if body != "committed/$digest" && body != "conflict/$digest" { fail unknown_write(d) }
+    if !w.on_objects() { sync_checkpoint(w.checkpoint_root()) catch { e => fail located("", e) } }
+    let conflict = body == "conflict/$digest"
+    release_decision(w, d, digest, conflict, pool)?
+    version_result(if conflict { .Rival } else { .Ours })?
+}
+
+priv fn resolved_write(w: WorkerPool, d: WriteDecision, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !w.on_objects() && w.exchange_dir.len() == 0 { return version_present(d, pool)? }
+    let state = version_state(d, pool)?
+    if state == .Missing { return false }
+    let digest = journal_hash(std.json.encode(d))
+    let outcome = if state == .Ours { "committed" } else { "conflict" }
+    bind_journal(w, JournalEntry { name: "write-outcome", attempt: w.generation.clone() },
+        "$outcome/$digest", pool) catch { e => fail located("", e) }
+    release_decision(w, d, digest, state == .Rival, pool)?
+    version_result(state)?
+}

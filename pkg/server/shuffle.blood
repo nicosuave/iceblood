@@ -1,0 +1,196 @@
+/// Shuffle blocks go straight to the owner's front. A producer can be using
+/// the only query slot there while it waits for this acknowledgement.
+namespace server
+
+priv fn is_shuffle(r: Request) -> bool { r.path.len() >= 2 && r.path[0] == "v1" && r.path[1] == "shuffle" }
+
+priv fn shuffle_number(s: str, most: u64 = std.u64.MAX) -> bool {
+    let .Some(n) = (try std.text.parse_u64(s)).ok() else { return false }
+    n <= most && "$n" == s
+}
+
+priv fn invalid_shuffle() -> Fault { fault(400, "08P01", "invalid shuffle request") }
+
+/// Check the decoded path and identity before accepting a body or sending 100 Continue.
+priv fn check_shuffle(cfg: Config, r: Request) fails { Fault } {
+    let own: bool = r.caller is .Some(ctx) && ctx.principal.auth_method is .StaticToken
+    if cfg.engine || !own || cfg.token.len() == 0 || cfg.shuffle_peers.len() == 0 || cfg.exchange_root is .None {
+        fail fault(403, "42501", "shuffle requires --shuffle-peers, --exchange-root and the worker token")
+    }
+    if !(r.method is .Post) { fail wrong_method() }
+    let p: view Vec<str> = r.path
+    if p.len() < 4 || !engine.partition_id(p[2]) || r.query.len() > 0 || r.transaction.len() > 0 || r.sql_len is .Some(_) {
+        fail invalid_shuffle()
+    }
+    if p[3] == "block" {
+        // MAX_BODY bounds each block. The run count also has to fit the partition receipt.
+        if (p.len() != 8 && !(p.len() == 9 && (p[8] == "live" || p[8] == "memory"))) || !shuffle_number(p[6], cfg.shuffle_peers.len() - 1) || !shuffle_number(p[7], 8191) || r.body_len < 12 {
+            fail invalid_shuffle()
+        }
+    } else {
+        if r.body_len > 0 { fail invalid_shuffle() }
+        if p.len() == 4 && (p[3] == "open" || p[3] == "close" || p[3] == "heartbeat" || p[3] == "reserve" || p[3] == "release") { return }
+        if p[3] == "scratch" { let _ = shuffle_scratch_bytes(p)?; return }
+        if p[3] == "buffer" {
+            if p.len() != 6 || !shuffle_number(p[4], 64) || p[4] == "0" || !shuffle_number(p[5], cfg.shuffle_peers.len() - 1) { fail invalid_shuffle() }
+            return
+        }
+        if p[3] == "pull" {
+            if p.len() != 8 || !shuffle_number(p[6], cfg.shuffle_peers.len() - 1) || !shuffle_number(p[7], 8191) { fail invalid_shuffle() }
+        } else if p[3] == "ready" || p[3] == "seal" {
+            let n: u64 = if p[3] == "ready" { 7 } else { 10 }
+            if p.len() != n || !shuffle_number(p[6], cfg.shuffle_peers.len() - 1) { fail invalid_shuffle() }
+            if n == 10 && client.shuffle_counts("${p[7]}/${p[8]}/${p[9]}") is .None { fail invalid_shuffle() }
+        } else if p.len() != 6 || !(p[3] == "begin" || p[3] == "drop") { fail invalid_shuffle() }
+    }
+    if !shuffle_number(p[4]) || !engine.partition_id(p[5]) { fail invalid_shuffle() }
+}
+
+priv fn shuffle_error(e: std.sys.IoError) -> Fault {
+    match e.kind {
+        .Exists => fault(409, "42710", "shuffle query, attempt, block or seal already exists"),
+        .NotFound => fault(404, "02000", "no such shuffle query or attempt"),
+        _ => fault(500, "58030", "shuffle storage failure: ${std.sys.IoKind.message(e.kind)}"),
+    }
+}
+
+priv fn remove_shuffle(dir: str) needs { std.sys.Fs } fails { Fault } {
+    // A failed producer may not have begun on every owner. Cleanup can itself be retried.
+    std.sys.Fs.remove_tree(dir) catch { e => if !(e.kind is .NotFound) { fail shuffle_error(e) } }
+}
+
+/// The producer waits for every block acknowledgement before sealing, then
+/// continues at run number 'runs'. Only this immutable prefix is ready to read.
+priv fn seal_shuffle(dir: str, owner: str, counts: str) needs { std.sys.Fs } fails { Fault } {
+    let .Some((_, runs, bytes)) = client.shuffle_counts(counts) else { fail invalid_shuffle() }
+    let left = bytes
+    for i in 0..runs {
+        let st = std.sys.Fs.stat("$dir/$owner-$i.parquet") catch { e => fail shuffle_error(e) }
+        if !(st.kind is .File) || st.len < 12 || st.len > 16_777_216 || st.len > left { fail invalid_shuffle() }
+        left -= st.len
+    }
+    let extra = std.sys.Fs.exists("$dir/$owner-$runs.parquet") catch { e => fail shuffle_error(e) }
+    if left != 0 || extra { fail invalid_shuffle() }
+    // Claim once under the existing attempt. Polls only see the closed file.
+    let seal = "$dir/seal-$owner"
+    std.sys.Fs.create_dir_mode(seal, 0o700) catch { e => fail shuffle_error(e) }
+    scan.write_file("$seal/partial", std.bytes.of_str(counts)) catch { e => fail shuffle_error(e) }
+    std.sys.Fs.rename("$seal/partial", "$seal/ready") catch { e => fail shuffle_error(e) }
+}
+
+priv fn shuffle_ready(dir: str, owner: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let bytes = std.sys.Fs.read("$dir/seal-$owner/ready") catch { e => {
+        if e.kind is .NotFound { return "wait" }
+        fail shuffle_error(e)
+    } }
+    let counts = std.bytes.to_str(bytes) catch { _ => fail invalid_shuffle() }
+    if client.shuffle_counts(counts) is .None { fail invalid_shuffle() }
+    counts
+}
+
+/// Only accept queries opened on this front. No disk I/O under the registry lock.
+priv fn receive_shuffle(s: Site, r: Request, body: [u8]) -> str needs { std.sys.Fs, std.sys.Clock, objstore.Memory } fails { Fault } {
+    let .Some(root) = s.cfg.exchange_root else { fail invalid_shuffle() }
+    let p: view Vec<str> = r.path
+    let dir = "$root/iceblood-shuffle-${p[2]}"
+    let now = std.sys.Clock.now()
+    if p[3] == "reserve" || p[3] == "buffer" || p[3] == "begin" { expire_receiver(s, now) }
+    if p[3] == "open" {
+        open_shuffle(s, p[2], root, now)?
+        return dir
+    }
+    if p[3] == "heartbeat" {
+        if !renew_shuffle(s, p[2], now) { fail no_shuffle() }
+        return "ok"
+    }
+    if p[3] == "close" {
+        drain_shuffle(s, p[2], root)?
+        return "ok"
+    }
+    // Admit one waiting reader per server. Leave a slot for producers.
+    if p[3] == "reserve" {
+        let admitted = s.queries.with(|mut q: Registry| -> bool { shuffle_open(q, p[2]) && reserve_receiver(s, mut q, p[2], now) })
+        return if admitted { "ok" } else { "wait" }
+    }
+    // Revoke speculative grants before dispatching the fallback plan.
+    if p[3] == "release" {
+        if !s.queries.with(|mut q: Registry| -> bool {
+            if q.receiver == p[2] && (q.inbox.lanes.len() > 0 ||
+                s.line.with(|mut l: Line| -> bool { l.reader.phase == .Running })) { return false }
+            release_receiver(s, mut q, p[2])
+            true
+        }) { fail invalid_shuffle() }
+        return "ok"
+    }
+    // A block already holds its lease from admission.
+    if p[3] != "block" && !pin_shuffle(s, p[2]) {
+        if p[3] == "drop" { return "ok" }
+        fail no_shuffle()
+    }
+    defer { if p[3] != "block" { unpin_shuffles(s, [p[2].clone()]) } }
+    if p[3] == "scratch" { reserve_shuffle_scratch(s, p)?; return "ok" }
+    if p[3] == "buffer" {
+        let mb = std.text.parse_u64(p[4]) catch { _ => fail invalid_shuffle() }
+        let granted = s.queries.with(|mut q: Registry| -> Result<bool, Fault> {
+            try offer_inbox(s, mut q, p[2].clone(), p[5].clone(), mb * 1_048_576)
+        })?
+        return if granted { "ok" } else { "wait" }
+    }
+    let attempt = "$dir/p${p[4]}-${p[5]}"
+    let buffered = s.queries.with(|mut q: Registry| -> Result<bool, Fault> {
+        if p[3] == "block" && p.len() == 9 && q.receiver != p[2] { return .Err(invalid_shuffle()) }
+        try buffered_request(mut q, p)
+    })?
+    match p[3] {
+        "begin" => {
+            std.sys.Fs.create_dir_mode(attempt, 0o700) catch { e => fail shuffle_error(e) }
+            std.sys.Fs.create_dir_mode("$attempt/runs", 0o700) catch { e => fail shuffle_error(e) }
+            register_runs(s, p[2], attempt) catch { f => {
+                remove_shuffle(attempt)?
+                fail f
+            } }
+        }
+        "drop" => {
+            remove_shuffle(attempt)?
+            forget_runs(s, p[2], attempt)
+        }
+        "seal" => {
+            if buffered { s.queries.with(|mut q: Registry| -> Result<(), Fault> { try buffer_seal(mut q, p) })? }
+            else { seal_shuffle("$attempt/runs", p[6], "${p[7]}/${p[8]}/${p[9]}")? }
+        }
+        "ready" => return shuffle_ready("$attempt/runs", p[6])?,
+        "block" => accept_run(s, p, attempt, buffered, body)?,
+        _ => fail invalid_shuffle(),
+    }
+    "ok"
+}
+
+/// Keep incoming data charged to the request budget until queued or written.
+priv fn answer_shuffle(mut c: Conn, mut d: Desk, s: Site, r: Request, mut status: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, objstore.Memory } fails { Lost }
+{
+    let pull = r.path[3] == "pull"
+    let pinned = pull && pin_shuffle(s, r.path[2])
+    defer { if pinned { unpin_shuffles(s, [r.path[2].clone()]) } }
+    let got: Result<Vec<u8>, Fault> = if pull {
+        if !pinned { .Err(no_shuffle()) } else {
+            s.queries.with(|mut q: Registry| -> Result<Vec<u8>, Fault> { try buffer_pull(mut q, r.path) })
+        }
+    } else { try { std.bytes.of_str(receive_shuffle(s, r, c.rx.view_range(0, r.body_len))?) } }
+    c.rx.consume(r.body_len)
+    give_room(s, mut c)
+    match move got {
+        .Ok(text) => {
+            let sent = if pull && std.bytes.starts_with(text, "IBR1") { text.len() } else { 0 }
+            defer { if sent > 0 { s.queries.with(|mut q: Registry| { sent_payload(s, mut q, sent) }) } }
+            let mime: str = if pull { "application/octet-stream" } else { "text/plain" }
+            c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${text.len()}\r\n${closing(r.close)}\r\n", text)?
+            status = 200
+        }
+        .Err(f) => {
+            send_fault(mut c, mut d, f, r.close)?
+            status = f.status
+        }
+    }
+    !r.close
+}

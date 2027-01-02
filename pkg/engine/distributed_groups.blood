@@ -1,0 +1,167 @@
+/// Row-group boundaries for distributed scans of immutable Iceberg data files.
+namespace engine
+
+/// Keep only cumulative physical row counts in the runner. A partial footer
+/// read for this purpose must never replace a full footer in the scan cache.
+priv struct WorkerGroups {
+    priv files: Map<str, Vec<u64>> = Map.new(),
+}
+
+priv const SPLIT_FOOTER_FILES: u64 = 32
+priv const SPLIT_FOOTER_BYTES: u64 = 1_048_576
+priv const SPLIT_GROUPS: u64 = 65_536
+
+/// Zero-row groups have no addressable position and cannot own a task.
+priv fn physical_ends(m: parquet.FileMetaData, room: u64) -> Option<Vec<u64>> {
+    if m.num_rows < 0 || m.row_groups.len() > room { return .None }
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    for g in m.row_groups {
+        if g.num_rows < 0 || g.num_rows.to_u64() > m.num_rows.to_u64() - at { return .None }
+        if g.num_rows == 0 { continue }
+        at += g.num_rows.to_u64()
+        ends.push(at)
+    }
+    if at != m.num_rows.to_u64() { return .None }
+    .Some(move ends)
+}
+
+/// A scan with at least one file per worker needs no interior cuts. Stop
+/// counting as soon as this is known, even for a very large manifest.
+priv fn split_candidates(t: tabular.Table, st: TableStats, spec: scan.ScanSpec, workers: u64) -> Vec<u64> {
+    if st.partly || spec.aged || spec.in_order || spec.emit_ordered || spec.reverse_rows ||
+        !lacks(t, [ROW_NUMBER], ROW_NUMBER) || (st.unread.len() > 0 && scan.may_list(t, spec, st.unread)) { return [] }
+    let filter = scan.FileFilter.new(t, spec, st.scans, st.files.len())
+    let all = spec.counts()
+    let some: Vec<u64> = []
+    for i in 0..st.files.len() {
+        let f: view tabular.Entry = st.files[i]
+        if !all && !filter.takes(t, f) { continue }
+        if !split_file(f) || f.rows > scan.ROWS_IN_PLACE.to_u64() || some.len() + 1 >= workers { return [] }
+        some.push(i)
+    }
+    move some
+}
+
+/// Read trailers together, then only the bounded footers that fit. A failed
+/// speculative read leaves the normal scan responsible for reporting errors.
+priv fn read_split_footers(mut groups: WorkerGroups, urls: Vec<str>, sizes: Vec<u64>, budget: u64, available: u64, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host }
+{
+    let room = available
+    if urls.len() == 0 || room == 0 || budget < urls.len() * 8 || pool.stopped() { return }
+    let tails: Vec<objstore.Range> = [objstore.Range { off: size - 8, len: 8 } for size in sizes]
+    let .Ok(trailers) = try pool.read_frozen_ranges(urls, tails) else { return }
+    let left = budget - urls.len() * 8
+    let slots: Vec<u64> = []
+    let paths: Vec<str> = []
+    let ranges: Vec<objstore.Range> = []
+    for i in 0..urls.len() {
+        let n = parquet.footer_length(trailers[i])
+        if n <= 8 || n > sizes[i] - 4 || n > SPLIT_FOOTER_BYTES || n - 8 > left { continue }
+        left -= n - 8
+        slots.push(i)
+        paths.push(urls[i].clone())
+        ranges.push(objstore.Range { off: sizes[i] - n, len: n - 8 })
+    }
+    if paths.len() == 0 || pool.stopped() { return }
+    let .Ok(footers) = try pool.read_frozen_ranges(paths, ranges) else { return }
+    for i in 0..paths.len() {
+        let k = slots[i]
+        footers[i].push_bytes(trailers[k])
+        let .Ok(.Ok(m)) = try parquet.read_metadata_for(footers[i], sizes[k], .Some([])) else { continue }
+        let .Some(ends) = physical_ends(m, room) else { continue }
+        room -= ends.len()
+        groups.files.insert(paths[i].clone(), move ends)
+        if room == 0 { break }
+    }
+}
+
+/// Placement is pure and can be tried repeatedly for different operators.
+/// Read a file at most once across aliases, scans, parameters and shared plans.
+priv fn worker_groups(s: Statement, r: Runner, workers: u64, pool: objstore.Pool) -> WorkerGroups
+    needs { std.sys.Fs, objstore.Host }
+{
+    let groups = WorkerGroups {}
+    if workers < 2 || workers > SPLIT_FOOTER_FILES || r.stats.len() != r.tables.len() { return groups }
+    let wants = wants_of(s, r.tables)
+    let urls: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let room = SPLIT_GROUPS
+    for k in 0..r.tables.len() {
+        let t: view tabular.Table = r.tables[k].table
+        for spec in wants[k].specs {
+            for i in split_candidates(t, r.stats[k], spec, workers) {
+                if room == 0 || groups.files.len() + urls.len() >= SPLIT_FOOTER_FILES || pool.stopped() { break }
+                let f: view tabular.Entry = r.stats[k].files[i]
+                if f.rows < 2 || f.groups == 1 || groups.files.contains(f.url) || urls.contains(f.url) { continue }
+                if (try scan.check_named(t, f.url)).is_err() { continue }
+                if pool.footer(f.url) is .Some(kept) {
+                    let got = kept.with(|m: parquet.FileMetaData| -> Option<Vec<u64>> { physical_ends(m, room) })
+                    std.sync.Shared.release<parquet.FileMetaData>(move kept)
+                    if move got is .Some(ends) {
+                        room -= ends.len()
+                        groups.files.insert(f.url.clone(), move ends)
+                    }
+                } else if f.size >= 12 && f.size <= std.i64.MAX.to_u64() && f.footer_size <= SPLIT_FOOTER_BYTES - 8 {
+                    urls.push(f.url.clone())
+                    sizes.push(f.size)
+                }
+            }
+        }
+    }
+    let budget = std.num.min(4_194_304, std.u64.saturating_sub(r.ctx.memory(), r.ctx.held()) / 32)
+    read_split_footers(mut groups, urls, sizes, budget, room, pool)
+    move groups
+}
+
+/// The manifest-only limit budgets duplicate reads at interior cuts. Exact
+/// cuts need no such allowance. Return excess assignments from files with
+/// fewer nonempty groups and deal spare workers by projected bytes.
+priv fn align_parts(files: Vec<tabular.Entry>, workers: u64, fields: Vec<i32>, groups: WorkerGroups, mut parts: Vec<u64>) -> bool {
+    if groups.files.len() == 0 { return true }
+    let limits: Vec<u64> = []
+    let bytes: Vec<u64> = []
+    let assigned: u64 = 0
+    for i in 0..files.len() {
+        let f: view tabular.Entry = files[i]
+        if groups.files.get_view(f.url) is .Some(ends) {
+            // Never truncate a file to a manifest count contradicted by its footer.
+            if ends.len() == 0 || ends[ends.len() - 1] != f.rows { return false }
+            limits.push(ends.len())
+            parts[i] = std.num.min(parts[i], ends.len())
+        } else { limits.push(split_limit(f)) }
+        assigned += parts[i]
+        bytes.push(if f.size == 0 { f.rows } else { split_bytes(f, fields) })
+    }
+    for _ in assigned..workers {
+        let best: Option<u64> = .None
+        for i in 0..files.len() {
+            if parts[i] >= limits[i] { continue }
+            if best is .Some(k) && bytes[i] / parts[i] <= bytes[k] / parts[k] { continue }
+            best = .Some(i)
+        }
+        let .Some(k) = best else { break }
+        parts[k] += 1
+    }
+    true
+}
+
+/// Pick the closest boundary to an equal share of the remaining rows.
+/// Reserve a nonempty group for each later worker. Walk each end at most once.
+priv fn aligned_batches(mut out: Vec<ScanBatch>, f: tabular.Entry, ends: Vec<u64>, parts: u64) {
+    let lo: u64 = 0
+    let at: u64 = 0
+    for k in 0..parts {
+        let left = parts - k
+        let target = lo + (f.rows - lo + left - 1) / left
+        let last = ends.len() - left
+        while at < last && ends[at] < target && target - ends[at] > std.u64.saturating_sub(ends[at + 1], target) {
+            at += 1
+        }
+        let hi = ends[at]
+        out.push(ScanBatch { paths: [f.url.clone()], rows: hi - lo, span: .Some((lo, hi)) })
+        lo = hi
+        at += 1
+    }
+}

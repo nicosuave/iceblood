@@ -1,0 +1,194 @@
+namespace server
+
+test "receiver activation transfers a held turn once without revoking a running grant" {
+    let l = Line.new(3, 0, 0)
+    l.divide(512 * 1_048_576, 3)
+    let all = l.all
+    let .Turn(normal) = l.enter("normal", 0, .Never, 1, 1) else { assert false; return }
+    assert prepare_reader(mut l, true, 100)
+    assert !prepare_reader(mut l, true, 100)
+    assert hold_inbox(mut l, 32 * 1_048_576, 3)
+    assert l.free == 1 && l.left + l.reader.memory + normal.memory + l.inbox == all
+    let .Some(reader) = take_reader(mut l, 2, 2) else { assert false; return }
+    assert take_reader(mut l, 3, 2) is .None
+    let .Turn(writer) = l.enter("writer", 0, .Never, 4, 2) else { assert false; return }
+    assert l.free == 0 && l.left + writer.memory + reader.memory + normal.memory + l.inbox == all
+    l.give_back(normal, 5)
+    assert l.left + writer.memory + reader.memory + l.inbox == all
+    release_reader(mut l)
+    free_inbox(mut l)
+    assert l.free == 1 && l.left + writer.memory + reader.memory == all
+    l.give_back(writer, 6)
+    assert !prepare_reader(mut l, true, 100)
+    l.give_back(reader, 7)
+    assert l.free == 3 && l.left == all && l.reader.phase == .Idle
+}
+
+test "the oldest producer gets a turn under continuous arrivals from other clients" {
+    let l = Line.new(2, 0, 0)
+    assert prepare_reader(mut l, true, 100)
+    let .Some(reader) = take_reader(mut l, 1, 1) else { assert false; return }
+    let .Turn(had) = l.enter("busy", 0, .Never, 2, 2) else { assert false; return }
+    let .Waits(ticket) = l.enter("writer", 100, .Never, 3, 1) else { assert false; return }
+    let turn = had
+    for i in 0..READER_BYPASS {
+        let .Waits(t) = l.enter("short", 100, .Never, 4 + i, 10 + i) else { assert false; return }
+        l.give_back(turn, 4 + i)
+        let .Some(.Turn(next)) = l.hear(t) else { assert false; return }
+        turn = next
+    }
+    let .Waits(last) = l.enter("last", 100, .Never, 20, 90) else { assert false; return }
+    l.give_back(turn, 21)
+    let .Some(.Turn(writer)) = l.hear(ticket) else { assert false; return }
+    l.give_back(writer, 22)
+    let .Some(.Turn(short)) = l.hear(last) else { assert false; return }
+    l.give_back(short, 23)
+    l.give_back(reader, 24)
+    assert l.free == 2 && !l.has_waiting()
+}
+
+test "a receiver hold expires and an older waiting shuffle can retry before a new arrival" {
+    provide { WaitingHost } {
+        let s = site()?
+        defer shut(move s)
+        s.cfg.program = "front"
+        s.cfg.divided = 512 * 1_048_576
+        s.cfg.shuffle_peers = ["first", "second"]
+        s.cfg.max_waiting = 1
+        s.line.with(|mut l: Line| { l.free = 2; l.divide(s.cfg.divided, 2) })
+        s.queries.with(|mut q: Registry| {
+            for id in ["q", "next", "late"] { q.shuffles.insert(id.clone(), ShuffleLease {}) }
+            assert reserve_receiver(s, mut q, "q", 1)
+            assert reserve_receiver(s, mut q, "q", 2)
+            assert !reserve_receiver(s, mut q, "next", 3)
+            assert !reserve_receiver(s, mut q, "late", 4)
+        })
+        let accepted = s.queries.with(|mut q: Registry| -> Result<bool, Fault> { try offer_inbox(s, mut q, "q", "0", 1024) })?
+        assert accepted
+        assert s.bodies.load(.Acquire) == 1024
+        expire_receiver(s, READER_HOLD_NS + 1)
+        assert s.bodies.load(.Acquire) == 0
+        s.queries.with(|mut q: Registry| {
+            assert !reserve_receiver(s, mut q, "late", READER_HOLD_NS + 1)
+            assert reserve_receiver(s, mut q, "next", READER_HOLD_NS + 2)
+            release_receiver(s, mut q, "next")
+            assert reserve_receiver(s, mut q, "late", READER_HOLD_NS + 3)
+            release_receiver(s, mut q, "late")
+        })
+        assert s.line.with(|mut l: Line| -> bool { l.free == 2 && l.left == l.all && l.readers.len() == 0 })
+    }
+}
+
+test "only the granted owner can activate a buffered RECEIVE through query admission" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let s = site()?
+        defer shut(move s)
+        s.cfg.program = "front"
+        s.cfg.lent_most = 512 * 1_048_576
+        s.cfg.shuffle_peers = ["first", "second"]
+        s.line.with(|mut l: Line| { l.free = 2 })
+        let now = std.sys.Clock.now()
+        s.queries.with(|mut q: Registry| {
+            q.shuffles.insert(SHUFFLE_QUERY.clone(), ShuffleLease {})
+            assert reserve_receiver(s, mut q, SHUFFLE_QUERY, now)
+        })
+        for _ in 0..2 {
+            let accepted = s.queries.with(|mut q: Registry| -> Result<bool, Fault> { try offer_inbox(s, mut q, SHUFFLE_QUERY, "1", 1024) })?
+            assert accepted
+        }
+        assert s.bodies.load(.Acquire) == 1024
+        for i in 0..3u64 {
+            let owner: u64 = if i == 0 { 0 } else { 1 }
+            let body = "${engine.EXCHANGE_MARKER}RECEIVE {\"query\":\"$SHUFFLE_QUERY\",\"owner\":$owner,\"buffered\":true}"
+            let req = ask("POST /v1/query", "Iceblood-Query-Id: ${i}bcdef0123456789abcdef0123456789\r\n", body)
+            let .Some(r) = parse_request(std.bytes.of_str(req))? else { assert false; return }
+            let ctx = s.authenticate(r, "127.0.0.1")?
+            r.caller = .Some(move ctx)
+            let c = Conn.new(.Gone)
+            defer c.close()
+            c.rx.push_str(body)
+            assert line_up(mut c, s, mut r)?
+            if i == 1 {
+                assert c.turn is .Has && c.share.receiver
+            } else { assert c.turn is .No(_) }
+            drop_turn(s, mut c)
+        }
+        s.queries.with(|mut q: Registry| { release_receiver(s, mut q, SHUFFLE_QUERY) })
+        assert s.bodies.load(.Acquire) == 0 && s.line.with(|mut l: Line| -> bool { l.free == 2 })
+    }
+}
+
+test "competing shuffles cannot write past their shared quota and reclaim it on drop and close" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let root = common_temp()?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = site()?
+        defer shut(move s)
+        s.cfg.exchange_root = .Some(root.clone())
+        s.cfg.shuffle_peers = ["first", "second"]
+        let a = "POST /v1/shuffle/$SHUFFLE_QUERY"
+        let b = "POST /v1/shuffle/$SHUFFLE_ATTEMPT"
+        let target = "0/$SHUFFLE_ATTEMPT"
+        let ok = "\r\n\r\nok"
+        let data = "PAR1abcdPAR1"
+        for base in [a.clone(), b.clone()] {
+            assert talk(s, ask("$base/open", "", ""))?.to_str()?.starts_with("HTTP/1.1 200 ")
+            assert talk(s, ask("$base/begin/$target", "", ""))?.to_str()?.ends_with(ok)
+        }
+        s.line.with(|mut l: Line| { l.storage.limit = 24 })
+        assert talk(s, ask("$a/block/$target/0/0/live", "", data))?.to_str()?.starts_with("HTTP/1.1 400 ")
+        assert talk(s, ask("$a/block/$target/0/0", "", data))?.to_str()?.ends_with(ok)
+        assert talk(s, ask("$a/block/$target/0/0", "", data))?.to_str()?.starts_with("HTTP/1.1 409 ")
+        assert talk(s, ask("$b/block/$target/0/0", "", data))?.to_str()?.ends_with(ok)
+        assert talk(s, ask("$b/block/$target/0/1", "", data))?.to_str()?.starts_with("HTTP/1.1 503 ")
+        assert talk(s, ask("$a/drop/$target", "", ""))?.to_str()?.ends_with(ok)
+        assert talk(s, ask("$b/block/$target/0/1", "", data))?.to_str()?.ends_with(ok)
+        for base in [a.clone(), b.clone()] { assert talk(s, ask("$base/close", "", ""))?.to_str()?.ends_with(ok) }
+        assert s.line.with(|mut l: Line| -> bool { l.storage.used == 0 && l.storage.attempts.len() == 0 })
+    }
+}
+
+test "an impossible reader or inbox leaves its full grant available to ordinary turns" {
+    let small = Line.new(2, 0, 0)
+    small.divide(2 * READER_MIN - 1, 2)
+    assert !prepare_reader(mut small, true, 1)
+    assert small.free == 2 && small.left == small.all
+    let exact = Line.new(2, 0, 0)
+    exact.divide(2 * READER_MIN, 2)
+    assert prepare_reader(mut exact, true, 1)
+    assert !hold_inbox(mut exact, 1, 2)
+    assert take_reader(mut exact, 1, 1) is .None
+    release_reader(mut exact)
+    assert exact.free == 2 && exact.left == exact.all
+    provide { WaitingHost } {
+        let s = site()?
+        defer shut(move s)
+        s.cfg.divided = 512 * 1_048_576
+        s.cfg.lent_most = s.cfg.divided
+        s.line.with(|mut l: Line| { l.free = 2; l.divide(s.cfg.divided, 2) })
+        assert !book_inbox(s, std.u64.MAX)
+        assert !book_inbox(s, s.cfg.divided / 16 + 1)
+        assert s.bodies.load(.Acquire) == 0
+        let q = Registry.new()
+        defer q.close()
+        q.receiver = "q"
+        assert offer_inbox(s, mut q, "q", "1", s.cfg.divided / 16)?
+        release_receiver(s, mut q, "q")
+        assert s.bodies.load(.Acquire) == 0 && s.line.with(|mut l: Line| -> bool { l.left == l.all })
+    }
+}
+
+test "unlink cannot release a shuffle write still in flight" {
+    let store = ShuffleStorage { limit: 12, attempts: [
+        RunCharge { query: "a", key: "left" }, RunCharge { query: "b", key: "right" },
+    ] }
+    charge_run(mut store, "left", 12)?
+    store.attempts[0].removed = true
+    collect_runs(mut store)
+    assert (try charge_run(mut store, "right", 1)) is .Err(Fault { status: 503, .. })
+    finish_run(mut store, "left", 0)
+    assert store.used == 0
+    charge_run(mut store, "right", 12)?
+    finish_run(mut store, "right", 12)
+    assert store.used == 0
+}

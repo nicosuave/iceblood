@@ -1,0 +1,204 @@
+/// Estimate the benefit of a barrier from already cached physical statistics.
+/// These estimates can decline a filter or choose its direction. Only the
+/// completed builders can supply a predicate.
+namespace engine
+
+@derive(Copy)
+priv struct FilterGroup {
+    priv low: i64,
+    priv high: i64,
+    priv nulls: bool,
+    priv bytes: u64,
+    priv rows: u64,
+}
+
+/// A reader owns one producer split. Never share its evidence with a
+/// different split, even when both read the same physical file.
+priv struct FilterReader {
+    priv digest: str,
+    priv max_rows: u64,
+    priv begin: u64,
+    priv end: u64,
+    priv eligible: bool,
+}
+
+priv struct FilterScan {
+    priv readers: Vec<FilterReader> = [],
+    priv complete: bool = true,
+    priv groups: Vec<FilterGroup> = [],
+    priv rows: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+/// Cost the key column alone. Require a direct, signed Iceberg field,
+/// modern bounds and complete row groups. A split through a row group
+/// cannot claim the whole chunk's compressed bytes.
+priv fn filter_groups(meta: parquet.FileMetaData, key: OperatorInput, start: u64, end: u64, room: u64) -> Option<Vec<FilterGroup>> {
+    if meta.num_rows <= 0 || meta.schema.len() != meta.leaves.len() + 1 || meta.row_groups.len() > room { return .None }
+    let last = if end == 0 { meta.num_rows.to_u64() } else { end }
+    if start >= last || last > meta.num_rows.to_u64() { return .None }
+    let found: Option<u64> = .None
+    for i in 0..meta.leaves.len() {
+        let field: view parquet.SchemaElement = meta.schema[i + 1]
+        if field.field_id != .Some(key.field) { continue }
+        if found is .Some(_) || field.name != key.name || !(field.logical is .None | .Integer { .. }) { return .None }
+        found = .Some(i)
+    }
+    let k = found?
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    if leaf.is_unsigned || !leaf.has_type_defined_order || leaf.repeats > 0 || !(leaf.phys_type is .Int32 | .Int64) { return .None }
+    let groups: Vec<FilterGroup> = []
+    let at: u64 = 0
+    for g in meta.row_groups {
+        if g.num_rows <= 0 || g.num_rows.to_u64() > meta.num_rows.to_u64() - at { return .None }
+        let first = at
+        at += g.num_rows.to_u64()
+        if first >= last || at <= start { continue }
+        if first < start || at > last || k >= g.columns.len() { return .None }
+        let .Some(c) = g.columns[k].meta_data else { return .None }
+        if c.num_values != g.num_rows || c.phys_type != leaf.phys_type || c.total_compressed_size <= 0 { return .None }
+        let .Some(st) = c.statistics else { return .None }
+        if !st.has_min_value || !st.has_max_value || st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) { return .None }
+        let low = parquet.int_bound(st.min_value, leaf.phys_type)?
+        let high = parquet.int_bound(st.max_value, leaf.phys_type)?
+        if low > high || (st.null_count is .Some(n) && (n < 0 || n >= g.num_rows)) { return .None }
+        let nulls = leaf.repetition != .Required && (!meta.counts_nulls || st.null_count != .Some(0))
+        groups.push(FilterGroup { low: low, high: high, nulls: nulls, rows: g.num_rows.to_u64(), bytes: c.total_compressed_size.to_u64() })
+    }
+    if at != meta.num_rows.to_u64() { return .None }
+    .Some(move groups)
+}
+
+/// Collect at most 4096 groups per side and give each reader a fair
+/// share. A missing footer can use the opt-in row policy. A malformed
+/// binding, an incomplete span or an exhausted budget cannot.
+priv fn reader_groups(p: Producer, side: ExchangeInput, pool: objstore.Pool, room: u64, digest: str) -> Option<Vec<FilterGroup>> {
+    let .Some(op) = p.operators.clone() else { return .Some([]) }
+    if op.outputs != side.ids || op.types != [t.name() for t in side.types] || op.rows != p.max_rows ||
+        op.files.len() == 0 || op.files.len() > room || !operator_matches(mut op, digest) { return .None }
+    // Do not charge pruning that an existing predicate could already do.
+    if op.code.len() != 0 || op.ranges.len() != 0 || op.sets.len() != 0 ||
+        op.inputs.any(|c: OperatorInput| -> bool { c.filled || c.one_of.len() != 0 }) { return .Some([]) }
+    let k = operator_slot([c.id for c in op.inputs], side.ids[0])?
+    let key: view OperatorInput = op.inputs[k]
+    if key.kind != "BIGINT" || key.field <= 0 { return .None }
+    let remaining = p.max_rows
+    let groups: Vec<FilterGroup> = []
+    for path in op.files {
+        let .Some(kept) = pool.footer(path) else { return .Some([]) }
+        let left = room - groups.len()
+        let got = kept.with(|m: parquet.FileMetaData| -> Option<Vec<FilterGroup>> { filter_groups(m, key, op.start, op.end, left) })
+        std.sync.Shared.release<parquet.FileMetaData>(move kept)
+        let file = got?
+        for g in move file {
+            if g.rows > remaining { return .None }
+            remaining -= g.rows
+            groups.push(move g)
+        }
+    }
+    if remaining != 0 { return .None }
+    .Some(move groups)
+}
+
+priv fn filter_scan(side: ExchangeInput, pool: objstore.Pool) -> Option<FilterScan> {
+    if side.producers.len() == 0 || side.ids.len() == 0 { return .None }
+    let scan = FilterScan {}
+    let room = 4096u64 / side.producers.len()
+    for p in side.producers {
+        let begin = scan.groups.len()
+        let digest = journal_hash(p.sql)
+        let got = reader_groups(p, side, pool, room, digest)
+        let eligible = got is .Some(_) && p.sql.len() <= WORKER_STATEMENT - 48
+        if move got is .Some(groups) {
+            for g in move groups {
+                scan.rows = std.u64.saturating_add(scan.rows, g.rows)
+                scan.bytes = std.u64.saturating_add(scan.bytes, g.bytes)
+                scan.groups.push(move g)
+            }
+        }
+        let end = scan.groups.len()
+        if begin == end { scan.complete = false }
+        scan.readers.push(FilterReader { digest: move digest, max_rows: p.max_rows, begin: begin, end: end, eligible: eligible })
+    }
+    .Some(move scan)
+}
+
+/// Each builder contributes its entire interval. In particular a gap
+/// between two builders can exclude a group even if the hull cannot.
+priv fn estimated_ranges(scan: FilterScan, same: bool) -> Vec<JoinDomain> {
+    let ranges: Vec<JoinDomain> = []
+    for r in scan.readers {
+        let d = JoinDomain { low: std.i64.MAX, high: std.i64.MIN }
+        for i in r.begin..r.end {
+            let g: view FilterGroup = scan.groups[i]
+            d.low = std.num.min(d.low, g.low)
+            d.high = std.num.max(d.high, g.high)
+            d.nulls = d.nulls || (same && g.nulls)
+            d.count += 1
+        }
+        ranges.push(d)
+    }
+    move ranges
+}
+
+@derive(Copy)
+priv struct FilterSavings {
+    priv groups: u64 = 0,
+    priv rows: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+/// Only whole disjoint groups earn a credit. The counts are estimates
+/// for placement and reporting. They never supply a SQL bound.
+priv fn filter_savings(scan: FilterScan, reader: FilterReader, ranges: Vec<JoinDomain>) -> FilterSavings {
+    let saved = FilterSavings {}
+    for i in reader.begin..reader.end {
+        let g: view FilterGroup = scan.groups[i]
+        if ranges.any(|d: JoinDomain| -> bool { (d.nulls && g.nulls) || (d.count > 0 && g.high >= d.low && g.low <= d.high) }) { continue }
+        saved.groups += 1
+        saved.rows = std.u64.saturating_add(saved.rows, g.rows)
+        saved.bytes = std.u64.saturating_add(saved.bytes, g.bytes)
+    }
+    saved
+}
+
+/// Charge one byte of work per surviving row and interval comparison
+/// against the avoided key I/O and eight decoded bytes per skipped row.
+/// A long disjunction that skips very little can lose even after the wait.
+priv fn filter_credit(reader: FilterReader, avoided: FilterSavings, intervals: u64) -> u64 {
+    let work = std.u64.saturating_add(avoided.bytes, std.u64.saturating_mul(8, avoided.rows))
+    let comparisons = std.u64.saturating_mul(reader.max_rows - avoided.rows, intervals)
+    std.u64.saturating_sub(work, comparisons)
+}
+
+priv fn filter_gain(build: FilterScan, probe: FilterScan, same: bool) -> u64 {
+    let ranges = estimated_ranges(build, same)
+    let saved: u64 = 0
+    for reader in probe.readers {
+        if !reader.eligible { continue }
+        let avoided = filter_savings(probe, reader, ranges)
+        saved = std.u64.saturating_add(saved, filter_credit(reader, avoided, ranges.len()))
+    }
+    let wait = std.u64.saturating_add(build.bytes, std.u64.saturating_mul(8, build.rows))
+    std.u64.saturating_sub(saved, wait)
+}
+
+priv fn filter_build(plan: ExchangePlan, scans: Vec<Option<FilterScan>>, same: bool) -> Option<u64> {
+    let left = plan.join is .Inner | .Left | .Anti
+    let right = plan.join is .Inner | .Semi
+    if scans[0] is .Some(a) && scans[1] is .Some(b) {
+        left = left && b.readers.any(|r: FilterReader| -> bool { r.eligible })
+        right = right && a.readers.any(|r: FilterReader| -> bool { r.eligible })
+        if a.complete && b.complete {
+            let ab = if left { filter_gain(a, b, same) } else { 0 }
+            let ba = if right { filter_gain(b, a, same) } else { 0 }
+            if ab == 0 && ba == 0 { return .None }
+            return if ab > ba { .Some(0) } else { .Some(1) }
+        }
+    }
+    // With partial information choose by row bounds. Reprice each
+    // reader at the barrier using only the completed producers.
+    if left && (!right || exchange_input_rows(plan.inputs[0]) < exchange_input_rows(plan.inputs[1])) { return .Some(0) }
+    if right { return .Some(1) }
+    .None
+}

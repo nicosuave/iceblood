@@ -6,6 +6,8 @@ pub struct Live {
     k: client.Client,
     q: client.Query,
     d: Decoder,
+    /// Rows decoded across all streams, including batches read for a write's count.
+    received: u64 = 0,
 }
 
 pub struct Reader {
@@ -162,6 +164,7 @@ priv fn run_once(h: u64, connection: u64, sql: str, given: Vec<Vec<u8>>) -> (Rea
         }
         .Ok(q) => {
             let start: Result<Decoder, client.Error> = try {
+                if q.rows is .Some(n) && n < 0 { fail corrupt("negative row count") }
                 let .Some(m) = q.next(mut k)? else { fail corrupt("the result has no schema") }
                 Decoder.start(m.bytes.view_of())?
             }
@@ -179,12 +182,22 @@ priv fn run_once(h: u64, connection: u64, sql: str, given: Vec<Vec<u8>>) -> (Rea
                     let shape: Shape = d.shape()
                     let r = Reader { live: [Live { k: move k, q: move q, d: move d }], shape: shape, connection: connection, statement: h, id: id, sent: sent, failure: .None, text: 0, record: 0 }
                     if rows != 1 || r.shape.kids.len() != 1 || r.shape.kids[0].name != "Count" || engine.looks_only(sql) { return (move r, rows) }
-                    match move (try read_count(mut r)) {
-                        .Ok(n) => (move r, n)
+                    let field: view Shape = r.shape.kids[0]
+                    if field.dict.len() > 0 || (field.format != "l" && field.format != "i") { return (move r, rows) }
+                    let result: Result<i64, client.Error> = try read_count(mut r)
+                    // A caller may only look at the affected row count, so verify the end before returning it.
+                    match move result {
+                        .Ok(n) => {
+                            end_query(mut r)
+                            (move r, n)
+                        }
                         .Err(e) => {
-                            // The first failure is the one to tell.
-                            let _ = try finish_reader(move r)
-                            fail e
+                            let err: client.Error = r.sent.placed(local_io(connection, e))
+                            note_failure(connection, r.sent, err)
+                            end_query(mut r)
+                            let Reader { live, .. } = move r
+                            for l in move live { drop_live(move l) }
+                            fail err
                         }
                     }
                 }
@@ -194,21 +207,17 @@ priv fn run_once(h: u64, connection: u64, sql: str, given: Vec<Vec<u8>>) -> (Rea
 }
 
 /// The number of rows that a change on a server answers with, which stays in the result too.
-priv fn read_count(mut r: Reader) -> i64 needs { Carrier, std.tasks.Tasks, std.sys.Fs, std.sys.Process, objstore.Host, client.Host } fails { client.Error } {
-    loop {
-        let m = r.live[0].q.next(mut r.live[0].k) catch { e => {
-            let err: client.Error = r.sent.placed(local_io(r.connection, e))
-            note_failure(r.connection, r.sent, err)
-            fail err
-        } }
-        let .Some(got) = move m else { return -1 }
-        if got.kind != .Batch { continue }
-        let c: Column = r.live[0].d.batch(got.bytes.view_of(), got.stream)?
-        let raw: [u8] = slab_view(c.kids[0].slabs[1], got.bytes.view_of())
-        let n: i64 = if raw.len() < 4 { return -1 } else if r.shape.kids[0].format == "l" && raw.len() >= 8 { std.bytes.load_i64_le(raw, 0) } else { std.bytes.load_i32_le(raw, 0).to_i64() }
-        r.ready = [rows(1, [numbers([n], if r.shape.kids[0].format == "l" { 8 } else { 4 })])]
-        return n
+priv fn read_count(mut r: Reader) -> i64 needs { objstore.Host, client.Host } fails { client.Error } {
+    let n: i64 = -1
+    while next_remote(mut r)? is .Some((c, message)) {
+        if c.length == 0 { continue }
+        if c.kids[0].nulls != 0 { fail corrupt("the count is null") }
+        let raw: [u8] = slab_view(c.kids[0].slabs[1], message.view_of())
+        let wide: bool = r.shape.kids[0].format == "l"
+        n = if wide { std.bytes.load_i64_le(raw, 0) } else { std.bytes.load_i32_le(raw, 0).to_i64() }
+        r.ready = [rows(1, [numbers([n], if wide { 8 } else { 4 })])]
     }
+    n
 }
 
 /// Reads what is left of a result, and lets go of it.
@@ -274,37 +283,77 @@ priv fn read_next(mut r: Reader, out: u64) needs { Carrier, std.tasks.Tasks, std
         return
     }
     if r.live.len() == 0 { return }
-    let more: bool = r.live[0].next(out) catch { e => fail local_io(r.connection, e) }
-    if !more { end_query(mut r) }
+    let next = next_remote(mut r) catch { e => fail local_io(r.connection, e) }
+    if move next is .Some((c, message)) {
+        export_column(c, message.view_of(), r.live[0].d.dicts, out)?
+    } else { end_query(mut r) }
 }
 
-/// Writes the next batch to `out`. Returns whether there was one.
-priv fn Live.next(mut l: Live, out: u64) -> bool needs { objstore.Host, client.Host, C, Callbacks, std.Unsafe } fails { client.Error } {
+/// Query.next stops at the first stream that ends in round-robin order. The remaining
+/// streams must each have an end marker and no more batches, even without Iceblood-Rows.
+priv fn next_remote(mut r: Reader) -> Option<(Column, std.bytes.Bytes)> needs { objstore.Host, client.Host } fails { client.Error } {
+    let got = r.live[0].next_batch()?
+    if got is .Some(_) || r.live[0].q.streams_count() == 1 { return move got }
+    let .Some(l) = r.live.try_pop() else { fail corrupt("missing result stream") }
+    let Live { k, q, .. } = move l
+    let done: Result<(), client.Error> = try verify_ends(mut k, move q, r.id)
+    return_client(r.connection, move k, r.id)
+    forget_query(r.statement, r.id)
+    done?
+    .None
+}
+
+priv fn verify_ends(mut k: client.Client, move q: client.Query, id: str) needs { objstore.Host, client.Host } fails { client.Error } {
+    let parts = q.split() catch { e => {
+        let _ = k.cancel(id) ?? false
+        fail e
+    } }
+    let (_, _, _, readers) = move parts
+    let done: Result<(), client.Error> = try {
+        for i in 0..readers.len_linear() {
+            if readers[i].next_until(|| false)? is .Some(_) { fail corrupt("another stream has data after the last batch") }
+        }
+    }
+    let why: Option<client.Error> = if done is .Err(e) { .Some(k.explain_cut(id, e)) } else { .None }
+    k.finish_streams(id, move readers, false)
+    if why is .Some(e) { fail e }
+}
+
+/// Keep each batch with the message its buffers borrow. A clean Arrow end alone cannot prove
+/// completeness when the server announced a row count.
+priv fn Live.next_batch(mut l: Live) -> Option<(Column, std.bytes.Bytes)> needs { objstore.Host, client.Host } fails { client.Error } {
     while l.q.next(mut l.k)? is .Some(m) {
         match m.kind {
-            .Schema => ()
+            .Schema => fail corrupt("another schema arrived after the result started")
             .Dictionary => l.d.dictionary(m.bytes.view_of(), m.stream)?
             .Batch => {
                 let c: Column = l.d.batch(m.bytes.view_of(), m.stream)?
-                export_column(c, m.bytes.view_of(), l.d.dicts, out)?
-                return true
+                if l.q.rows is .Some(n) && c.length > n.to_u64() - l.received {
+                    fail corrupt("the result has more than the advertised $n rows")
+                }
+                l.received = std.u64.saturating_add(l.received, c.length)
+                return .Some((move c, move m.bytes))
             }
         }
     }
-    false
+    if l.q.rows is .Some(n) && l.received != n.to_u64() {
+        fail corrupt("the result ended after ${l.received} of $n rows")
+    }
+    .None
 }
 
 /// Reads and drops all batches, for a client that only wants the query to have run.
 priv fn drain(mut r: Reader) needs { Carrier, std.tasks.Tasks, std.sys.Fs, std.sys.Process, objstore.Host, client.Host } fails { client.Error } {
     if r.live.len() == 0 { return }
-    while r.live[0].skip() catch { e => {
-        let err: client.Error = local_io(r.connection, e)
-        note_failure(r.connection, r.sent, err)
-        fail err
-    } } {}
+    loop {
+        let next = next_remote(mut r) catch { e => {
+            let err: client.Error = local_io(r.connection, e)
+            note_failure(r.connection, r.sent, err)
+            fail err
+        } }
+        if next is .None { return }
+    }
 }
-
-priv fn Live.skip(mut l: Live) -> bool needs { objstore.Host, client.Host } fails { client.Error } { l.q.next(mut l.k)? is .Some(_) }
 
 priv fn fail_reader(mut r: Reader, e: client.Error) needs { Carrier, std.tasks.Tasks, std.sys.Fs, std.sys.Process, objstore.Host, client.Host, C, Callbacks, std.Unsafe } {
     note_failure(r.connection, r.sent, e)
@@ -363,7 +412,7 @@ priv fn settle(mut r: Reader, done: Result<(), client.Error>) -> u32 needs { Car
     match done {
         .Ok(_) => OK
         .Err(e) => {
-            fail_reader(mut r, e)
+            if r.failure is .None { fail_reader(mut r, e) }
             if e.kind == .Cancelled { std.os.ECANCELED.to_u32() } else { std.os.EIO.to_u32() }
         }
     }

@@ -69,6 +69,7 @@ priv struct FlightOut {
     priv at: u64,
     priv body: u64,
     priv source: Option<FlightSource>,
+    priv schema_sent: bool = false,
     /// How long the client has let it wait.
     priv waited_ns: u64,
 }
@@ -81,7 +82,7 @@ priv enum FlightStep {
     Client
     /// The engine has to go on.
     Engine
-    Over
+    Over(Passed)
 }
 
 priv fn close_source(move x: Option<FlightSource>) needs { std.sys.Net } {
@@ -160,9 +161,9 @@ priv fn flight_loop(mut c: Conn, mut d: Desk, s: Site, mut outs: Vec<FlightOut>)
             let step: FlightStep = flight_step(mut c, mut d, s, mut outs[i])
             flight_flush(mut c, mut d)?
             match step {
-                .Over => {
+                .Over(how) => {
                     moved = true
-                    flight_drop_at(mut d, s, mut outs, i, .Whole)
+                    flight_drop_at(mut d, s, mut outs, i, how)
                     continue
                 }
                 .Moved => { moved = true; outs[i].waited_ns = 0 }
@@ -283,7 +284,7 @@ priv fn flight_cancels(mut c: Conn, mut d: Desk, s: Site) needs { std.sys.Fs, st
     let i: u64 = 0
     while i < c.flight[0].calls.len() {
         let id: u32 = c.flight[0].calls[i].id
-        let act: Option<flight.Action> = if c.flight[0].calls[i].method == "DoAction" && c.flight[0].h2.find_stream(id) is .Some(k) && c.flight[0].h2.streams[k].end_stream {
+        let act: Option<flight.Action> = if c.flight[0].calls[i].method == "DoAction" && c.flight[0].h2.find_stream(id) is .Some(k) && c.flight[0].h2.streams[k].end_stream && !c.flight[0].h2.streams[k].reset {
             if (try first_message(c.flight[0].h2.streams[k].body.view_of())) is .Ok(m) { (try flight.decode_action(m)).ok() } else { .None }
         } else { .None }
         let .Some(a) = act else { i += 1; continue }
@@ -559,7 +560,7 @@ priv fn flight_start(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, body: 
     }
     match move got {
         .Ok(x) => {
-            c.flight[0].h2.write_headers(call.id, flight.grpc_ok_headers(), false)
+            if !c.flight[0].h2.is_gone(call.id) { c.flight[0].h2.write_headers(call.id, flight.grpc_ok_headers(), false) }
             .Some(move x)
         }
         .Err(f) => {
@@ -662,9 +663,13 @@ priv fn flight_finish(mut d: Desk, s: Site, move x: FlightSource, how: Passed) n
     let FlightSource { link, id, at, flows, .. } = move x
     if how == .Whole { put_link(s, at, move link) } else { link.close() }
     if flows { end_flow(mut d, s, at, id, how) }
-    if how == .Engine { let _ = hung_up(s, at) }
+    // Flight asks for one stream. Once its reader leaves there is nobody else to keep the query running for.
+    if how == .Client && flows && !s.queries.with(|mut q: Registry| -> bool { q.has_fault(id) }) { front_cancel(mut d, s, id) }
+    let lost: Option<Fault> = if how == .Engine && !s.queries.with(|mut q: Registry| -> bool { q.has_fault(id) }) { .Some(hung_up(s, at)) } else { .None }
     let now: u64 = std.sys.Clock.now()
-    s.queries.with(|mut q: Registry| { q.finish(id, how == .Whole, now) })
+    s.queries.with(|mut q: Registry| {
+        if lost is .Some(f) { q.break_off(id, f, now) } else { q.finish(id, how == .Whole, now) }
+    })
 }
 
 priv fn flight_drop_at(mut d: Desk, s: Site, mut outs: Vec<FlightOut>, i: u64, how: Passed) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
@@ -731,8 +736,38 @@ priv fn flight_run_whole(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, q:
     }
 }
 
+/// A cancellation can arrive while the client has no window, even after the engine finished.
+priv fn flight_stopped(s: Site, x: FlightOut) -> Option<Fault> {
+    if x.source is .Some(y) {
+        return s.queries.with(|mut q: Registry| -> Option<Fault> {
+            if q.has_fault(y.id) || q.is_cancelled(y.id) { .Some(q.why(y.id)) } else { .None }
+        })
+    }
+    .None
+}
+
+priv fn flight_failed(mut c: Conn, id: u32, why: Fault) -> FlightStep {
+    flight_end(mut c, id, flight.grpc_trailers(flight.grpc_status_of(why.status, why.sqlstate), why.message))
+    .Over(.Client)
+}
+
+/// Keep an earlier engine fault or cancellation, even when the last IPC message is incomplete.
+priv fn flight_invalid(s: Site, x: FlightOut, e: arrow.Error) -> Fault needs { std.sys.Clock } {
+    let why: Fault = fault(500, "XX000", "invalid Arrow IPC stream: $e")
+    if x.source is .Some(y) {
+        let now: u64 = std.sys.Clock.now()
+        return s.queries.with(|mut q: Registry| -> Fault {
+            if !q.has_fault(y.id) { q.end(y.id, why, now) }
+            q.why(y.id)
+        })
+    }
+    why
+}
+
 /// Sends the next part of an answer.
 priv fn flight_step(mut c: Conn, mut d: Desk, s: Site, mut x: FlightOut) -> FlightStep needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    if c.flight[0].h2.is_gone(x.id) { return .Over(.Client) }
+    if flight_stopped(s, x) is .Some(f) { return flight_failed(mut c, x.id, f) }
     let left: u64 = FLIGHT_ROUND
     loop {
         if x.gone < x.ready.len() {
@@ -754,22 +789,31 @@ priv fn flight_step(mut c: Conn, mut d: Desk, s: Site, mut x: FlightOut) -> Flig
             x.ipc.consume(x.at)
             x.at = 0
         }
-        // The next message, if all of it is there.
-        let next: Result<Option<arrow.EncapsulatedMessage>, arrow.Error> = try arrow.parse_encapsulated_message(x.ipc.view_of(), x.at, arrow.IpcReadOptions {})
-        if next is .Ok(.Some(m)) {
-            flight.push_flight_data(mut x.ready, x.ipc.view_range(m.fb_start, m.fb_start + m.fb_len), m.body_len)
-            x.at = m.body_start
-            x.body = m.body_len
-            continue
-        }
         let done: bool = if x.source is .Some(y) { y.frames.done } else { true }
-        if done {
-            flight_end(mut c, x.id, flight.grpc_trailers(flight.GRPC_OK))
-            return .Over
+        // Only DoGet carries Arrow. Other calls may have no messages at all.
+        let part: Result<flight.StreamPart, arrow.Error> = if x.source is .None && !x.schema_sent && x.ipc.len() == 0 {
+            .Ok(.End)
+        } else { try flight.stream_part(x.ipc.view_of(), x.at, x.schema_sent, done) }
+        match part {
+            .Ok(.Message(m)) => {
+                flight.push_flight_data(mut x.ready, x.ipc.view_range(m.fb_start, m.fb_start + m.fb_len), m.body_len)
+                x.schema_sent = true
+                x.at = m.body_start
+                x.body = m.body_len
+                continue
+            }
+            .Ok(.End) => {
+                if flight_stopped(s, x) is .Some(f) { return flight_failed(mut c, x.id, f) }
+                flight_end(mut c, x.id, flight.grpc_trailers(flight.GRPC_OK))
+                return .Over(.Whole)
+            }
+            .Err(e) => return flight_failed(mut c, x.id, flight_invalid(s, x, e)),
+            .Ok(.More) => {}
         }
-        let .Some(from) = std.mem.replace(mut x.source, .None) else { return .Over }
+        if flight_stopped(s, x) is .Some(f) { return flight_failed(mut c, x.id, f) }
+        let .Some(from) = std.mem.replace(mut x.source, .None) else { return .Over(.Client) }
         let y: FlightSource = move from
-        let heard: Result<bool, Lost> = if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(y.id) }) { .Err(Lost {}) } else { try y.link.receive() }
+        let heard: Result<bool, Lost> = try y.link.receive()
         while heard is .Ok(true) && y.link.rx.len() < GATHER { if !((try y.link.receive()) is .Ok(true)) { break } }
         let used: u64 = 0
         while used < y.link.rx.len() && !y.frames.done {
@@ -781,8 +825,7 @@ priv fn flight_step(mut c: Conn, mut d: Desk, s: Site, mut x: FlightOut) -> Flig
             let id: str = y.id.clone()
             flight_finish(mut d, s, move y, .Engine)
             let why: Fault = s.queries.with(|mut q: Registry| -> Fault { q.why(id) })
-            flight_end(mut c, x.id, flight.grpc_trailers(flight.grpc_status_of(why.status, why.sqlstate), why.message))
-            return .Over
+            return flight_failed(mut c, x.id, why)
         }
         close_source(std.mem.replace(mut x.source, .Some(move y)))
         if used == 0 { return if left < FLIGHT_ROUND { .Moved } else { .Engine } }
@@ -943,6 +986,24 @@ priv fn extract_update_count(ipc: [u8]) -> i64 {
     }
 }
 
+@derive(Copy, Eq)
+priv enum FlightCancel { Refused, Already, Send }
+
+/// Check the owner and take cancellation under one registry lock. Repeated
+/// requests acknowledge a cancellation without sending it to the engine again.
+priv fn flight_claim_cancel(mut q: Registry, id: str, owner: str, now: u64) -> FlightCancel {
+    let .Some(i) = q.find(id) else { return .Refused }
+    if !q.owns(id, owner) { return .Refused }
+    match q.entries[i].state {
+        .Cancelled => .Already,
+        .Done | .Failed => .Refused,
+        .Running | .Ready => {
+            let _ = q.cancel(id, now)
+            .Send
+        }
+    }
+}
+
 /// Cancels queries by their tickets.
 priv fn flight_cancel(mut d: Desk, s: Site, call: FlightCall, act: flight.Action) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault } {
     let old: bool = act.kind == "CancelQuery"
@@ -953,8 +1014,11 @@ priv fn flight_cancel(mut d: Desk, s: Site, call: FlightCall, act: flight.Action
     for t in tickets {
         let .Some(any) = flight.unpack_any(t) else { continue }
         let .Ok(q) = (try flight.decode_statement_ticket(any.value)) else { continue }
-        if flight.command_of(any) != "TicketStatementQuery" || !s.queries.with(|mut x: Registry| -> bool { x.find(q.id) is .Some(_) && x.owns(q.id, call.caller.binding_id) }) { continue }
-        front_cancel(mut d, s, q.id)
+        if flight.command_of(any) != "TicketStatementQuery" { continue }
+        let now: u64 = std.sys.Clock.now()
+        let claim: FlightCancel = s.queries.with(|mut x: Registry| -> FlightCancel { flight_claim_cancel(mut x, q.id, call.caller.binding_id, now) })
+        if claim == .Refused { continue }
+        if claim == .Send { front_cancel(mut d, s, q.id) }
         known = true
     }
     let status: u64 = if known { flight.CANCEL_CANCELLED } else { flight.CANCEL_NOT_CANCELLABLE }
