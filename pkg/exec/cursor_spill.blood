@@ -1,0 +1,104 @@
+/// A scan normally writes [[Worker.next_file]] after each input batch. A
+/// lateral cursor can produce many files before that batch is finished.
+namespace exec
+
+priv fn spills_cursor(p: Prog) -> bool {
+    if !p.spreads.any(|s: Spread| -> bool { s.cursor is .Some(_) }) { return false }
+    if p.sink is .Collect { return p.outs.len() > 0 && p.keeps.len() == 0 && p.order.len() == 0 && p.ordered is .None }
+    p.sink is .Group && (p.outs.len() > 0 || p.states.any(|s: StateSpec| -> bool { s.distinct })) &&
+        !p.states.any(|s: StateSpec| -> bool { s.kind == .Sample || s.keeps() })
+}
+
+priv fn needs_cursor_files(cx: Context, outlet: Option<view Outlet>) -> bool {
+    cx.cursor_writer is .None && outlet is .None && cx.disk.memory != std.u64.MAX && cx.progs.any(spills_cursor)
+}
+
+/// The callback runs without Fs. Give it a checked handle to a sender only
+/// for the duration of this run. No lease spans a blocking operation.
+priv fn start_cursor_files(mut cx: Context, files: std.sync.Channel<Option<scan.Write>>) fails { Error } {
+    match std.hot.try_box_new_shared<std.sync.Sink<Option<scan.Write>>>(files.sink()) {
+        .Ok(k) => { cx.cursor_writer = .Some(k) }
+        .Err(s) => {
+            s.release()
+            fail wrong("no room for a table function spill writer")
+        }
+    }
+}
+
+priv fn stop_cursor_files(mut cx: Context, files: std.sync.Channel<Option<scan.Write>>) {
+    files.close()
+    if cx.cursor_writer is .Some(k) {
+        let sender = std.hot.box_into_inner<std.sync.Sink<Option<scan.Write>>>(k)
+        sender.release()
+    }
+    cx.cursor_writer = .None
+}
+
+priv fn write_cursor_files(files: std.sync.Channel<Option<scan.Write>>) -> Option<Error> needs { std.sys.Fs } {
+    while (try files.recv()).ok() is .Some(item) {
+        if move item is .Some(f) {
+            scan.write_file(f.path, f.bytes) catch { e => {
+                files.close()
+                return .Some(.Disk { what: "$e" })
+            } }
+        }
+    }
+    .None
+}
+
+priv fn cursor_sender(k: u64) -> std.sync.Sink<Option<scan.Write>> {
+    let key = std.hot.box_key<std.sync.Sink<Option<scan.Write>>>()
+    loop {
+        match std.hot.try_box_lease<std.sync.Sink<Option<scan.Write>>>(k, key) {
+            .Claimed(pair) => {
+                let (lease, sender) = move pair
+                let copy = sender.share()
+                std.hot.box_restore(move lease, move sender)
+                return move copy
+            }
+            .Busy => continue,
+            .Invalid => { assert false }
+        }
+    }
+}
+
+/// A rendezvous after the last write waits for that file too, before the
+/// driver may read the flushed stretches. A write error closes both ends.
+priv fn send_cursor_files(mut w: Worker, cx: Context, k: u64) {
+    let send = cursor_sender(k)
+    defer send.release()
+    loop {
+        let f: Option<scan.Write> = w.next_file(cx)
+        let last: bool = f is .None
+        if send.send(move f) is .Err(_) { return w.stop(.Disk { what: "a table function spill failed" }) }
+        if last { return }
+    }
+}
+
+/// Flush only at a cursor batch boundary. The outer rows have not been
+/// consumed yet, so preserve their dictionary numbers and cached elements.
+priv fn spill_cursor(mut w: Worker, cx: Context, p: Prog, before: u64, k: u64, maps: Option<[std.ReadMap]>) {
+    let keep: Vec<bool> = Vec.filled<bool>(w.own.len(), false)
+    let active: Vec<bool> = Vec.filled<bool>(p.spreads.len(), false)
+    for x in p.ins[0..before] {
+        if p.meta[x.dst.to_u64()].names is .Own(d) { keep[d] = true }
+        if x.op is .Spread(j) {
+            active[j] = true
+            let s: view Spread = p.spreads[j]
+            for i in 0..s.types.len() { if i < s.into.len() && s.types[i].is_bytes() { keep[s.into[i]] = true } }
+        }
+    }
+    let old: Vec<(u64, parquet.StrTable)> = []
+    for i in 0..keep.len() { if keep[i] { old.push((i, w.own[i].clone())) } }
+    let listed: Vec<Listed> = std.mem.take(mut w.listed)
+    cx.spilling.store(true, .Relaxed)
+    w.flush(cx, 0, maps)
+    for entry in move old {
+        let (d, dict) = move entry
+        w.own[d] = move dict
+    }
+    for i in 0..listed.len() { if !active[i] { listed[i] = Listed {} } }
+    w.listed = move listed
+    w.floor = w.gathered(p)
+    send_cursor_files(mut w, cx, k)
+}

@@ -140,6 +140,9 @@ priv fn free(mut b: Binder, p: Plan, outer: Vec<u64>) -> Freed fails { exec.Erro
             // A set without keys has a row even where nothing matches.
             if f.whole || a.sets.any(|s: Vec<u64>| -> bool { s.len() == 0 }) { fail unsupported(TOO_CORRELATED) }
             let whole: bool = agg.keys.len() == 0
+            // A callback defines its own result on empty input. Let given_groups
+            // build those groups instead of substituting a constant after a join.
+            if whole && agg.aggs.any(|x: exec.Agg| -> bool { x.kind is .Extension(_) }) { fail unsupported(TOO_CORRELATED) }
             let on: Vec<exec.Ex> = []
             for e in f.on {
                 // The inner side of an equality becomes a key: there is one group per outer value.
@@ -295,6 +298,10 @@ priv fn bind_in_query(mut b: Binder, arg: sql.Expr, q: sql.Query, negated: bool,
     } else { whole = true }
     if whole { args.push(bind_expr(mut b, arg)?) }
     let (f, done, cs): (Freed, bool, Vec<exec.Ex>) = bind_members(mut b, q, args.len())?
+    // Both the certain and the possible match must read the same left value.
+    if any_draw(args) && native_members(b, arg, q) {
+        return compared_once(mut b, filter_over(f.plan, f.on), args, cs, negated)?
+    }
     // What isn't one equality, as for two unions, gives a join no key.
     let aware: bool = done && f.on.len() == 0 && args.len() == 1 && args[0].op != .Null && args[0].typ != .Null && cs[0].typ != .Null && compare_any(mut b, .Eq, args[0], cs[0])?.op is .Eq | .Null
     let on: Vec<exec.Ex> = f.on.clone()
@@ -304,6 +311,10 @@ priv fn bind_in_query(mut b: Binder, arg: sql.Expr, q: sql.Query, negated: bool,
         return if negated { negate(move mark) } else { mark }
     }
     // True when a row is equal, null when one might be, and false otherwise. `NOT IN` in a filter wants neither.
+    // `in_by_nulls` duplicates `args` across multiple mark joins; volatile left values, volatile plans, or native cursors must evaluate once.
+    if any_draw(args) || draws_in(f.plan) || native_members(b, arg, q) {
+        return compared_once(mut b, filter_over(f.plan, f.on), args, cs, negated)?
+    }
     if done && args.len() <= MOST_COMPARED { return in_by_nulls(mut b, f, args, cs, negated, loose)? }
     if loose {
         for i in 0..args.len() { on.push(maybe_equal(mut b, args[i], cs[i])?) }
@@ -349,6 +360,12 @@ priv fn query_over(q: sql.Query, items: Vec<sql.Expr>, names: Vec<str>) -> sql.Q
 /// `= ANY` and `<> ALL` are already `InQuery`. The others compare with the least or the greatest value alone, and with
 /// whether there are rows and nulls: no rows make ANY false and ALL true, and a null leaves open what no other value decides.
 priv fn bind_quantified(mut b: Binder, op: sql.BinaryOp, left: sql.Expr, every: bool, q: sql.Query) -> exec.Ex fails { exec.Error } {
+    if native_members(b, left, q) {
+        let args: Vec<exec.Ex> = []
+        if sql.width_of(q) != .Some(1) && sql.row_items(left) is .Some(items) { args = bind_all(mut b, items)? }
+        else { args.push(bind_expr(mut b, left)?) }
+        return against_native(mut b, left, q, args, op, every)?
+    }
     let (v, names): (Vec<sql.Expr>, Vec<str>) = ([sql.Expr.Column { path: ["v"], at: 0 }], ["v"])
     if sql.width_of(q) != .Some(1) && sql.row_items(left) is .Some(items) {
         names = ["v$i" for i in 0..items.len()]
@@ -399,4 +416,102 @@ priv fn bind_quantified(mut b: Binder, op: sql.BinaryOp, left: sql.Expr, every: 
     let open: exec.Ex = choose([compare(.Less, zero.clone(), move nulls)?, exec.Ex.null(.Bool), exec.Ex.truth(every)])?
     let known: exec.Ex = if every { both(move decided, move open) } else { either(move decided, move open) }
     choose([compare(.Eq, move rows, move zero)?, exec.Ex.truth(every), move known])?
+}
+
+/// A quantified comparison over a native cursor cannot read separate copies for the
+/// extrema, the row count and the null count. A view or CTE may contain the cursor.
+priv fn native_members(b: Binder, arg: sql.Expr, q: sql.Query) -> bool {
+    if !b.extensions.any(|f: extension.Function| -> bool { f.is_table() }) { return false }
+    let names: Names = names_in(q)
+    in_expr(arg, [], mut names)
+    for t in names.calls { if t is .Function { name, .. } && extension_table(b.extensions, name) { return true } }
+    for path in names.paths {
+        if find_cte(b, path) is .Some(_) || find_table(b, path) is .Some(k) && b.tables[k].view.len() > 0 { return true }
+    }
+    false
+}
+
+/// Compare with one summary of the right side. Keep the left expressions in their
+/// original CASE or TRY, where only the rows reaching the comparison evaluate them.
+priv fn against_native(mut b: Binder, arg: sql.Expr, q: sql.Query, args: Vec<exec.Ex>, op: sql.BinaryOp, every: bool) -> exec.Ex fails { exec.Error } {
+    let names: Vec<str> = ["\0v$i" for i in 0..args.len()]
+    let vals: Vec<sql.Expr> = [sql.Expr.Column { path: [n.clone()], at: 0 } for n in names]
+    let left: Vec<exec.Ex> = args.clone()
+    if args.len() > 1 && !(op is .Eq | .NotEq) {
+        left = [tuple_of(mut b, args)?]
+        vals = [sql.Expr.Row { items: move vals }]
+    }
+    if arg is .Call { call } && call.name == "collate" && call.args.len() == 2 {
+        vals[0] = sql_call("collate", [vals[0].clone(), call.args[1].clone()])
+    } else if vals.len() == 1 && left.len() == 1 {
+        vals[0] = match left[0].typ {
+            .Collated(bits) => sql_call(SAME_COLLATION, [vals[0].clone(), sql.Expr.Number { text: "$bits" }, sql.Expr.Bool(false)]),
+            .Nested(k) => if exec.has_collation(b.shapes[k.to_u64()]) { sql_call(SAME_COLLATION, [vals[0].clone(), sql.Expr.Number { text: "$k" }, sql.Expr.Bool(true)]) } else { vals[0].clone() },
+            _ => vals[0].clone(),
+        }
+    }
+    let from: sql.TableRef = .Derived { query: q.clone(), alias: "\0rows", columns: move names }
+    let items: Vec<sql.SelectItem> = [named_item(sql_call("count", [.Number { text: "1" }]), "")]
+    let ends: bool = op is .Eq | .NotEq | .Same
+    let least: bool = (op is .Less | .LessEq) == every
+    for v in vals {
+        items.push(named_item(sql_call("count", [v.clone()]), ""))
+        items.push(named_item(sql_call(if least || ends { "min" } else { "max" }, [v.clone()]), ""))
+        if ends { items.push(named_item(sql_call("max", [v.clone()]), "")) }
+    }
+    let (plan, out) = bind_query(mut b, sql.select_from(move items, [move from], []))?
+    b.pending.push(Attach { plan: move plan, join: JoinInfo { kind: .Left, on: [], depend: true } })
+    let rows: exec.Ex = col(b, out[0].id)
+    let answer: exec.Ex = exec.Ex.truth(every)
+    for i in 0..left.len() {
+        let at: u64 = 1 + i * (if ends { 3 } else { 2 })
+        let nulls: exec.Ex = compare(.Less, col(b, out[at].id), rows.clone())?
+        let edge: exec.Ex = col(b, out[at + 1].id)
+        let hit: exec.Ex = bind_two(mut b, op, left[i].clone(), edge.clone())?
+        if ends {
+            // Different extrema settle <> ANY and = ALL unless the left side is NULL.
+            let differ: exec.Ex = compare_any(mut b, .NotEq, edge, col(b, out[at + 2].id))?
+            let known: exec.Ex = choose([is_null(left[i]), exec.Ex.null(.Bool), exec.Ex.truth(!every)])?
+            hit = choose([move differ, move known, move hit])?
+        }
+        let rest: exec.Ex = choose([move nulls, exec.Ex.null(.Bool), exec.Ex.truth(every)])?
+        answer = if every { both(move answer, both(move hit, move rest)) } else { either(move answer, either(move hit, move rest)) }
+    }
+    choose([compare(.Eq, move rows, exec.Ex.int(0))?, exec.Ex.truth(every), move answer])?
+}
+
+/// Count true and unknown IN comparisons in a single pass.
+priv fn compared_once(mut b: Binder, input: Plan, args: Vec<exec.Ex>, cs: Vec<exec.Ex>, negated: bool) -> exec.Ex fails { exec.Error } {
+    let xs: Vec<exec.Ex> = args.clone()
+    let drawn: Vec<(u64, exec.Ex)> = []
+    for i in 0..args.len() {
+        if !args[i].draws() { continue }
+        let id: u64 = new_column(mut b, "", args[i].typ)
+        drawn.push((id, args[i].clone()))
+        xs[i] = col(b, id)
+    }
+    if drawn.len() > 0 {
+        b.pending.push(Attach { plan: .Project { input: .One, items: move drawn }, join: JoinInfo { kind: .Inner, on: [], depend: true } })
+    }
+    let comparison: exec.Ex = exec.Ex.truth(true)
+    for i in 0..args.len() { comparison = both(move comparison, compare_any(mut b, .Eq, xs[i], cs[i])?) }
+    let p: Plan = input.clone()
+    if input.outer_columns().len() == 0 {
+        let whole: Plan = independent(mut b, input)?
+        let ids: Vec<u64> = input.outputs()
+        p = Plan.Shared { query: share(mut b, whole), ids: ids.clone(), from: move ids }
+    }
+    let value: u64 = new_column(mut b, "", .Bool)
+    let yes: u64 = new_column(mut b, "", .Int)
+    let unknown: u64 = new_column(mut b, "", .Int)
+    let counts = AggInfo { keys: [], aggs: [
+        exec.Agg { id: yes, kind: .Count, arg: [], filter: [col(b, value)] },
+        exec.Agg { id: unknown, kind: .Count, arg: [], filter: [is_null(col(b, value))] },
+    ] }
+    let plan = Plan.Aggregate { input: .Project { input: move p, items: [(value, move comparison)] }, agg: move counts }
+    b.pending.push(Attach { plan: move plan, join: JoinInfo { kind: .Left, on: [], depend: true } })
+    let sure: exec.Ex = compare(.Less, exec.Ex.int(0), col(b, yes))?
+    let maybe: exec.Ex = compare(.Less, exec.Ex.int(0), col(b, unknown))?
+    let known: exec.Ex = either(move sure, both(move maybe, exec.Ex.null(.Bool)))
+    if negated { negate(move known) } else { known }
 }

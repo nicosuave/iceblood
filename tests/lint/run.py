@@ -10,7 +10,7 @@ def members(workspace):
     text = (workspace / "workspace.blood").read_text()
     paths = re.search(r"\bmembers:\s*\[([^]]*)\]", text)[1]
     paths = re.findall(r'"([^"]+)"', paths)
-    if not paths or any(not re.fullmatch(r"(apps|pkg)(/[A-Za-z0-9_-]+)+", p) for p in paths):
+    if not paths or any(not re.fullmatch(r"(apps|pkg|extensions)(/[A-Za-z0-9_-]+)+", p) for p in paths):
         sys.exit(f"Expected explicit package directories in {workspace}/workspace.blood")
     return paths
 
