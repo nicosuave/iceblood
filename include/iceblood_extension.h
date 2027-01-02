@@ -274,7 +274,7 @@ typedef struct {
     uint64_t size; /* sizeof(ib_rs_host) */
     uint32_t max_workers;
     uint32_t reserved;
-    uint64_t batch_rows;
+    uint64_t batch_rows; /* Hint (65,536 by default); larger or smaller batches are fine because the host slices internally. */
     uint64_t memory_bytes;
 } ib_rs_host;
 
@@ -328,7 +328,7 @@ typedef struct {
     uint8_t has_limit;
     uint8_t want_flat;
     uint8_t reserved[2];
-    uint64_t batch_rows;
+    uint64_t batch_rows; /* Hint (65,536 by default); larger or smaller batches are fine because the host slices internally. */
     uint64_t limit;
     uint64_t column_count;
     const uint32_t *columns; /* 0-based indices into describe() schema */
