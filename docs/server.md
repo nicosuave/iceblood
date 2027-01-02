@@ -238,6 +238,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 | `--temp DIR` | system temp dir | Spill directory for temporary files |
 | `--cert PATH`, `--key PATH` | off | PEM certificate chain and private key for HTTPS |
 | `--allow-paths` | off | Allow statements to name arbitrary paths/URLs (such as standalone Parquet/JSON files, or a table's `location`) |
+| `--exchange-root DIR` | off | Experimental: serve as a worker of [distributed queries](distributed.md) |
 | `--allow-writes` | off | Allow DDL/DML write statements (`COPY ... TO` requires both `--allow-paths` and `--allow-writes`) |
 
 ## Security

@@ -35,6 +35,13 @@ priv enum Draft {
 }
 
 pub struct Runner {
+    priv distributed: Option<Box<WorkerPool>> = .None,
+    priv placement_set: bool = false,
+    priv worker_groups: WorkerGroups = WorkerGroups {},
+    /// Latest measured object-store transport stats, refreshed before distributed fragment planning.
+    priv net: objstore.TransportStats = objstore.TransportStats {},
+    /// Tables already opened (footers cached or prefetched) or read by this statement on this node.
+    priv read_tables: Vec<u64> = [],
     pub ctx: exec.Context,
     pub opt: scan.ScanOptions,
     pub tables: Vec<TableInfo>,
@@ -214,7 +221,8 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
         let given: f64 = 0.0
         if splits_rows(end) { for x in whole { given += rows_given(mut r, x) } }
         let all: Vec<exec.Pipeline> = [exec.Pipeline { source: source_of(r, x, out), steps: x.steps.clone(), finish: end.clone(), leading: x.leading.clone(), given: given.to_u64(), group_out: group_out.clone() } for x in whole]
-        if exec.run_branches(mut r.ctx, all, pool, r.opt, outlet)? is .Some((t, stats)) {
+        // The fused union never visits individual scan exchanges.
+        if r.distributed is .None && exec.run_branches(mut r.ctx, all, pool, r.opt, outlet)? is .Some((t, stats)) {
             r.fetched(tables_read(whole))
             let next: u64 = 0
             if r.ctx.measure {
@@ -238,7 +246,7 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
             r.trace.push("union of ${whole.len()}: ${r.ctx.rows(t)} out")
             return t
         }
-        let why: str = r.ctx.apart_as.clone()
+        let why: str = if r.distributed is .Some(_) { "distributed scans" } else { r.ctx.apart_as.clone() }
         r.trace.push("union of ${whole.len()} one after the other: $why")
         // One after the other, then. Each goes as far as its rows can without the others', and groups by many keys
         // wait for all of them, as does a join that ends in its build side's rows.
@@ -464,6 +472,9 @@ priv fn run_near(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: obj
 priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None, group_out: Option<exec.GroupOut> = .None) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    if n == std.u64.MAX && group_out is .None && p.source is .Scan(_) && r.distributed is .Some(w) && w.view().replicas {
+        if scanned_apart(mut r, p, end, pool)? is .Some(q) { return run_as_is(mut r, mut q, end, n, pool, outlet)? }
+    }
     let from: Since = begun(r, if p.source is .Scan(d) { "scan ${r.table_name(d)}" } else { "read a table" }, pool)
     let guess: f64 = if r.ctx.measure { if p.source is .Scan(d) { scan_guess(mut r, d) } else { 0.0 } } else { 0.0 }
     // Rows that an index named may have to be read again, so they aren't given away.
@@ -476,7 +487,9 @@ priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: ob
     let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(mut r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone(), best: if p.best.len() > 0 { .Some(p.best[0].clone()) } else { .None }, unread: r.unread_now.clone(), given: if end is .Aggregate { .. } || splits_rows(end) { rows_given(mut r, p).to_u64() } else { 0 }, group_out: if n == std.u64.MAX { group_out.clone() } else { .None }, nested: if n == std.u64.MAX { p.nested.clone() } else { [] }, nested_key: if n == std.u64.MAX { p.nested_key } else { .None }, last: p.last }
     let _ = whole.source.swap_members(move sets)
     pool.trace.end(choosing)
-    let tried: Result<exec.Ran, exec.Error> = try exec.run(mut r.ctx, mut whole, pool, r.opt, out)
+    let tried: Result<exec.Ran, exec.Error> = if r.distributed is .Some(_) && n == std.u64.MAX && p.source is .Scan(d) {
+        try run_distributed(mut r, mut whole, d.table, pool, out)
+    } else { try exec.run(mut r.ctx, mut whole, pool, r.opt, out) }
     let _ = p.source.swap_members(whole.source.swap_members([]))
     let ran: exec.Ran = tried?
     let rows: u64 = r.ctx.rows(ran.table)
@@ -545,6 +558,7 @@ priv fn tables_read(ps: Vec<Pipe>) -> Vec<u64> {
 /// Notes that the scans of tables `read` have run, if any have, with what they fetched on the side.
 pub fn Runner.fetched(mut r: Runner, read: Vec<u64>) {
     if read.len() == 0 { return }
+    for t in read { if !r.read_tables.contains(t) { r.read_tables.push(t) } }
     r.beside = []
     r.waiting = []
     r.goes_on = false
@@ -1035,6 +1049,7 @@ priv fn lower(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pip
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if pool.stopped() { fail .Scan { error: .Cancelled } }
+    if !r.placement_set && r.distributed is .Some(w) && w.view().auto_placement { select_placement(mut r, p, pool.stats()) }
     r.deep += 1
     if r.deep > MOST_LOWERED { fail too_large("its queries read one another too many levels deep") }
     let had: u64 = r.sets.len()
@@ -1138,10 +1153,23 @@ priv fn note_unspared(p: Plan, mut to: Vec<u64>) {
 priv fn lower_one(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    if ks.len() == 0 && adaptive_enabled(r) {
+        if try_remote_pipeline(mut r, p, pool)? is .Some(t) { return table_pipe(t) }
+    }
     if (p is .Set { .. } | .Region { .. } | .Join { .. }) && r.opt.takes(.Together) && ks.len() == 0 {
         if has_together_work(r, p) { return lower_by_kind(mut r, grouped_together(mut r, p, pool)?, ks, pool)? }
     }
     lower_by_kind(mut r, p, ks, pool)?
+}
+
+/// Runs `p` as a remote pipeline when adaptive stages find a remote graph. Returns only the table id so [[lower_one]] keeps no `Pipe` or `RemoteGraph` on its stack.
+@cold
+priv fn try_remote_pipeline(mut r: Runner, p: Plan, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(graph) = remote_graph(r, p) else { return .None }
+    let .Table(t) = remote_pipeline(mut r, graph, pool)?.source else { return .None }
+    .Some(t)
 }
 
 /// [[lower_one]] without the concurrent aggregates of [[grouped_together]]. Within its caller it would add 6 KB to the stack for each operator.
@@ -1153,6 +1181,9 @@ priv fn lower_by_kind(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool
         .Project { input, .. } => if has_lists(input) { lower_quantiles(mut r, p, ks, pool)? } else { lower_project(mut r, p, ks, pool)? },
         .Region { inner } => run_region(mut r, inner, ks, pool)?,
         .Shared { .. } => lower_shared(mut r, p, ks, pool)?,
+        // A long UNION ALL chain keeps this frame for each shared reference.
+        // Skip the large window and unnest temporaries in lower_rarer.
+        .Set { .. } => lower_set(mut r, p, ks, pool)?,
         _ => lower_rarer(mut r, p, ks, pool)?,
     }
 }
@@ -1188,11 +1219,10 @@ priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
             out.steps.push(.Unnest { lists: lists.clone(), ids: ids.clone(), types: [r.columns[i].typ for i in ids], place: place, keep: keep })
             out
         }
-        .Set { .. } => lower_set(mut r, p, ks, pool)?,
         .Secure { .. } => lower_secure(mut r, p, pool)?,
         .Remote { .. } => lower_remote(mut r, p, ks, pool)?,
         // Those of the caller aren't given to this one.
-        .One | .Project { .. } | .Region { .. } | .Shared { .. } => Pipe { source: .One, steps: [] },
+        .One | .Project { .. } | .Region { .. } | .Shared { .. } | .Set { .. } => Pipe { source: .One, steps: [] },
     }
 }
 
@@ -1207,6 +1237,13 @@ priv fn lower_window(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool)
     if wanted_window(mut r, p, ks, pool)? is .Some(q) { return move q }
     // Those run windows that others read, by the same names.
     let asked: Option<(u64, Vec<u64>)> = std.mem.replace<Option<(u64, Vec<u64>)>>(mut r.asked, .None)
+    // Narrowing can materialize the input locally before windowed sees it.
+    if ks.len() == 0 && chain_workers(r) is .Some(n) && planned_chain(r, p, n) is .Some(chain) {
+        return chain_table(mut r, chain, pool)?
+    }
+    if exchange_workers(r) is .Some(n) && exchange_window(r, input, ks, calls, .None, n) is .Some(plan) && exchange_fits(r.ctx, plan, true, .Some(worker_free_memory(r))) {
+        return exchange_table(mut r, plan, pool)?
+    }
     if distinct_totals(mut r, p, ks, pool)? is .Some(q) { return move q }
     if narrow_windows(mut r, p, ks, pool)? is .Some(q) { return move q }
     r.asked = move asked
@@ -1218,6 +1255,9 @@ priv fn lower_join(mut r: Runner, p: Plan, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let .Join { left, right, join } = p else { return Pipe { source: .One, steps: [] } }
+    if exchange_workers(r) is .Some(n) && exchange_pair(r, left, right, join, p.outputs(), n) is .Some(plan) && exchange_fits(r.ctx, plan, true, .Some(worker_free_memory(r))) {
+        return exchange_table(mut r, plan, pool)?
+    }
     if join.nearest { asof(mut r, left, right, join, pool)? } else if join.latest is .Some(_) { latest_join(mut r, left, right, join, pool)? } else { full_join(mut r, left, right, join, pool)? }
 }
 
@@ -1313,6 +1353,10 @@ priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.
         }
         return out
     }
+    if without_cuts(r, p) is .Some((all, cuts)) {
+        let out: Pipe = lower_scan(r, all, ks)?
+        return reading_cuts(move out, cuts)?
+    }
     let rest: Vec<exec.Ex> = []
     let d: ScanDraft = draft_scan(r.tables[table].table, table, ids, fields, extra, filter, r.columns, mut rest)
     if !r.opt.takes(.TextSearch) { for c in 0..d.ids.len() {
@@ -1338,6 +1382,7 @@ priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.
     // Metadata knows nothing of what the scan doesn't apply.
     d.spec.whole = r.tables[table].whole && rest.len() == 0
     if r.tables[table].only_groups is .Some(og) { d.spec.only_groups = .Some(og) }
+    note_asked_scan(r, p, ks, rest, mut d)
     let out = Pipe { source: .Scan(move d), steps: [] }
     with_filter(mut out, rest)
     out
@@ -1387,7 +1432,7 @@ priv fn lower_filter(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool)
     }
     let most: Option<u64> = if input is .Window { calls, .. } { most_wanted(calls, all) } else { .None }
     let out: Pipe = if most is .Some(_) && input is .Window { input: below, calls } { windowed(mut r, below, ks, calls, most, pool)? } else if input is .Aggregate { input: below, agg } && agg.sets.len() == 0 {
-        groups_pipe(mut r, below, keeping_keys(r, keeping(agg, all), ks), ks, .None, pool)?
+        groups_pipe(mut r, below, keeping_keys(r, keeping(agg, all), ks), ks, .None, pool, .None, all)?
     } else { lower(mut r, input, ks, pool)? }
     if is_empty_pipe(r, out) { return out }
     with_filter(mut out, all)
@@ -1404,20 +1449,46 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     if keys.len() > 0 && r.opt.takes(.SortElim) { if sort_elim(mut r, whole, keys, limit, offset, pool)? is .Some(t) { return table_pipe(t) } }
     if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.TextIndex) { if ranked(mut r, whole, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
     let input: Plan = if limit is .Some(n) && keys.len() == 0 { stop_after(whole, std.u64.saturating_add(n, offset)) } else { whole.clone() }
+    if limit is .Some(k) && ks.len() == 0 && keys.len() > 0 && chain_workers(r) is .Some(n) &&
+        chain_top(r, input, keys, std.u64.saturating_add(k, offset), n) is .Some((chain, aliases)) {
+        let ranked = chain_table(mut r, chain, pool)?
+        if aliases.len() > 0 { ranked.steps.push(.Compute { items: aliases.clone() }) }
+        return table_pipe(finish_own(mut r, mut ranked, .Top { ids: input.outputs(), keys: keys.clone(), limit: k, offset: offset }, pool)?)
+    }
+    if limit is .Some(k) && ks.len() == 0 && keys.len() > 0 && exchange_workers(r) is .Some(n) &&
+        exchange_top(r, input, keys, std.u64.saturating_add(k, offset), n) is .Some((plan, aliases)) && exchange_fits(r.ctx, plan, true, .Some(worker_free_memory(r))) {
+        let ranked = exchange_table(mut r, plan, pool)?
+        if aliases.len() > 0 { ranked.steps.push(.Compute { items: aliases.clone() }) }
+        return table_pipe(finish_own(mut r, mut ranked, .Top { ids: input.outputs(), keys: keys.clone(), limit: k, offset: offset }, pool)?)
+    }
+    if limit is .Some(k) && ks.len() == 0 && keys.len() > 0 { if fragment_top(mut r, input, keys, std.u64.saturating_add(k, offset), true, pool)? is .Some(first) {
+        return table_pipe(finish_own(mut r, mut first, .Top { ids: input.outputs(), keys: keys.clone(), limit: k, offset: offset }, pool)?)
+    } }
+    if limit is .None && offset == 0 && ks.len() == 0 && exchange_workers(r) is .Some(n) &&
+        exchange_sort(r, input, keys, n) is .Some(plan) && exchange_fits(r.ctx, plan, true, .Some(worker_free_memory(r))) {
+        return exchange_table(mut r, plan, pool)?
+    }
     let few: bool = limit is .Some(_) && keys.len() > 0 && few_to_order(mut r, input, keys[0].id)
     let fits: bool = limit is .None || places_fit(r, std.u64.saturating_add(limit ?? 0, offset))
     if limit is .Some(n) && fits && r.opt.takes(.LateJoins) { if ranking_first(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
     if limit is .Some(n) && fits && r.opt.takes(.LateJoins) { if late_joins(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
-    if limit is .Some(n) && fits && r.opt.takes(.Winners) { if winners(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
+    // A two-pass local top-K introduces a physical row locator unavailable to a remote scan.
+    // A wide payload needn't fit a worker batch if just its keys and row places do.
+    if limit is .Some(n) && fits && r.opt.takes(.Winners) && (exchange_workers(r) is .None || input.outputs().len() > WORKER_COLUMNS) {
+        if winners(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) }
+    }
     if limit is .Some(n) && fits && r.opt.takes(.JoinedWinners) { if joined_winners(mut r, input, keys, n, offset, false, pool)? is .Some(t) { return table_pipe(t) } }
-    if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.Bar) { input = first_groups(mut r, input, keys[0], std.u64.saturating_add(n, offset), pool)? }
+    if limit is .Some(k) && ks.len() == 0 && keys.len() > 0 { if fragment_top(mut r, input, keys, std.u64.saturating_add(k, offset), false, pool)? is .Some(first) {
+        return table_pipe(finish_own(mut r, mut first, .Top { ids: input.outputs(), keys: keys.clone(), limit: k, offset: offset }, pool)?)
+    } }
+    if r.distributed is .None && limit is .Some(n) && keys.len() > 0 && r.opt.takes(.Bar) { input = first_groups(mut r, input, keys[0], std.u64.saturating_add(n, offset), pool)? }
     if limit is .Some(n) && keys.len() == 0 && r.opt.takes(.SomeGroups) { input = some_groups(mut r, input, std.u64.saturating_add(n, offset), pool)? }
     if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.WindowLimit) { input = push_limit(mut r, input, keys[0], std.u64.saturating_add(n, offset), pool)? }
-    if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.HeavyKeys) {
+    if r.distributed is .None && limit is .Some(n) && keys.len() > 0 && r.opt.takes(.HeavyKeys) {
         input = heavy_keys(mut r, input, keys, std.u64.saturating_add(n, offset), pool)?
         input = heavy_buckets(mut r, input, keys, std.u64.saturating_add(n, offset), pool)?
     }
-    if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.BestGroups) { input = foremost_groups(mut r, input, keys, std.u64.saturating_add(n, offset), pool)? }
+    if r.distributed is .None && limit is .Some(n) && keys.len() > 0 && r.opt.takes(.BestGroups) { input = foremost_groups(mut r, input, keys, std.u64.saturating_add(n, offset), pool)? }
     let ids: Vec<u64> = input.outputs()
     // A plain limit takes the rows that come first in the table.
     let line: Option<(Plan, u64)> = if limit is .Some(_) && keys.len() == 0 { in_line(mut r, input) } else { .None }
@@ -1496,10 +1567,23 @@ priv fn lower_match(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
 }
 
 @cold
+priv fn try_exchange_set(mut r: Runner, p: Plan, n: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(plan) = exchange_set(r, p, n) else { return .None }
+    if !exchange_fits(r.ctx, plan, true, .Some(worker_free_memory(r))) { return .None }
+    let .Table(t) = exchange_table(mut r, plan, pool)?.source else { return .None }
+    .Some(t)
+}
+
+@cold
 priv fn lower_set(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let .Set { kind, left, right, ids, left_ids, right_ids } = p else { return Pipe { source: .One, steps: [] } }
+    if kind != .UnionAll && ks.len() == 0 && exchange_workers(r) is .Some(n) {
+        if try_exchange_set(mut r, p, n, pool)? is .Some(t) { return table_pipe(t) }
+    }
     let kl: Vec<exec.Ex> = []
     for id in left_ids { kl.push(exec.Ex.col(id, r.columns[id].typ)) }
     let kr: Vec<exec.Ex> = []
@@ -1661,11 +1745,36 @@ priv fn aggregate(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leadi
 }
 
 /// The groups of `agg`, where whoever reads them may have to make keys from the numbers that stand for them.
-priv fn groups_pipe(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: Option<exec.Leading>, pool: objstore.Pool, best: Option<exec.BestGroups> = .None) -> Pipe
+priv fn groups_pipe(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: Option<exec.Leading>, pool: objstore.Pool, best: Option<exec.BestGroups> = .None, asks: Vec<exec.Ex> = []) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     // Only the reader of these groups takes pieces, none of what runs for them.
     let pieces: bool = std.mem.replace<bool>(mut r.pieces, false)
+    if ks.len() == 0 && best is .None && leading is .None && fragment_workers(r) is .Some(n) {
+        match fragment_groups(mut r, input, agg, FragmentWish { asks: asks.clone() }, n, pool)? {
+            .Done(t) => return table_pipe(t),
+            .Begun(rest) => {
+                r.pieces = pieces
+                return groups_pipe(mut r, rest, agg, ks, .None, pool, .None, asks)?
+            }
+            .Local => {}
+        }
+    } else if best is .None && leading is .None && fragment_workers(r) is .Some(n) {
+        if groups_of_keys(mut r, input, agg, ks, asks, n, pool)? is .Some(t) { return table_pipe(t) }
+    }
+    if ks.len() == 0 && best is .None && leading is .None && agg.keys.len() > 0 && chain_workers(r) is .Some(n) {
+        let p = Plan.Aggregate { input: input.clone(), agg: agg.clone() }
+        if planned_chain(r, p, n) is .Some(chain) { return chain_table(mut r, chain, pool)? }
+    }
+    if ks.len() == 0 && best is .None && leading is .None && exchange_workers(r) is .Some(n) &&
+        reduce_join(r, input, agg, n) is .Some(plan) && exchange_fits(r.ctx, plan, true, .Some(worker_free_memory(r))) {
+        return run_join_groups(mut r, plan, agg, pool)?
+    }
+    if input is .Set { kind: .UnionAll, .. } && ks.len() == 0 && best is .None && leading is .None &&
+        agg.aggs.len() == 0 && agg.sets.len() == 0 && agg.grouping.len() == 0 &&
+        exchange_workers(r) is .Some(n) && exchange_set(r, input, n, agg.keys) is .Some(plan) && exchange_fits(r.ctx, plan, true, .Some(worker_free_memory(r))) {
+        return exchange_table(mut r, plan, pool)?
+    }
     if leading is .None && best is .None { if late_extremes(mut r, input, agg, ks, pool)? is .Some(p) { return move p } }
     if leading is .None && best is .None && r.opt.takes(.EarlyGroups) { if grouped_each(mut r, input, agg, pool)? is .Some(p) { return move p } }
     // Whatever else runs for this grouping may use the same numbers for keys that it does read.
@@ -1904,6 +2013,9 @@ priv fn windowed(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.Wind
 {
     if wanted_windowed(mut r, input, ks, calls, most, pool)? is .Some(out) { return move out }
     let asked: Option<(u64, Vec<u64>)> = std.mem.replace<Option<(u64, Vec<u64>)>>(mut r.asked, .None)
+    if most is .Some(_) && exchange_workers(r) is .Some(n) && exchange_window(r, input, ks, calls, most, n) is .Some(plan) && exchange_fits(r.ctx, plan, true, .Some(worker_free_memory(r))) {
+        return exchange_table(mut r, plan, pool)?
+    }
     if most is .None && with_totals(mut r, input, calls, pool)? is .Some(p) { return lower(mut r, p, ks, pool)? }
     // Rows that can be read again needn't be stored to be joined with their totals.
     let totals: bool = most is .None && are_totals(r, ks, calls)

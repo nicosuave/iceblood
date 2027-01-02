@@ -1,0 +1,473 @@
+/// Scans that run once, in parts, before the grouping's workers. Each worker reads its part of such a table, keeps the rows that can
+/// find a partner in its joins, and sends them: to the range that they are of (`fragment_shuffle.blood`), or to all workers, which
+/// then read no table twice. What a row finds no partner in is a smaller input of the same join, which was sent before or that
+/// every worker reads (a semi-join reduction: Bernstein and Chiu, "Using Semi-Joins to Solve Relational Queries", 1981).
+namespace engine
+
+/// Of the scan `key`, only rows are needed whose `id` is among the values of column `of` of the scan `from`.
+@derive(Copy, std.Eq)
+priv struct Reduced {
+    priv key: u64,
+    priv id: u64,
+    priv from: u64,
+    priv of: u64,
+}
+
+/// A reduction that leaves more than this part of the rows costs more than it saves.
+priv const REDUCED_SHARE: f64 = 0.5
+
+/// Writing a byte for all workers, and what each then does to read it, in passes over a byte that is scanned.
+priv const SEND_WRITE: u64 = 5
+priv const SEND_READ: u64 = 5
+/// The part of its cost by which a way that sends must be cheaper than others.
+priv const SEND_DOUBT: u64 = 10
+/// Up to so many rows, a text column that an equality reads is taken for a name that no two rows share.
+priv const NAMED_ROWS: f64 = 1000.0
+
+/// The reductions that `p`'s joins allow. A row of one input whose key no row of the other has gives nothing in an inner join, and
+/// neither does such a row of the right side of a left, semi or anti join, nor one of the left side of a semi join.
+priv fn reductions(r: Runner, p: Plan, mut out: Vec<Reduced>) {
+    match p {
+        .Region { inner } => {
+            let pairs: Vec<(u64, u64)> = []
+            integer_pairs(r, inner.all, mut pairs)
+            implied_pairs(mut pairs)
+            for (a, b) in pairs {
+                let (x, y) = (part_with(inner, a), part_with(inner, b))
+                if x is .Some(i) && y is .Some(k) && i != k {
+                    reduced_by(r, inner.parts[i], a, inner.parts[k], b, mut out)
+                    reduced_by(r, inner.parts[k], b, inner.parts[i], a, mut out)
+                }
+            }
+            for h in inner.hung {
+                let on: Vec<(u64, u64)> = []
+                integer_pairs(r, h.join.on, mut on)
+                let own = h.plan.outputs()
+                for (x, y) in on {
+                    let (a, b) = if own.contains(y) { (x, y) } else { (y, x) }
+                    if !own.contains(b) || own.contains(a) { continue }
+                    let .Some(i) = part_with(inner, a) else { continue }
+                    joined_by(r, inner.parts[i], a, h.plan, b, h.join, mut out)
+                }
+            }
+        }
+        .Join { left, right, join } => {
+            let on: Vec<(u64, u64)> = []
+            integer_pairs(r, join.on, mut on)
+            let (mine, theirs) = (left.outputs(), right.outputs())
+            for (x, y) in on {
+                let (a, b) = if theirs.contains(y) { (x, y) } else { (y, x) }
+                if theirs.contains(b) && mine.contains(a) { joined_by(r, left, a, right, b, join, mut out) }
+            }
+        }
+        _ => {}
+    }
+    for q in p.inputs() { reductions(r, q, mut out) }
+}
+
+/// Adds the equalities that follow from others: a = b and b = c give a = c.
+priv fn implied_pairs(mut pairs: Vec<(u64, u64)>) {
+    let (given, seen): (Vec<(u64, u64)>, Vec<u64>) = (pairs.clone(), [])
+    for (a, b) in given { for id in [a, b] {
+        if seen.contains(id) { continue }
+        let same: Vec<u64> = [id]
+        with_equals(given, mut same)
+        seen.append_copy(same)
+        for i in 0..same.len() { for k in i + 1..same.len() {
+            if !pairs.contains((same[i], same[k])) && !pairs.contains((same[k], same[i])) { pairs.push((same[i], same[k])) }
+        } }
+    } }
+}
+
+priv fn part_with(reg: Region, id: u64) -> Option<u64> {
+    for i in 0..reg.parts.len() { if reg.parts[i].outputs().contains(id) { return .Some(i) } }
+    .None
+}
+
+priv fn joined_by(r: Runner, left: Plan, a: u64, right: Plan, b: u64, join: JoinInfo, mut out: Vec<Reduced>) {
+    if join.null_aware || join.nearest || join.lone { return }
+    match join.kind {
+        .Inner | .Semi => { reduced_by(r, left, a, right, b, mut out); reduced_by(r, right, b, left, a, mut out) }
+        .Left | .Anti => reduced_by(r, right, b, left, a, mut out),
+        _ => {}
+    }
+}
+
+/// The scans of `p` whose rows with `id` outside the values of `of` may be left out, where those are a column of a scan.
+priv fn reduced_by(r: Runner, p: Plan, id: u64, other: Plan, of: u64, mut out: Vec<Reduced>) {
+    let .Scan { ids, .. } = other else { return }
+    if ids.len() == 0 || !ids.contains(of) { return }
+    let found: Vec<RangedScan> = []
+    if !narrowed(r, p, id, false, mut found) { return }
+    for one in found {
+        let x = Reduced { key: one.key, id: one.id, from: ids[0], of: of }
+        if !out.contains(x) { out.push(x) }
+    }
+}
+
+/// Prices what it costs to move or send each of `scans`, smallest first, so that one reduces the next.
+priv fn price_sends(mut r: Runner, input: Plan, stages: Vec<Staged>, workers: u64, always: bool, mut scans: Vec<FragmentScan>) {
+    let sends = r.distributed is .Some(_)
+    let all: Vec<Reduced> = []
+    if sends { reductions(r, input, mut all) }
+    let rows: Vec<f64> = []
+    for s in scans { rows.push(if fragment_scan_node(input, s.key) is .Some(node) { rows_passing(mut r, node) } else { 0.0 }) }
+    let order: Vec<u64> = [i for i in 0..scans.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { if rows[a] < rows[b] { .Less } else if rows[a] > rows[b] { .Greater } else { a.cmp(b) } })
+    for at in 0..order.len() {
+        let i = order[at]
+        let .Some(node) = fragment_scan_node(input, scans[i].key) else { continue }
+        let more = WayCost {}
+        // Of what reduces the same column, the one that leaves the fewest rows.
+        let found: Vec<(f64, u64, Reduced)> = []
+        for x in all {
+            if x.key != scans[i].key { continue }
+            for k in order[0..at] {
+                if scans[k].key != x.from { continue }
+                let share = reduced_share(r, input, x, scans[k])
+                if share <= REDUCED_SHARE || (always && x.id % 2 == 0) { found.push((share, k, x)) }
+            }
+        }
+        found.sort_by(|a: (f64, u64, Reduced), b: (f64, u64, Reduced)| -> std.Ordering { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+        for (share, k, x) in found {
+            if scans[i].by.any(|y: Reduced| -> bool { y.id == x.id || y.from == x.from }) { continue }
+            scans[i].by.push(x)
+            rows[i] = rows[i] * std.num.min(share, 1.0)
+            way_add(mut more, partners_cost(scans[k], scans[k].sends is .Some(_)))
+        }
+        scans[i].rows = rows[i]
+        scans[i].moves = rows_moving(r, node, rows[i])
+        let .Some(bytes) = scans[i].moves else { scans[i].by = []; continue }
+        let once = bytes / MOVE_PASSES
+        if sends && scans[i].batches.len() > 1 {
+            let cost = busiest_scan_cost(scans[i])
+            way_add(mut cost, more)
+            cost.after = std.u64.saturating_add(cost.after, once * SEND_WRITE / workers + once * SEND_READ)
+            let full = way_total(local_scan_cost(scans[i]))
+            if with_doubt(way_total(cost)) < full || (always && scans[i].key % 3 == 0) { scans[i].sends = .Some(cost) }
+            else if scans[i].by.len() > 0 && way_total(cost) < 2 * full { scans[i].could_send = .Some(cost) }
+        }
+        for x in stages {
+            if x.key != scans[i].key { continue }
+            let cost = groups_moving(mut r, x.first, if is_bare(x) { .Some(rows[i]) } else { .None }, workers)
+            // Tests take either, by chance.
+            if scans[i].moves is .Some(raw) && (if always { x.key % 2 == 0 } else { raw <= cost }) { continue }
+            scans[i].moves = .Some(cost)
+            scans[i].groups = true
+            if !is_bare(x) { scans[i].by = [] }
+        }
+        let (moves, sent): (u64, u64) = (scans[i].moves ?? 0, if scans[i].sends is .Some(c) { way_total(c) } else { 0 })
+        let cuts: u64 = 0
+        for b in scans[i].batches { cuts += b.cuts.len() }
+        r.trace.push("fragments: table ${scans[i].table}: ${scans[i].local} bytes (${scans[i].download} downloaded), ${scans[i].busiest} for a worker (${scans[i].busiest_download} downloaded), $moves to move ${rounded(rows[i])} rows after ${scans[i].by.len()} reductions, $sent to send them, $cuts parts of cut files")
+    }
+}
+
+/// `cost` of a way that sends rows to all workers: it rests on guesses of rows that pass, and workers wait for the slowest of each wave.
+priv fn with_doubt(cost: u64) -> u64 { std.u64.saturating_add(cost, cost / SEND_DOUBT) }
+
+/// About how many rows of the scan `node` pass its filter. A text that equals a constant is as rare as its column has values, of which
+/// the bytes of its pages tell more than a usual share does.
+priv fn rows_passing(mut r: Runner, node: Plan) -> f64 {
+    let .Scan { table, ids, fields, filter, extra } = node else { return quiet_guess(mut r, node) }
+    let (rest, share): (Vec<exec.Ex>, f64) = ([], 1.0)
+    for e in filter {
+        if (e.op == .Eq || e.op == .In) && e.args.len() > 1 && e.args[0].op == .Col && e.args[0].typ == .Text && e.args[1..].all(|x: exec.Ex| -> bool { x.op == .Const }) {
+            let id = e.args[0].v.to_u64()
+            let (all, at): (Vec<u64>, Vec<u64>) = (ids.clone(), fields.clone())
+            for (x, f) in extra { all.push(x); at.push(f) }
+            let values = likely_values(r, .Scan { table: table, ids: move all, fields: move at, filter: [], extra: [] }, id, r.stats[table].rows)
+            if values < r.stats[table].rows / 2.0 || r.stats[table].rows <= NAMED_ROWS { share = share * std.num.min((e.args.len() - 1).to_f64() / values, 1.0); continue }
+        }
+        rest.push(e.clone())
+    }
+    share * quiet_guess(mut r, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move rest, extra: extra.clone() })
+}
+
+/// About what part of a scan's rows has a partner among the rows of `from`.
+priv fn reduced_share(r: Runner, input: Plan, x: Reduced, from: FragmentScan) -> f64 {
+    let .Some(node) = fragment_scan_node(input, x.from) else { return 1.0 }
+    let .Some(mine) = fragment_scan_node(input, x.key) else { return 1.0 }
+    let .Scan { table, .. } = mine else { return 1.0 }
+    let values = std.num.min(key_values_most(r, node, x.of, from.table), key_values_most(r, mine, x.id, table))
+    from.rows / std.num.max(values, 1.0)
+}
+
+/// At most how many values the integer column `id` of the scan `node` has: as many as its table has rows, or as lie between its bounds.
+priv fn key_values_most(r: Runner, node: Plan, id: u64, table: u64) -> f64 {
+    let out = likely_values(r, node, id, r.stats[table].rows)
+    let .Some((_, field)) = fragment_field(node, id) else { return out }
+    if field >= r.tables[table].table.fields.len() { return out }
+    let (least, last): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    for f in r.stats[table].files {
+        if f.rows == 0 { continue }
+        let .Some((a, b)) = file_bounds(f, r.tables[table].table.fields[field]) else { return out }
+        least = std.num.min(least, a)
+        last = std.num.max(last, b)
+    }
+    if last < least { out } else { std.num.min(out, last.to_f64() - least.to_f64() + 1.0) }
+}
+
+/// What it costs a worker to read the keys of `s` once more to look for partners: in what was sent of it, or in its table.
+priv fn partners_cost(s: FragmentScan, sent: bool) -> WayCost {
+    let full = local_scan_cost(s)
+    if !sent { return full }
+    let once = std.u64.saturating_mul(rounded(s.rows), 9 * SEND_READ)
+    if once < way_total(full) { WayCost { decode: once } } else { full }
+}
+
+/// What the scans `sent` cost beyond their price, which takes the scans that reduce them for sent: each worker reads
+/// those that aren't from their tables.
+priv fn unsent_partners(scans: Vec<FragmentScan>, sent: Vec<u64>, moved: Vec<u64>) -> WayCost {
+    let out = WayCost {}
+    for s in scans {
+        if !sent.contains(s.key) { continue }
+        for x in s.by { for from in scans {
+            if from.key != x.from || from.sends is .None || sent.contains(from.key) || moved.contains(from.key) { continue }
+            let full = partners_cost(from, false)
+            let small = partners_cost(from, true)
+            out.decode = std.u64.saturating_add(out.decode, std.u64.saturating_sub(full.decode, small.decode))
+            out.download = std.u64.saturating_add(out.download, std.u64.saturating_sub(full.download, small.download))
+            out.downloaded = std.u64.saturating_add(out.downloaded, std.u64.saturating_sub(full.downloaded, small.downloaded))
+        } }
+    }
+    out
+}
+
+/// What every worker reads of `s` when it isn't split: all of its table, or what all sent of it.
+priv fn whole_cost(s: FragmentScan) -> WayCost { if s.sends is .Some(cost) { cost } else { local_scan_cost(s) } }
+
+/// A scan that runs before the grouping.
+priv struct Move {
+    priv key: u64,
+    /// The scan, or the grouping over it that merges early, and the place of the range's column in what it gives.
+    priv node: Plan,
+    priv at: u64 = 0,
+    /// Whether all workers get all of it.
+    priv everywhere: bool = false,
+    priv by: Vec<Reduced> = [],
+    /// What reduces the tables that `by` names, those that aren't sent themselves, and what reduces those in turn.
+    priv beyond: Vec<Reduced> = [],
+    /// It runs after those of lower numbers, which it reads.
+    priv wave: u64 = 0,
+    priv table: u64,
+    priv batches: Vec<ScanBatch>,
+    /// How many rows are expected of all workers together.
+    priv rows: f64 = 0.0,
+    priv types: Vec<exec.Type>,
+    /// An earlier one of the list that has its rows, and where its columns are in them.
+    priv same: Option<(u64, Vec<u64>)> = .None,
+    /// What went to each worker, once it has run.
+    priv routes: Vec<Destination> = [],
+}
+
+/// The scans that `way` runs first.
+priv fn moves_of(r: Runner, input: Plan, stages: Vec<Staged>, scans: Vec<FragmentScan>, way: FragmentSplit) -> Option<Vec<Move>> {
+    let out: Vec<Move> = []
+    for s in scans {
+        let everywhere = way.sent.contains(s.key)
+        let (node, at): (Plan, u64) = if everywhere { (fragment_scan_node(input, s.key)?, 0) } else {
+            let .Some(g) = way.ranges else { continue }
+            if !g.moved.contains(s.key) { continue }
+            let one: RangedScan = for x in g.scans { if x.key == s.key { break x } } else { return .None }
+            moved_node(input, stages, one)?
+        }
+        let types: Vec<exec.Type> = [r.columns[id].typ for id in node.outputs()]
+        if !everywhere && types[at] != .Int { return .None }
+        let by: Vec<Reduced> = if s.groups && !everywhere && !stages.any(|x: Staged| -> bool { x.key == s.key && is_bare(x) }) { [] } else { s.by.clone() }
+        let beyond: Vec<Reduced> = []
+        reducers_of(scans, way, by, mut beyond)
+        out.push(Move { key: s.key, node: move node, at: at, everywhere: everywhere, by: move by, beyond: move beyond, table: s.table, batches: s.batches.clone(), rows: s.rows, types: move types })
+    }
+    // Each reduces only scans that come later in size, so this ends.
+    for _ in 0..out.len() { for i in 0..out.len() {
+        let reads: Vec<Reduced> = out[i].by.clone()
+        reads.append_cloned(out[i].beyond)
+        for x in reads { for k in 0..out.len() { if out[k].key == x.from && out[i].wave <= out[k].wave { out[i].wave = out[k].wave + 1 } } }
+    } }
+    for i in 0..out.len() { for k in 0..out.len() {
+        if i == k || out[k].same is .Some(_) || out[i].same is .Some(_) { continue }
+        if move_twin(out[i], out[k]) is .Some(places) { out[i].same = .Some((k, move places)) }
+    } }
+    .Some(move out)
+}
+
+/// What `way` saves because two of its scans send the same rows, which are read once.
+priv fn saved_reads(r: Runner, input: Plan, stages: Vec<Staged>, scans: Vec<FragmentScan>, way: FragmentSplit) -> WayCost {
+    let .Some(moves) = moves_of(r, input, stages, scans, way) else { return WayCost {} }
+    let out = WayCost {}
+    for m in moves {
+        if m.same is .None { continue }
+        for s in scans { if s.key == m.key { way_add(mut out, busiest_scan_cost(s)) } }
+    }
+    out
+}
+
+/// Adds what reduces the scans that `by` names and that are read from their tables.
+priv fn reducers_of(scans: Vec<FragmentScan>, way: FragmentSplit, by: Vec<Reduced>, mut out: Vec<Reduced>) {
+    for x in by {
+        if way.sent.contains(x.from) || (way.ranges is .Some(g) && g.moved.contains(x.from)) { continue }
+        for s in scans {
+            if s.key != x.from { continue }
+            for y in s.by { if !out.contains(y) { out.push(y) } }
+            reducers_of(scans, way, s.by, mut out)
+        }
+    }
+}
+
+/// Where the columns of `a` are in the rows of `b`, if those are the same rows and go to the same workers.
+priv fn move_twin(a: Move, b: Move) -> Option<Vec<u64>> {
+    if a.table != b.table || a.everywhere != b.everywhere || a.wave != b.wave || a.by.len() != b.by.len() { return .None }
+    let .Scan { ids: mine, fields, filter, extra, .. } = a.node else { return .None }
+    let .Scan { ids: theirs, fields: others, filter: wanted, extra: more, .. } = b.node else { return .None }
+    let to: Map<u64, u64> = Map.new()
+    let places: Vec<u64> = []
+    for i in 0..mine.len() {
+        let k = place_in(others, fields[i])?
+        places.push(k)
+        to.insert(mine[i], theirs[k])
+    }
+    for (id, f) in extra {
+        let found: Option<u64> = .None
+        for k in 0..others.len() { if others[k] == f { found = .Some(theirs[k]) } }
+        for (x, g) in more { if g == f { found = .Some(x) } }
+        to.insert(id, found?)
+    }
+    if !a.everywhere && places[a.at] != b.at { return .None }
+    if filter.len() != wanted.len() { return .None }
+    for e in filter { if !wanted.contains(remap_ex_map(e, to)) { return .None } }
+    for x in a.by { if !b.by.any(|y: Reduced| -> bool { to.lookup(x.id) == .Some(y.id) && y.from == x.from && y.of == x.of }) { return .None } }
+    .Some(move places)
+}
+
+/// The values of column `of` of the scan `from`, for a worker that looks for partners: from what was sent of it, or from its table.
+priv fn partners_sql(r: Runner, input: Plan, moves: Vec<Move>, x: Reduced, beyond: Vec<Reduced>) -> Option<str> {
+    for m in moves {
+        if m.key != x.from { continue }
+        let at = place_in(m.node.outputs(), x.of)?
+        let (from, place): (u64, u64) = (if m.same is .Some((k, _)) { k } else { move_place(moves, m.key) }, if m.same is .Some((_, places)) { places[at] } else { at })
+        return .Some("SELECT r.c$place FROM ${partition_source(all_routes(moves[from]), "r", moves[from].types)}")
+    }
+    let node = fragment_scan_node(input, x.from)?
+    let at = place_in(node.outputs(), x.of)?
+    let body = node_sql(r, node, partner_splits(r, input, moves, x.from, beyond, beyond)?)?
+    .Some("SELECT r.c$at FROM ($body) AS r")
+}
+
+/// The conditions that leave out rows of the scan `key` without a partner.
+priv fn partner_splits(r: Runner, input: Plan, moves: Vec<Move>, key: u64, by: Vec<Reduced>, beyond: Vec<Reduced>) -> Option<Vec<SplitScan>> {
+    let out: Vec<SplitScan> = []
+    for x in by {
+        if x.key != key { continue }
+        let from = partners_sql(r, input, moves, x, beyond)?
+        // The braces would be taken for the column.
+        if !from.contains("{}") { out.push(SplitScan { key: key, rows: "{} IN ($from)", column: .Some(x.id) }) }
+    }
+    .Some(move out)
+}
+
+priv fn move_place(moves: Vec<Move>, key: u64) -> u64 {
+    for i in 0..moves.len() { if moves[i].key == key { return i } }
+    0
+}
+
+priv fn all_routes(m: Move) -> Destination {
+    let out = Destination {}
+    for d in m.routes { out.files.append_cloned(d.files); out.rows += d.rows }
+    move out
+}
+
+priv fn node_sql(r: Runner, node: Plan, splits: Vec<SplitScan>) -> Option<str> {
+    let names: Vec<Option<Vec<str>>> = [if t.path.len() == 1 { .Some([t.path[0].clone()]) } else { .None } for t in r.tables]
+    let none: Vec<Plan> = []
+    let w = SqlWriter { columns: r.columns, tables: r.tables, names: names, shared: none, splits: splits.clone(), files: true }
+    emit_plan(mut w, node, 0, true)
+}
+
+/// What a worker runs to send the part `share` of `m`.
+priv fn move_sql(r: Runner, input: Plan, moves: Vec<Move>, m: Move, share: str) -> Option<str> {
+    let splits: Vec<SplitScan> = [SplitScan { key: m.key, rows: share.clone() }]
+    splits.append_move(partner_splits(r, input, moves, m.key, m.by, m.beyond)?)
+    node_sql(r, m.node, splits)
+}
+
+/// The exchange that runs the scans of one wave, an input for each.
+priv fn wave_plan(r: Runner, input: Plan, moves: Vec<Move>, wave: u64, starts: Vec<i64>) -> Option<ExchangePlan> {
+    let inputs: Vec<ExchangeInput> = []
+    for m in moves {
+        if m.wave != wave || m.same is .Some(_) { continue }
+        let producers: Vec<Producer> = []
+        // One node keeps its join inputs too, but neither groups, nor inputs that others reduce, nor the larger side of a join.
+        // Rows that aren't kept are divided while the scan runs.
+        let keep = m.everywhere && m.by.len() == 0 && m.node is .Scan { .. } && m.rows / m.batches.len().to_f64() < most_kept(m.types.len()).to_f64()
+        for b in m.batches { producers.push(Producer { sql: move_sql(r, input, moves, m, fragment_share(b))?, max_rows: b.rows, keep: keep }) }
+        inputs.push(ExchangeInput {
+            producers: move producers, table: m.table, stats: scan.ScanStats { files: r.stats[m.table].files.len() },
+            ids: [i for i in 0..m.types.len()], types: m.types.clone(), keys: [0],
+            route: .Some(ExchangeRoute { at: if m.everywhere { 0 } else { m.at }, starts: if m.everywhere { [] } else { starts.clone() } }),
+        })
+    }
+    .Some(ExchangePlan { inputs: move inputs, items: [], tail: "", ids: [], types: [], kind: "shuffle" })
+}
+
+priv fn starts_of(way: FragmentSplit) -> Vec<i64> { if way.ranges is .Some(g) { g.starts.clone() } else { [] } }
+
+/// Whether all statements of `moves` can be written.
+priv fn moves_written(r: Runner, input: Plan, moves: Vec<Move>, way: FragmentSplit) -> bool {
+    for wave in 0..moves.len() { if wave_plan(r, input, moves, wave, starts_of(way)) is .None { return false } }
+    true
+}
+
+/// Sets what the scans that ran first are read from instead of their tables. What isn't known before they have run has the same shape.
+priv fn read_moved(mut shares: Vec<Vec<SplitScan>>, stages: Vec<Staged>, moves: Vec<Move>) {
+    for m in moves {
+        let (from, places): (u64, Vec<u64>) = if m.same is .Some((k, p)) { (k, p.clone()) } else { (move_place(moves, m.key), []) }
+        for k in 0..shares.len() {
+            let d: Destination = if m.everywhere { all_routes(moves[from]) } else if moves[from].routes.len() == 0 { Destination {} } else { moves[from].routes[k].clone() }
+            let source: str = partition_source(d, "{}", moves[from].types)
+            if m.everywhere {
+                shares[k] = [x.clone() for x in shares[k] if x.key != m.key]
+                shares[k].push(SplitScan { key: m.key, rows: "", moved: .Some(move source), places: move places.clone() })
+                continue
+            }
+            for one in mut shares[k] {
+                if one.key != m.key { continue }
+                for x in stages { if x.key == one.key { one.grouped = .Some(x.first.outputs()[0]) } }
+                one.moved = .Some(source.clone())
+                one.places = places.clone()
+            }
+        }
+    }
+}
+
+/// Runs the scans of `moves`, each wave after those that it reads, and leaves their rows in `root`.
+priv fn run_moves(mut r: Runner, w: WorkerPool, root: str, input: Plan, mut moves: Vec<Move>, way: FragmentSplit, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    r.ctx.make_dir()?
+    let workers = w.urls.len()
+    // The files of a wave stay until the statement ends, so later ones get what it left.
+    let left = w.exchange_bytes
+    for wave in 0..moves.len() {
+        if !moves.any(|m: Move| -> bool { m.wave == wave }) { break }
+        let .Some(plan) = wave_plan(r, input, moves, wave, starts_of(way)) else { fail wrong("no SQL for the rows to send") }
+        let began = std.perf.now_ns()
+        let tasks = producer_tasks(plan, left)
+        let buckets = exchange_buckets(workers)
+        let moving = pool.trace.begin("move rows into ranges")
+        let made = try exchange_wave(w, root, tasks, plan, buckets, r.ctx, pool)
+        pool.trace.end(moving)
+        let done = made?
+        let t = exchange_totals(done)
+        if t.bytes > left { fail wrong("distributed exchange exceeds aggregate spill quota") }
+        left -= t.bytes
+        r.trace.push("fragments: moved ${t.rows} rows of ${plan.inputs.len()} scans, ${t.bytes} bytes, ${(std.perf.now_ns() - began) / 1_000_000} ms")
+        let routes = destinations(tasks, done, workers, plan.inputs.len(), buckets)?
+        let side: u64 = 0
+        for m in mut moves {
+            if m.wave != wave || m.same is .Some(_) { continue }
+            m.routes = [routes[k][side].clone() for k in 0..workers]
+            side += 1
+        }
+    }
+}

@@ -1,0 +1,157 @@
+/// Shares of a scan of equal size. Whole files seldom make them: of 18 files, two of four workers get five and the others four, and
+/// the slowest decides. So a file may be cut between two of its row groups. A share names its files, and for one that is cut,
+/// which of its row groups it reads. Those are numbers, so shares are right whatever is known of the file. Only their sizes may be off.
+namespace engine
+
+/// The row groups of a file from `from` up to, not including, `to`.
+@derive(Eq)
+priv struct GroupCut {
+    priv path: str,
+    priv from: u64,
+    priv to: u64,
+}
+
+/// What a cut must save the busiest worker, in bytes and as one part in so many: both workers read the file's footer.
+priv const CUT_BYTES: u64 = 1_048_576
+priv const CUT_PART: u64 = 32
+
+priv fn can_cut(f: tabular.Entry) -> bool { f.groups > 1 && f.format == "parquet" }
+
+/// `batches`, or shares that are more even. `costs` are those of `files`. With `always`, for tests, little is worth it too.
+priv fn even_batches(move batches: Vec<ScanBatch>, files: Vec<tabular.Entry>, costs: Vec<u64>, workers: u64, always: bool = false) -> Vec<ScanBatch> {
+    if files.len() < workers || files.len() > SPLIT_FILES || batches.len() != workers || batches.any(|b: ScanBatch| -> bool { b.span is .Some(_) }) { return move batches }
+    let at: Map<str, u64> = Map.new()
+    let all: u64 = 0
+    for i in 0..files.len() { at.insert(files[i].url.clone(), i); all = std.u64.saturating_add(all, costs[i]) }
+    let busiest: u64 = 0
+    for b in batches {
+        let sum: u64 = 0
+        for path in b.paths { if at.lookup(path) is .Some(i) { sum = std.u64.saturating_add(sum, costs[i]) } }
+        busiest = std.num.max(busiest, sum)
+    }
+    // Laid end to end, the files are cut where each share ends.
+    let out: Vec<ScanBatch> = [ScanBatch { paths: [], rows: 0 } for _ in 0..workers]
+    let (sums, k, done): (Vec<u64>, u64, f64) = (Vec.filled<u64>(workers, 0), 0, 0.0)
+    for i in 0..files.len() {
+        let f: view tabular.Entry = files[i]
+        let parts: u64 = if can_cut(f) { f.groups } else { 1 }
+        let from: u64 = 0
+        while from < parts {
+            let each: f64 = costs[i].to_f64() / parts.to_f64()
+            let to: u64 = parts
+            if k + 1 < workers {
+                let room: f64 = all.to_f64() * (k + 1).to_f64() / workers.to_f64() - done
+                let fits: u64 = if each > 0.0 { rounded(std.num.max(room, 0.0) / each) } else { parts }
+                if fits == 0 { k += 1; continue }
+                to = std.num.min(parts, from + fits)
+            }
+            let some: u64 = to - from
+            out[k].paths.push(f.url.clone())
+            // A limit, which no guess from the number of groups is: one of them may have nearly all rows.
+            out[k].rows = std.u64.saturating_add(out[k].rows, f.rows)
+            if some < parts { out[k].cuts.push(GroupCut { path: f.url.clone(), from: from, to: if to == parts { std.i64.MAX.to_u64() } else { to } }) }
+            sums[k] = std.u64.saturating_add(sums[k], rounded(each * some.to_f64()))
+            done = done + each * some.to_f64()
+            from = to
+        }
+    }
+    let most: u64 = 0
+    for s in sums { most = std.num.max(most, s) }
+    let least: u64 = if always { 1 } else { std.num.max(CUT_BYTES, busiest / CUT_PART) }
+    if out.any(|b: ScanBatch| -> bool { b.paths.len() == 0 }) || std.u64.saturating_sub(busiest, most) < least { return move batches }
+    move out
+}
+
+/// The part of all `costs` that the busiest of `batches` reads, where some files are cut.
+priv fn busiest_part(batches: Vec<ScanBatch>, files: Vec<tabular.Entry>, costs: Vec<u64>) -> f64 {
+    let at: Map<str, u64> = Map.new()
+    let (all, most): (f64, f64) = (1.0, 0.0)
+    for i in 0..files.len() { at.insert(files[i].url.clone(), i); all = all + costs[i].to_f64() }
+    for b in batches {
+        let sum: f64 = 0.0
+        for path in b.paths {
+            let .Some(i) = at.lookup(path) else { continue }
+            let part: f64 = 1.0
+            for c in b.cuts { if c.path == path { part = (std.num.min(c.to, files[i].groups) - c.from).to_f64() / files[i].groups.to_f64() } }
+            sum = sum + costs[i].to_f64() * part
+        }
+        most = std.num.max(most, sum)
+    }
+    std.num.min(most / all, 1.0)
+}
+
+/// The condition of `c` on the rows of the alias `{}`, which [[file_cut]] reads again.
+priv fn cut_text(c: GroupCut) -> str { "({}.$FILE_NAME <> ${quoted_text(c.path)} OR ({}.$ROW_GROUP_NUMBER >= ${c.from} AND {}.$ROW_GROUP_NUMBER < ${c.to}))" }
+
+/// The row groups that `e` leaves of one file, if that is all it says: that a row is of another file or of those groups.
+priv fn file_cut(t: tabular.Table, e: exec.Ex, field: |u64| -> Option<u64>) -> Option<scan.FileCut> {
+    if e.op != .Or || e.args.len() != 2 { return .None }
+    for i in 0..2 {
+        let (a, b): (exec.Ex, exec.Ex) = (e.args[i].clone(), e.args[1 - i].clone())
+        if a.op != .NotEq || a.args[0].op != .Col || a.args[1].op != .Const || a.args[1].typ != .Text { continue }
+        let .Some(f) = field(a.args[0].v.to_u64()) else { continue }
+        if f >= t.fields.len() || t.fields[f].id != tabular.FILE_ID { continue }
+        let (from, to): (i64, i64) = (0, std.i64.MAX)
+        let all: Vec<exec.Ex> = []
+        if b.op == .And { all.append_cloned(b.args) } else { all.push(move b) }
+        for x in all {
+            let (id, lo, hi) = range_of(x)?
+            let g = field(id)?
+            if g >= t.fields.len() || t.fields[g].id != tabular.GROUP_ID { return .None }
+            from = std.num.max(from, lo)
+            to = std.num.min(to, if hi == std.i64.MAX { hi } else { hi + 1 })
+        }
+        return .Some(scan.FileCut { url: a.args[1].s.clone(), from: from.to_u64(), to: std.num.max(from, to).to_u64() })
+    }
+    .None
+}
+
+/// Adds `c` to `cuts`, which have one for each file: what all conditions on it leave.
+priv fn narrow_cuts(mut cuts: Vec<scan.FileCut>, c: scan.FileCut) {
+    for x in mut cuts {
+        if x.url != c.url { continue }
+        x.from = std.num.max(x.from, c.from)
+        x.to = std.num.max(x.from, std.num.min(x.to, c.to))
+        return
+    }
+    cuts.push(c.clone())
+}
+
+/// The scan `p` without those of its conditions that a [[file_cut]] says, and these.
+@cold
+priv fn without_cuts(r: Runner, p: Plan) -> Option<(Plan, Vec<scan.FileCut>)> {
+    let .Scan { table, ids, fields, filter, extra } = p else { return .None }
+    let t: view tabular.Table = r.tables[table].table
+    if !t.fields.any(|f: tabular.Field| -> bool { f.id == tabular.GROUP_ID }) || r.stats[table].partly || r.stats[table].unread.len() > 0 { return .None }
+    let (cuts, rest): (Vec<scan.FileCut>, Vec<exec.Ex>) = ([], [])
+    for e in filter {
+        let one = file_cut(t, e, |id: u64| -> Option<u64> {
+            for i in 0..ids.len() { if ids[i] == id { return .Some(fields[i]) } }
+            for (x, f) in extra { if x == id { return .Some(f) } }
+            .None
+        })
+        // Only Parquet files have row groups.
+        if one is .Some(c) && r.stats[table].files.all(|f: tabular.Entry| -> bool { f.url != c.url || f.format == "parquet" }) { narrow_cuts(mut cuts, c) } else { rest.push(e.clone()) }
+    }
+    if cuts.len() == 0 { return .None }
+    let used: Vec<u64> = []
+    for e in rest { for id in e.column_list() { used.push(id) } }
+    let beside: Vec<(u64, u64)> = [x for x in extra if used.contains(x.0)]
+    // The column of the files' names tells the scan.
+    if !fields.any(|f: u64| -> bool { is_name(t, f) }) && !beside.any(|x: (u64, u64)| -> bool { is_name(t, x.1) }) { return .None }
+    .Some((.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move rest, extra: move beside }, move cuts))
+}
+
+priv fn is_name(t: tabular.Table, f: u64) -> bool { f < t.fields.len() && t.fields[f].id == tabular.FILE_ID }
+
+/// `p`, what [[without_cuts]] left, with its `cuts`.
+@cold
+priv fn reading_cuts(move p: Pipe, cuts: Vec<scan.FileCut>) -> Pipe fails { exec.Error } {
+    let .Scan(d) = p.source else { fail wrong("internal error: a scan of row groups has become something else") }
+    let out: ScanDraft = d.clone()
+    let told: bool = false
+    for c in mut out.spec.columns { if c.field_id == tabular.FILE_ID && !told { c.cuts = cuts.clone(); told = true } }
+    if !told { fail wrong("internal error: a scan of row groups has lost the names of its files") }
+    p.source = .Scan(move out)
+    p
+}

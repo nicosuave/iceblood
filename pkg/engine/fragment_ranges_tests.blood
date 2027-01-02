@@ -1,0 +1,612 @@
+namespace engine
+
+test "ranges cover every key once and split the cost of ordered files" {
+    let files: Vec<(i64, i64, f64)> = [(0, 99, 10.0), (100, 199, 30.0)]
+    assert range_below(files, 0) == 0.0
+    assert range_below(files, 50) == 5.0
+    assert range_below(files, 100) == 10.0
+    assert range_below(files, 1000) == 40.0
+    let shares = RangeShares { scans: [RangedScan { key: 3, id: 4 }], starts: [-7, 12], cost: WayCost {}, whole: false }
+    let out = range_splits(shares)
+    assert [s[0].rows.clone() for s in out] == ["{} < -7", "{} >= -7 AND {} < 12", "{} >= 12"]
+    assert out.all(|s: Vec<SplitScan>| -> bool { s.len() == 1 && s[0].key == 3 && s[0].column == .Some(4) })
+}
+
+test "equal columns reach each other through several conditions" {
+    let same: Vec<u64> = [1]
+    with_equals([(2, 3), (1, 2), (8, 9)], mut same)
+    assert same.len() == 3 && same.contains(2) && same.contains(3)
+}
+
+test "hashes give every key to one share, in each scan by its own column" {
+    let shares = RangeShares { scans: [RangedScan { key: 3, id: 4 }, RangedScan { key: 8, id: 9 }], starts: [], cost: WayCost {}, whole: true, hashed: 3 }
+    let out = range_splits(shares)
+    assert out.len() == 3
+    for k in 0..3 {
+        assert [s.key for s in out[k]] == [3, 8] && [s.column for s in out[k]] == [.Some(4), .Some(9)]
+        assert out[k].all(|s: SplitScan| -> bool { s.rows == "hash({}) % 3 = $k" })
+    }
+}
+
+test "only keys that are equal exactly when their hashes' inputs are can be split by hash" {
+    assert hashes_alike(.Int) && hashes_alike(.Text)
+    // 0.0 and -0.0 are one group.
+    assert !hashes_alike(.Double)
+    assert hash_cost(.Text) > hash_cost(.Int)
+}
+
+test "integers in a list go to workers without casts" {
+    let key = exec.Ex { op: .Col, typ: .Int, v: 1 }
+    let cols: Map<u64, str> = Map.new()
+    cols.insert(1, "t.k")
+    let why: str = ""
+    let list = exec.Ex { op: .In, typ: .Bool, args: [key, exec.Ex.int(5), exec.Ex.int(-7), exec.Ex.int(std.i64.MIN)] }
+    assert ex_to_sql(list, cols, Map.new(), 0, mut why) == .Some("(t.k IN (5, -7, CAST('-9223372036854775808' AS BIGINT)))")
+}
+
+test "a key computed from a column is hashed as it is computed" {
+    let one = RangeShares { scans: [RangedScan { key: 3, id: 4 }], starts: [], cost: WayCost {}, whole: true, hashed: 2, of: "TRY(({} // 4))" }
+    assert [s[0].rows.clone() for s in range_splits(one)] == ["hash(TRY(({} // 4))) % 2 = 0", "hash(TRY(({} // 4))) % 2 = 1"]
+}
+
+priv fn download_runner(prefix: str, ordered: bool, link_mbps: u64) -> Runner {
+    let field_k = tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null }
+    let field_v = tabular.Field { id: 2, name: "v", typ: .Long, required: true, initial: .Null }
+    let files: Vec<tabular.Entry> = []
+    for i in 0..4u64 {
+        let (lo, hi): (i64, i64) = if ordered { ((i * 1_000_000).to_i64(), ((i + 1) * 1_000_000 - 1).to_i64()) } else { (0, 3_999_999) }
+        let base = make_entry("$prefix/f$i.parquet", 0, [], [int_bounds(1, .Long, lo, hi, 0)], [(1, 2_500_000), (2, 2_500_000)], 1_500_000)
+        files.push(tabular.Entry { size: 5_100_000, groups: 4, counted: true, ..move base })
+    }
+    let table = tabular.Table { location: prefix.clone(), version: 2, fields: [field_k, field_v], past: [], specs: [], aliases: [], metadata: "$prefix/v1.metadata.json", snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }) }
+    let tinfo = TableInfo { path: ["$prefix/v1.metadata.json"], table: move table }
+    let st = TableStats { files: move files, rows: 6_000_000.0 }
+    let r = exchange_runner()
+    r.tables = [tinfo.clone(), move tinfo]
+    r.stats = [st.clone(), move st]
+    r.columns = [
+        ColumnInfo { name: "k0", typ: .Int }, ColumnInfo { name: "v0", typ: .Int },
+        ColumnInfo { name: "k1", typ: .Int }, ColumnInfo { name: "v1", typ: .Int },
+    ]
+    r.known.insert(0, tabular.ColumnStats { distinct: 6_000_000.0, bounded: true, lo: 0, hi: 5_999_999 })
+    r.known.insert(2, tabular.ColumnStats { distinct: 6_000_000.0, bounded: true, lo: 0, hi: 5_999_999 })
+    r.opt.workers = 1
+    let .Some(w) = WorkerPool.new(["https://a", "https://b", "https://c", "https://d"], "") else { return move r }
+    let _ = w.exchange("/runs", 1024, true)
+    let _ = w.configure_stages(StagePolicies { partial_aggregates: true, replicated_joins: true })
+    w.worker_link_mbps = link_mbps
+    r.distributed = .Some(Box.new(move w))
+    move r
+}
+
+priv fn download_join_plan() -> (Plan, AggInfo, FragmentStates) {
+    let left = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+    let right = Plan.Scan { table: 1, ids: [2, 3], fields: [0, 1], filter: [], extra: [] }
+    let input = Plan.Join { left: move left, right: move right, join: JoinInfo { kind: .Inner, on: [level(0, 2, .Int)] } }
+    let agg = AggInfo { keys: [(4, exec.Ex.col(0, .Int))], aggs: [exec.Agg { id: 5, kind: .Sum, arg: [exec.Ex.col(1, .Int)] }] }
+    let states = FragmentStates {
+        agg: agg.clone(),
+        columns: [
+            ColumnInfo { name: "k0", typ: .Int }, ColumnInfo { name: "v0", typ: .Int },
+            ColumnInfo { name: "k1", typ: .Int }, ColumnInfo { name: "v1", typ: .Int },
+            ColumnInfo { name: "k", typ: .Int }, ColumnInfo { name: "s", typ: .Decimal { precision: 38, scale: 0 } },
+        ],
+        wire: [.Int, .Decimal { precision: 38, scale: 0 }],
+        items: ["l.c0 AS c0", "CAST(sum(l.c1) AS HUGEINT) AS c1"],
+        ids: [4, 5],
+        types: [.Int, .Whole(.I128)],
+        keys: 1,
+    }
+    (move input, move agg, move states)
+}
+
+test "object-store download cost moves unordered tables on a slow link, keeps ordered ranges and leaves local plans unchanged" {
+    let (input, agg, states) = download_join_plan()
+    // Local files: download cost is always 0 regardless of --worker-link-mbps (both ordered and unordered).
+    let local_slow = download_runner("/data/lake", true, 10)
+    let local_fast = download_runner("/data/lake", true, 2000)
+    let s_slow = FragmentScan { key: 0, table: 0, splits: true }
+    let s_fast = FragmentScan { key: 0, table: 0, splits: true }
+    assert price_scan(local_slow, input, 4, mut s_slow) && price_scan(local_fast, input, 4, mut s_fast)
+    assert s_slow.download == 0 && s_slow.download_cost == 0 && s_slow.busiest_download == 0 && s_slow.busiest_download_cost == 0
+    assert s_slow.local == s_fast.local && s_slow.busiest == s_fast.busiest
+    let scans_local_slow: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let scans_local_fast = scans_local_slow.clone()
+    let c_local_slow = fragment_choice(mut local_slow, input, [], agg, states, mut scans_local_slow, true, true, false, 100, 4)
+    let c_local_fast = fragment_choice(mut local_fast, input, [], agg, states, mut scans_local_fast, true, true, false, 100, 4)
+    assert c_local_slow is .Some(a) && c_local_fast is .Some(b) && a.saving == b.saving && a.ranges is .Some(ga) && b.ranges is .Some(gb) && ga.moved == gb.moved && ga.moved.len() == 0
+    let local_unord_slow = download_runner("/data/lake", false, 10)
+    let local_unord_fast = download_runner("/data/lake", false, 2000)
+    let su_slow: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let su_fast = su_slow.clone()
+    let cu_slow = fragment_choice(mut local_unord_slow, input, [], agg, states, mut su_slow, true, true, false, 100, 4)
+    let cu_fast = fragment_choice(mut local_unord_fast, input, [], agg, states, mut su_fast, true, true, false, 100, 4)
+    assert cu_slow is .Some(ua) && cu_fast is .Some(ub) && ua.saving == ub.saving && ua.ranges is .Some(uga) && ub.ranges is .Some(ugb) && uga.moved == ugb.moved && uga.moved.len() == 0
+
+    // Key-ordered table on an object store keeps its ranges without moving even on a slow link.
+    let s3_ordered = download_runner("s3://bucket/lake", true, 100)
+    let scans_ord: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let c_ord = fragment_choice(mut s3_ordered, input, [], agg, states, mut scans_ord, true, true, false, 100, 4)
+    assert scans_ord[0].download > 0 && scans_ord[0].download_cost > scans_ord[0].local
+    assert c_ord is .Some(w_ord) && w_ord.ranges is .Some(g_ord) && g_ord.moved.len() == 0
+
+    // Unordered table on an object store moves on a slow link (100 MB/s), and does not move on a fast link (2000 MB/s).
+    let s3_slow = download_runner("s3://bucket/lake", false, 100)
+    let scans_s3_slow: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let c_s3_slow = fragment_choice(mut s3_slow, input, [], agg, states, mut scans_s3_slow, true, true, false, 100, 4)
+    assert scans_s3_slow[0].download > 0 && scans_s3_slow[0].busiest_download < scans_s3_slow[0].download
+    assert c_s3_slow is .Some(w_slow) && w_slow.ranges is .Some(g_slow) && g_slow.moved.len() == 2
+
+    let s3_fast = download_runner("s3://bucket/lake", false, 2000)
+    let scans_s3_fast: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let c_s3_fast = fragment_choice(mut s3_fast, input, [], agg, states, mut scans_s3_fast, true, true, false, 100, 4)
+    assert c_s3_fast is .Some(w_fast) && w_fast.ranges is .Some(g_fast) && g_fast.moved.len() == 0
+
+    // Advertised worker threads replace r.opt.workers in download_cost.
+    let s3_thr = download_runner("s3://bucket/lake", true, 100)
+    s3_thr.opt.workers = 8
+    if s3_thr.distributed is .Some(wp) {
+        let updated: WorkerPool = wp.view().to_owned()
+        updated.worker_threads = .Some(1)
+        s3_thr.distributed = .Some(Box.new(move updated))
+    }
+    let s_thr = FragmentScan { key: 0, table: 0, splits: true }
+    assert price_scan(s3_thr, input, 4, mut s_thr)
+    assert s_thr.download_cost == scans_ord[0].download_cost
+}
+
+priv fn memory_runner(coord_mem: u64, worker_mem: Option<u64>) -> Runner needs { std.sys.Fs } {
+    let field_k = tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null }
+    let field_v = tabular.Field { id: 2, name: "v", typ: .Long, required: true, initial: .Null }
+    // Fact table: 40M rows across 4 files; dimension table: ~9M rows (~300 MB hash build: 9M * 34 B ≈ 306 MB).
+    let fact_files: Vec<tabular.Entry> = []
+    for i in 0..4u64 {
+        let base = make_entry("/data/fact/f$i.parquet", 0, [], [int_bounds(1, .Long, 0, 9_999_999, 0), int_bounds(2, .Long, 0, 99, 0)], [(1, 20_000_000), (2, 20_000_000)], 10_000_000)
+        fact_files.push(tabular.Entry { size: 40_100_000, groups: 4, counted: true, ..move base })
+    }
+    let dim_files: Vec<tabular.Entry> = []
+    for i in 0..4u64 {
+        let base = make_entry("/data/dim/f$i.parquet", 0, [], [int_bounds(1, .Long, 0, 8_999_999, 0)], [(1, 4_000_000), (2, 4_000_000)], 2_250_000)
+        dim_files.push(tabular.Entry { size: 8_100_000, groups: 4, counted: true, ..move base })
+    }
+    let t0 = tabular.Table { location: "/data/fact", version: 2, fields: [field_k.clone(), field_v.clone()], past: [], specs: [], aliases: [], metadata: "/data/fact/v1.metadata.json", snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }) }
+    let t1 = tabular.Table { location: "/data/dim", version: 2, fields: [field_k, field_v], past: [], specs: [], aliases: [], metadata: "/data/dim/v1.metadata.json", snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }) }
+    let r = exchange_runner()
+    r.ctx.limit_memory(coord_mem, "/runs")
+    r.tables = [TableInfo { path: ["/data/fact/v1.metadata.json"], table: move t0 }, TableInfo { path: ["/data/dim/v1.metadata.json"], table: move t1 }]
+    r.stats = [TableStats { files: move fact_files, rows: 40_000_000.0 }, TableStats { files: move dim_files, rows: 9_000_000.0 }]
+    r.columns = [
+        ColumnInfo { name: "k0", typ: .Int }, ColumnInfo { name: "v0", typ: .Int },
+        ColumnInfo { name: "k1", typ: .Int }, ColumnInfo { name: "v1", typ: .Int },
+    ]
+    r.known.insert(0, tabular.ColumnStats { distinct: 9_000_000.0, bounded: true, lo: 0, hi: 8_999_999 })
+    r.known.insert(1, tabular.ColumnStats { distinct: 100.0, bounded: true, lo: 0, hi: 99 })
+    r.known.insert(2, tabular.ColumnStats { distinct: 9_000_000.0, bounded: true, lo: 0, hi: 8_999_999 })
+    let .Some(w) = WorkerPool.new(["https://a", "https://b", "https://c", "https://d"], "") else { return move r }
+    let _ = w.exchange("/runs", 1024, true)
+    let _ = w.configure_stages(StagePolicies { partial_aggregates: true, replicated_joins: true })
+    w.probed = true
+    w.worker_memory = worker_mem
+    r.distributed = .Some(Box.new(move w))
+    move r
+}
+
+test "fragment planning prices worker join state with worker memory and keeps coordinator memory for single node" {
+    provide { std.sys.SystemFs } {
+        let (input, _, states) = download_join_plan()
+        // Group by low-cardinality v0 (100 groups) over a 1:N join (40M fact x 9M dim).
+        let agg = AggInfo { keys: [(4, exec.Ex.col(1, .Int))], aggs: [exec.Agg { id: 5, kind: .Sum, arg: [exec.Ex.col(3, .Int)] }] }
+        // Dimension build is ~306 MB (> 96 MB / 2, <= 1 GB / 2).
+        // Coordinator 96 MB + workers 1 GB accepts the by-rows replicated split (small side fits in worker RAM).
+        let small_coord_big_workers = memory_runner(96_000_000, .Some(1_000_000_000))
+        let s1: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+        assert fragment_choice(mut small_coord_big_workers, input, [], agg, states, mut s1, true, false, false, 0, 4) is .Some(_)
+
+        // Coordinator 1 GB + workers 96 MB refuses the by-rows replicated split (small side exceeds worker RAM / 2).
+        let big_coord_small_workers = memory_runner(1_000_000_000, .Some(96_000_000))
+        let s2: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+        assert fragment_choice(mut big_coord_small_workers, input, [], agg, states, mut s2, true, false, false, 0, 4) is .None
+
+        // Worker advertising nothing gives today's plan (uses coordinator memory).
+        let silent_96 = memory_runner(96_000_000, .None)
+        let s3: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+        assert fragment_choice(mut silent_96, input, [], agg, states, mut s3, true, false, false, 0, 4) is .None
+        let silent_1g = memory_runner(1_000_000_000, .None)
+        let s4: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+        assert fragment_choice(mut silent_1g, input, [], agg, states, mut s4, true, false, false, 0, 4) is .Some(_)
+    }
+}
+
+priv fn serve_fragment_worker(fd: std.os.Fd, gather_body: [u8], receipt_body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let info = "{\"name\":\"iceblood\",\"version\":\"${version.NUMBER}\",\"protocol\":1}"
+    let buf = std.bytes.Bytes.new()
+    let split: Option<u64> = .None
+    while split is .None {
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if (try text.find("\r\n\r\n")) is .Ok(pos) { split = .Some(pos); break }
+        let n = std.sys.Net.recv(fd, mut buf)?
+        if n == 0 || buf.len() > 1_048_576 { return }
+    }
+    let .Some(head_end) = split else { return }
+    let head = std.text.from_utf8_lossy(buf.view_range(0, head_end))
+    let content_len: u64 = 0
+    let qid: str = "q"
+    for line in head.split("\r\n") {
+        if (try std.text.strip_prefix(line, "Content-Length: ")) is .Ok(v) {
+            let n: u64 = 0
+            for ch in std.bytes.of_str(v) { if ch >= '0' && ch <= '9' { n = n * 10 + (ch - '0').to_u64() } }
+            content_len = n
+        }
+        if (try std.text.strip_prefix(line, "Iceblood-Query-Id: ")) is .Ok(v) { qid = v.clone() }
+    }
+    let need = head_end + 4 + content_len
+    while buf.len() < need {
+        let n = std.sys.Net.recv(fd, mut buf)?
+        if n == 0 { return }
+    }
+    let body_text = std.text.from_utf8_lossy(buf.view_range(head_end + 4, need))
+    let out = std.bytes.Bytes.new()
+    if head.starts_with("GET ") {
+        out.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${info.len()}\r\n\r\n$info")
+    } else if head.starts_with("POST ") {
+        let is_receipt = body_text.contains("ICEBLOOD_EXCHANGE_V1")
+        let body_len: u64 = if is_receipt { receipt_body.len() } else { gather_body.len() }
+        let rows: u64 = if is_receipt { 4 } else { 0 }
+        out.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.apache.arrow.stream\r\nIceblood-Query-Id: $qid\r\nIceblood-Rows: $rows\r\nContent-Length: $body_len\r\n\r\n")
+        if is_receipt { out.push_bytes(receipt_body) } else { out.push_bytes(gather_body) }
+    } else {
+        out.push_str("HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    }
+    std.sys.Net.send(fd, out)?
+}
+
+test "top-N over a join stops wish.whole when a cheaper non-whole split beats a dearer whole split" {
+    let field_k = tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null }
+    let field_v = tabular.Field { id: 2, name: "v", typ: .Long, required: true, initial: .Null }
+    // Fact table: 4 files unordered on join/group key `k`, high compressed bytes so moving it for a whole
+    // range split still beats one node (~516 MB vs ~945 MB), while a non-whole by-rows split is far cheaper (~270 MB).
+    let fact_files: Vec<tabular.Entry> = []
+    for i in 0..4u64 {
+        let base = make_entry("/data/fact/f$i.parquet", 0, [], [int_bounds(1, .Long, 0, 4999, 0)], [(1, 100_000_000), (2, 100_000_000)], 2_000_000)
+        fact_files.push(tabular.Entry { size: 200_100_000, groups: 4, counted: true, ..move base })
+    }
+    let dim_files: Vec<tabular.Entry> = []
+    for i in 0..4u64 {
+        let base = make_entry("/data/dim/f$i.parquet", 0, [], [int_bounds(1, .Long, (i * 1250).to_i64(), ((i + 1) * 1250 - 1).to_i64(), 0)], [(1, 10_000), (2, 10_000)], 1_250)
+        dim_files.push(tabular.Entry { size: 24_000, groups: 1, counted: true, ..move base })
+    }
+    let t0 = tabular.Table { location: "/data/fact", version: 2, fields: [field_k.clone(), field_v.clone()], past: [], specs: [], aliases: [], metadata: "/data/fact/v1.metadata.json", snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }) }
+    let t1 = tabular.Table { location: "/data/dim", version: 2, fields: [field_k, field_v], past: [], specs: [], aliases: [], metadata: "/data/dim/v1.metadata.json", snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }) }
+    let left = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+    let right = Plan.Scan { table: 1, ids: [2, 3], fields: [0, 1], filter: [], extra: [] }
+    let joined = Plan.Join { left: move left, right: move right, join: JoinInfo { kind: .Inner, on: [level(0, 2, .Int)] } }
+    let agg = AggInfo { keys: [(4, exec.Ex.col(0, .Int))], aggs: [exec.Agg { id: 5, kind: .Sum, arg: [exec.Ex.col(1, .Int)] }] }
+    let grouped = Plan.Aggregate { input: joined.clone(), agg: agg.clone() }
+    let order: Vec<exec.SortKey> = [exec.SortKey { id: 5, descending: true, nulls_first: false }]
+
+    let gather_schema = arrow.Schema.new([arrow.Field.new("c0", .Int64, true), arrow.Field.new("c1", .Decimal128 { precision: 38, scale: 0 }, true)])
+    let empty_stream = arrow.write_stream(gather_schema, [])?
+    let r_schema = arrow.Schema.new([arrow.Field.new("c$i", .Int64, true) for i in 0..6u64])
+    let r_cols: Vec<arrow.Array> = []
+    for col in 0..6u64 {
+        let b = arrow.Int64Builder.new()
+        for row in 0..4u64 { b.append(if col == 0 { row.to_i64() } else { 0 }) }
+        r_cols.push(b.finish())
+    }
+    let receipt_batch = arrow.RecordBatch.new(r_schema.clone(), move r_cols)?
+    let receipt_stream = arrow.write_stream(r_schema, [move receipt_batch])?
+
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+
+        let r = exchange_runner()
+        r.ctx.limit_memory(512_000_000, "$dir/spill")
+        r.tables = [TableInfo { path: ["/data/fact/v1.metadata.json"], table: move t0 }, TableInfo { path: ["/data/dim/v1.metadata.json"], table: move t1 }]
+        r.stats = [TableStats { files: move fact_files, rows: 8_000_000.0 }, TableStats { files: move dim_files, rows: 5_000.0 }]
+        r.columns = [
+            ColumnInfo { name: "k0", typ: .Int }, ColumnInfo { name: "v0", typ: .Int },
+            ColumnInfo { name: "k1", typ: .Int }, ColumnInfo { name: "v1", typ: .Int },
+            ColumnInfo { name: "k", typ: .Int }, ColumnInfo { name: "s", typ: .Whole(.I128) },
+        ]
+        r.known.insert(0, tabular.ColumnStats { distinct: 5_000.0, bounded: true, lo: 0, hi: 4999 })
+        r.known.insert(2, tabular.ColumnStats { distinct: 5_000.0, bounded: true, lo: 0, hi: 4999 })
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let .Some(w) = WorkerPool.new(["http://127.0.0.1:$port/w$i" for i in 0..4u64], "") else { assert false; return }
+        std.sys.Fs.create_dir_mode("$dir/ex", 0o700)?
+        assert w.exchange("$dir/ex", 256, true)
+        assert w.configure_stages(StagePolicies { partial_aggregates: true, replicated_joins: true }) is .None
+        w.probed = true
+        r.distributed = .Some(Box.new(move w))
+
+        // Confirm the test setup actually has a cheaper non-whole split followed by a dearer whole split.
+        let .Some(st) = fragment_states(r, agg) else { assert false; return }
+        let check_scans: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+        let ranked = fragment_choices(mut r, joined, [], agg, st, mut check_scans, true, true, false, 20, 4)
+        assert ranked.len() >= 2 && ranked[0].ranges is .None
+        assert ranked[1..].any(|c: FragmentSplit| -> bool { c.ranges is .Some(g) && g.whole })
+        r.trace.clear()
+
+        let stop = std.sync.Atomic.new(false)
+        let g_bytes = empty_stream.view_of().to_vec()
+        let r_bytes = receipt_stream.view_of().to_vec()
+        scope {
+            let server_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while !stop.load(.Acquire) {
+                    let Ok(fd) = (try std.sys.Net.accept(listener)) else { break }
+                    if !stop.load(.Acquire) { serve_fragment_worker(fd, g_bytes, r_bytes) catch { std.sys.IoError { .. } => () } }
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            defer server_task.join_ok()
+            defer {
+                stop.store(true, .Release)
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(wake) { std.sys.Net.close_quiet(move wake) }
+            }
+            // Run the same two-step sequence as lower_sort: wish.whole=true first, then wish.whole=false.
+            let first = fragment_top(mut r, grouped, order, 20, true, pool)?
+            assert first is .None
+            let second = fragment_top(mut r, grouped, order, 20, false, pool)?
+            assert second is .Some(_)
+        }
+        // Chosen plan in the trace must be the cheaper by-rows split, not the dearer whole range split.
+        assert r.trace.any(|line: str| -> bool { line.starts_with("fragments: 4 workers, 1 replicated scans,") })
+        assert !r.trace.any(|line: str| -> bool { line.starts_with("fragments: 4 workers, ranges of") })
+    }
+}
+
+priv fn wait_scan_runner(prefix: str, file_bytes: u64, file_rows: u64, files_n: u64, link_mbps: u64) -> Runner {
+    let f_k = tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null }
+    let f_a = tabular.Field { id: 2, name: "a", typ: .Text, required: true, initial: .Null }
+    let f_b = tabular.Field { id: 3, name: "b", typ: .Text, required: true, initial: .Null }
+    let f_c = tabular.Field { id: 4, name: "c", typ: .Text, required: true, initial: .Null }
+    let f_d = tabular.Field { id: 5, name: "d", typ: .Text, required: true, initial: .Null }
+    let files: Vec<tabular.Entry> = []
+    let col = file_bytes / 5
+    for i in 0..files_n {
+        let base = make_entry("$prefix/t/f$i.parquet", 0, [], [int_bounds(1, .Long, 0, 1_000_000, 0)],
+            [(1, col), (2, col), (3, col), (4, col), (5, col)], file_rows)
+        files.push(tabular.Entry { size: file_bytes + 4096, groups: 1, counted: true, ..move base })
+    }
+    let t0 = tabular.Table {
+        location: "$prefix/t", version: 2, fields: [f_k, f_a, f_b, f_c, f_d], past: [], specs: [], aliases: [],
+        metadata: "$prefix/t/v1.metadata.json", snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }),
+    }
+    let r = exchange_runner()
+    r.opt.workers = 1
+    r.tables = [TableInfo { path: ["$prefix/t/v1.metadata.json"], table: move t0 }]
+    r.stats = [TableStats { files: move files, rows: (file_rows * files_n).to_f64() }]
+    r.columns = [
+        ColumnInfo { name: "k", typ: .Int }, ColumnInfo { name: "a", typ: .Text },
+        ColumnInfo { name: "b", typ: .Text }, ColumnInfo { name: "c", typ: .Text }, ColumnInfo { name: "d", typ: .Text },
+    ]
+    let .Some(w) = WorkerPool.new(["https://a", "https://b", "https://c", "https://d"], "") else { return move r }
+    let _ = w.exchange("/runs", 1024, true)
+    let _ = w.configure_stages(StagePolicies { partial_aggregates: true, replicated_joins: true })
+    w.worker_link_mbps = link_mbps
+    w.worker_threads = .Some(1)
+    w.probed = true
+    r.distributed = .Some(Box.new(move w))
+    move r
+}
+
+test "remote stage waits refuse a 10 MB scan, take a 1 GB scan, and leave local decisions unchanged" {
+    let scan_plan = Plan.Scan { table: 0, ids: [0, 1, 2, 3, 4], fields: [0, 1, 2, 3, 4], filter: [], extra: [] }
+    let types: Vec<exec.Type> = [.Int, .Text, .Text, .Text, .Text]
+
+    // 10 MB remote scan across 3 files (~3.33 MB per worker, 100k rows total => ~27 MB scan units => ~68 MB download_cost at 100 MB/s).
+    // Table is already opened on this node (as in Q2 after earlier small scans): single-node pays 0 wait, workers pay 2 RTTs.
+    let r10 = wait_scan_runner("s3://bucket/lake", 3_333_333, 33_333, 3, 100)
+    r10.net = objstore.TransportStats { ttfb_ns: 25_000_000, conn_bps: 100_000_000 }
+    r10.read_tables.push(0)
+    let s10 = FragmentScan { key: 0, table: 0, splits: false }
+    assert price_scan(r10, scan_plan, 4, mut s10)
+    assert s10.download >= 9_900_000 && s10.download <= 10_200_000
+    assert s10.busiest_download >= 3_300_000 && s10.busiest_download <= 3_400_000
+    let (one10, work10) = scanned_apart_costs(r10, s10, 0, 1000.0, types)
+    assert one10 >= 2 * STAGE_BYTES
+    assert work10 >= one10 - one10 / 8
+
+    // Without a measurement, 25 ms default RTT is assumed (2 MB * 2 = 4 MB -> 10 MB at 100 MB/s 1 core) and still refuses the 10 MB scan.
+    let r10_cold = wait_scan_runner("s3://bucket/lake", 3_333_333, 33_333, 3, 100)
+    r10_cold.read_tables.push(0)
+    assert remote_wait_cost(r10_cold, true) == download_cost(r10_cold, 2 * objstore.round_trip_bytes(DEFAULT_TTFB_NS, 0), true)
+    assert remote_wait_cost(r10_cold, false) == 0
+    let (one10_def, work10_def) = scanned_apart_costs(r10_cold, s10, 0, 1000.0, types)
+    assert work10_def >= one10_def - one10_def / 8
+
+    // When the table was NOT yet opened or read by this statement, single-node also pays 2 RTTs.
+    let r10_unopened = wait_scan_runner("s3://bucket/lake", 3_333_333, 33_333, 3, 100)
+    r10_unopened.net = objstore.TransportStats { ttfb_ns: 25_000_000, conn_bps: 100_000_000 }
+    let (one10_unopened, _) = scanned_apart_costs(r10_unopened, s10, 0, 1000.0, types)
+    assert one10_unopened == one10 + remote_wait_cost(r10_unopened, true)
+
+    // 1 GB remote scan across 4 files (250 MB per worker): split is clearly taken even with 2 RTTs on workers and 0 on one node.
+    let r1g = wait_scan_runner("s3://bucket/lake", 250_000_000, 1_000_000, 4, 100)
+    r1g.net = objstore.TransportStats { ttfb_ns: 25_000_000, conn_bps: 100_000_000 }
+    r1g.read_tables.push(0)
+    let s1g = FragmentScan { key: 0, table: 0, splits: false }
+    assert price_scan(r1g, scan_plan, 4, mut s1g)
+    assert s1g.download >= 1_000_000_000
+    let (one1g, work1g) = scanned_apart_costs(r1g, s1g, 0, 1000.0, types)
+    assert one1g >= 2 * STAGE_BYTES && work1g < one1g - one1g / 8
+
+    // Local files: wait cost is 0 regardless of transport stats or read_tables, leaving local decisions completely unchanged.
+    let loc_fast = wait_scan_runner("/data/lake", 25_000_000, 100_000, 3, 100)
+    let loc_slow = wait_scan_runner("/data/lake", 25_000_000, 100_000, 3, 100)
+    loc_slow.net = objstore.TransportStats { ttfb_ns: 100_000_000, conn_bps: 100_000_000 }
+    let sl = FragmentScan { key: 0, table: 0, splits: false }
+    assert price_scan(loc_fast, scan_plan, 4, mut sl)
+    assert sl.download == 0
+    let (o_fast, w_fast) = scanned_apart_costs(loc_fast, sl, 0, 1000.0, types)
+    let (o_slow, w_slow) = scanned_apart_costs(loc_slow, sl, 0, 1000.0, types)
+    assert o_fast == o_slow && w_fast == w_slow && w_fast < o_fast - o_fast / 8
+}
+
+priv fn limit_send_runner(prefix: str, ordered: bool) -> (Runner, Plan, AggInfo) {
+    let f_k = tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null }
+    let f_v = tabular.Field { id: 2, name: "v", typ: .Long, required: true, initial: .Null }
+    let f_g = tabular.Field { id: 3, name: "g", typ: .Long, required: true, initial: .Null }
+    let big_files: Vec<tabular.Entry> = []
+    let filt_files: Vec<tabular.Entry> = []
+    for i in 0..4u64 {
+        let lo: i64 = if ordered { (i * 2_500).to_i64() } else { 0 }
+        let hi: i64 = if ordered { ((i + 1) * 2_500 - 1).to_i64() } else { 9_999 }
+        let b = make_entry("$prefix/big/f$i.parquet", 0, [], [int_bounds(1, .Long, lo, hi, 0)], [(1, 20_000_000), (2, 20_000_000)], 2_000_000)
+        big_files.push(tabular.Entry { size: 40_004_096, groups: 2, counted: true, ..move b })
+        let f = make_entry("$prefix/filt/f$i.parquet", 0, [], [int_bounds(1, .Long, lo, hi, 0), int_bounds(3, .Long, 0, 99_999, 0)], [(1, 12_500_000), (3, 12_500_000)], 1_000_000)
+        filt_files.push(tabular.Entry { size: 25_004_096, groups: 2, counted: true, ..move f })
+    }
+    let t0 = tabular.Table {
+        location: "$prefix/big", version: 2, fields: [f_k.clone(), f_v], past: [], specs: [], aliases: [],
+        metadata: "$prefix/big/v1.metadata.json", snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }),
+    }
+    let t1 = tabular.Table {
+        location: "$prefix/filt", version: 2, fields: [f_k, f_g], past: [], specs: [], aliases: [],
+        metadata: "$prefix/filt/v1.metadata.json", snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }),
+    }
+    let r = exchange_runner()
+    r.opt.workers = 1
+    r.tables = [
+        TableInfo { path: ["$prefix/big/v1.metadata.json"], table: move t0 },
+        TableInfo { path: ["$prefix/filt/v1.metadata.json"], table: move t1 },
+    ]
+    r.stats = [
+        TableStats { files: move big_files, rows: 8_000_000.0 },
+        TableStats { files: move filt_files, rows: 4_000_000.0 },
+    ]
+    r.columns = [
+        ColumnInfo { name: "k0", typ: .Int }, ColumnInfo { name: "v0", typ: .Int },
+        ColumnInfo { name: "k1", typ: .Int }, ColumnInfo { name: "g1", typ: .Int },
+        ColumnInfo { name: "k", typ: .Int }, ColumnInfo { name: "s", typ: .Whole(.I128) },
+    ]
+    r.known.insert(0, tabular.ColumnStats { distinct: 10_000.0, bounded: true, lo: 0, hi: 9_999 })
+    r.known.insert(2, tabular.ColumnStats { distinct: 10_000.0, bounded: true, lo: 0, hi: 9_999 })
+    r.known.insert(3, tabular.ColumnStats { distinct: 100_000.0, bounded: true, lo: 0, hi: 99_999 })
+    let .Some(w) = WorkerPool.new(["https://a", "https://b", "https://c", "https://d"], "") else {
+        return (move r, Plan.One, AggInfo { keys: [], aggs: [] })
+    }
+    let _ = w.exchange("/runs", 1024, true)
+    let _ = w.configure_stages(StagePolicies { partial_aggregates: true, replicated_joins: true })
+    w.worker_link_mbps = 100
+    w.worker_threads = .Some(1)
+    w.probed = true
+    r.distributed = .Some(Box.new(move w))
+
+    let left = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+    let right = Plan.Scan { table: 1, ids: [2, 3], fields: [0, 1], filter: [exec.Ex.call2(.Less, .Bool, exec.Ex.col(3, .Int), exec.Ex.int(250))], extra: [] }
+    let joined = Plan.Join { left: move left, right: move right, join: JoinInfo { kind: .Inner, on: [level(0, 2, .Int)] } }
+    let agg = AggInfo { keys: [(4, exec.Ex.col(0, .Int))], aggs: [exec.Agg { id: 5, kind: .Sum, arg: [exec.Ex.col(1, .Int)] }] }
+    (move r, move joined, move agg)
+}
+
+test "limited grouping sends filtered remote table in random order without wide, not with wide, not locally, and keeps unsent ranges in key order" {
+    // 1) Remote, random order: without wide (wish.whole=false) chooses sending the filtered table; with wide=true sends nothing.
+    let (r_rem, j_rem, agg_rem) = limit_send_runner("s3://bucket/lake", false)
+    let .Some(s_rem) = fragment_states(r_rem, agg_rem) else { assert false; return }
+    let sc_rem: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let ways_narrow = fragment_choices(mut r_rem, j_rem, [], agg_rem, s_rem, mut sc_rem, true, true, false, 20, 4, false)
+    assert ways_narrow.len() > 0 && ways_narrow[0].sent == [2]
+
+    let sc_wide: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let ways_wide = fragment_choices(mut r_rem, j_rem, [], agg_rem, s_rem, mut sc_wide, true, true, false, 20, 4, true)
+    assert ways_wide.all(|w: FragmentSplit| -> bool { w.sent.len() == 0 })
+
+    // 2) Local, random order: never sends when limited, even with wide=false.
+    let (r_loc, j_loc, agg_loc) = limit_send_runner("/data/lake", false)
+    let .Some(s_loc) = fragment_states(r_loc, agg_loc) else { assert false; return }
+    let sc_loc: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let ways_loc = fragment_choices(mut r_loc, j_loc, [], agg_loc, s_loc, mut sc_loc, true, true, false, 20, 4, false)
+    assert ways_loc.len() > 0 && ways_loc.all(|w: FragmentSplit| -> bool { w.sent.len() == 0 })
+
+    // 3) Remote, key order: sending is priced, yet unsent ranges are weighed too and win.
+    let (r_ord, j_ord, agg_ord) = limit_send_runner("s3://bucket/lake", true)
+    let .Some(s_ord) = fragment_states(r_ord, agg_ord) else { assert false; return }
+    let sc_ord: Vec<FragmentScan> = [FragmentScan { key: 0, table: 0, splits: true }, FragmentScan { key: 2, table: 1, splits: true }]
+    let ways_ord = fragment_choices(mut r_ord, j_ord, [], agg_ord, s_ord, mut sc_ord, true, true, false, 20, 4, false)
+    assert sc_ord.any(|x: FragmentScan| -> bool { x.sends is .Some(_) })
+    assert ways_ord.len() > 0 && ways_ord[0].ranges is .Some(_) && ways_ord[0].sent.len() == 0
+}
+
+test "leave_to_workers trims column reads for 32 MB+ tables, keeps smaller ones, and does nothing without --distributed" {
+    let rng = objstore.Range { off: 0, len: 4096 }
+    let big_url: str = "s3://bucket/big/f0.parquet"
+    let small_url: str = "s3://bucket/small/f0.parquet"
+    let want = scan.Want { file: scan.DataFile { url: big_url.clone(), size: STAGE_BYTES }, spec: scan.ScanSpec { columns: [], ranges: [] } }
+    let big_entry = make_entry(big_url, 0, [], [], [(1, STAGE_BYTES)], 100_000)
+    let small_entry = make_entry(small_url, 0, [], [], [(1, STAGE_BYTES - 1)], 10_000)
+    let initial_ahead: Vec<scan.Coming> = [
+        scan.Coming { url: big_url.clone(), size: STAGE_BYTES, beside: 1, likely: [rng], wants: [want.clone()] },
+        scan.Coming { url: big_url.clone(), size: STAGE_BYTES, beside: 1, likely: [rng], wants: [want.clone()], rest: true },
+        scan.Coming { url: big_url.clone(), size: STAGE_BYTES, beside: 1, likely: [rng], wants: [want.clone()], again: true },
+        scan.Coming { url: small_url.clone(), size: STAGE_BYTES - 1, beside: 1, likely: [rng], wants: [want.clone()] },
+        scan.Coming { url: small_url.clone(), size: STAGE_BYTES - 1, beside: 1, likely: [rng], wants: [want.clone()], rest: true },
+        scan.Coming { url: small_url.clone(), size: STAGE_BYTES - 1, beside: 1, likely: [rng], wants: [want.clone()], again: true },
+    ]
+    let stats: Vec<TableStats> = [
+        TableStats { files: [tabular.Entry { size: STAGE_BYTES, ..move big_entry }], rows: 100_000.0 },
+        TableStats { files: [tabular.Entry { size: STAGE_BYTES - 1, ..move small_entry }], rows: 10_000.0 },
+    ]
+
+    // Without --distributed: nothing changes.
+    let r_local = exchange_runner()
+    r_local.stats = stats.clone()
+    r_local.ahead = initial_ahead.clone()
+    leave_to_workers(mut r_local)
+    assert r_local.ahead == initial_ahead
+
+    // With --distributed + --replicated-joins: >= 32 MB keeps footer only (drops wants, likely, rest, again); < 32 MB keeps all.
+    let r_dist = exchange_runner()
+    r_dist.stats = stats.clone()
+    r_dist.ahead = initial_ahead.clone()
+    let .Some(w) = WorkerPool.new(["https://a", "https://b"], "") else { assert false; return }
+    assert w.exchange("/runs", 1024, true)
+    assert w.configure_stages(StagePolicies { partial_aggregates: true, replicated_joins: true }) is .None
+    r_dist.distributed = .Some(Box.new(move w))
+    leave_to_workers(mut r_dist)
+    assert r_dist.ahead.len() == 4
+    assert r_dist.ahead[0].url == big_url && r_dist.ahead[0].wants.len() == 0 && r_dist.ahead[0].likely.len() == 0 && !r_dist.ahead[0].rest && !r_dist.ahead[0].again
+    assert r_dist.ahead[1] == initial_ahead[3] && r_dist.ahead[2] == initial_ahead[4] && r_dist.ahead[3] == initial_ahead[5]
+}
+
+test "scanned_apart traces reasons for early returns from note_asked_scan, is_plain_scan and scanned_apart" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let plan = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+        let base_spec = scan.ScanSpec { columns: [], ranges: [] }
+
+        // 1) note_asked_scan rejects key on extra filter column -> scanned_apart traces the reason.
+        let r1 = wait_scan_runner("s3://bucket/lake", 20_000_000, 100_000, 2, 100)
+        r1.ctx.limit_memory(512_000_000, "")
+        let extra_plan = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [(1, 1)] }
+        let d1 = ScanDraft { table: 0, spec: base_spec.clone(), ids: [0], types: [.Int], shown: [] }
+        note_asked_scan(r1, extra_plan, [Keys { id: 1, lo: 1, hi: 5, bits: .None, count: 5.0 }], [], mut d1)
+        assert d1.asked.len() == 1 && d1.asked[0].why == "key on an extra filter column"
+        assert scanned_apart(mut r1, Pipe { source: .Scan(move d1), steps: [] }, .Collect { ids: [0] }, pool)? is .None
+        assert r1.trace.any(|l: str| -> bool { l == "fragments: scan of table 0: key on an extra filter column" })
+
+        // 2) Non-plain scan (finish may stop early) -> traced.
+        let r2 = wait_scan_runner("s3://bucket/lake", 20_000_000, 100_000, 2, 100)
+        r2.ctx.limit_memory(512_000_000, "")
+        let d2 = ScanDraft { table: 0, spec: base_spec.clone(), ids: [0], types: [.Int], shown: [] }
+        note_asked_scan(r2, plan, [], [], mut d2)
+        assert d2.asked.len() == 1
+        assert scanned_apart(mut r2, Pipe { source: .Scan(move d2), steps: [] }, .Heap { ids: [0], keys: [], by: [], first: .None, most: .Some(10) }, pool)? is .None
+        assert r2.trace.any(|l: str| -> bool { l == "fragments: scan of table 0: finish may stop early" })
+
+        // 3) Too small for a worker stage -> traced.
+        let r3 = wait_scan_runner("/data/lake", 1_000_000, 10_000, 2, 100)
+        r3.ctx.limit_memory(512_000_000, "")
+        let d3 = ScanDraft { table: 0, spec: base_spec, ids: [0], types: [.Int], shown: [] }
+        note_asked_scan(r3, plan, [], [], mut d3)
+        assert scanned_apart(mut r3, Pipe { source: .Scan(move d3), steps: [] }, .Collect { ids: [0] }, pool)? is .None
+        assert r3.trace.any(|l: str| -> bool { l.starts_with("fragments: scan of table 0: too small (") })
+    }
+}

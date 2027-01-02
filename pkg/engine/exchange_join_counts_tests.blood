@@ -1,0 +1,112 @@
+namespace engine
+
+priv fn count_fixture(high: i64 = 9) -> Runner {
+    let r = exchange_runner()
+    r.stats[1].rows = 24000.0
+    for f in mut r.stats[1].files {
+        f.rows = 12000
+        f.bounds = [int_bounds(1, .Long, 1, high)]
+    }
+    move r
+}
+
+priv fn count_join_input(join: JoinInfo) -> Plan {
+    let customers = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+    let orders = Plan.Scan { table: 1, ids: [1, 2, 3], fields: [0, 1, 2], filter: [], extra: [] }
+    let rows = Plan.Region { inner: Region {
+        parts: [move customers], hung: [Hung { plan: move orders, join: join.clone() }], ids: [2, 0, 1], all: [],
+    } }
+    .Project { input: move rows, items: [(4, exec.Ex.col(0, .Int)), (5, exec.Ex.col(2, .Int)), (6, exec.Ex.col(1, .Int))] }
+}
+
+priv fn count_join_agg() -> AggInfo {
+    AggInfo { keys: [(7, exec.Ex.col(4, .Int))], aggs: [exec.Agg { id: 8, kind: .Count, arg: [exec.Ex.col(5, .Int)] }] }
+}
+
+test "left join counts merge producer states before duplicating matches and preserve missing keys" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let r = count_fixture()
+        let .Some(w) = WorkerPool.new(["https://a", "https://b"], "") else { assert false; return }
+        assert w.exchange("/runs", 256, true)
+        w.configure_stages(StagePolicies { typed_fragments: true, native_fragments: true })
+        r.distributed = .Some(Box.new(move w))
+        let keep = exec.Ex.call2(.NotEq, .Bool, exec.Ex.col(3, .Int), exec.Ex.int(0))
+        let input = count_join_input(JoinInfo { kind: .Left, on: [level(1, 0, .Int), move keep] })
+        let .Some(raw) = join_below_aliases(r, input, 2) else { assert false; return }
+        let .Some(plan) = reduce_join(r, input, count_join_agg(), 2) else { assert false; return }
+        assert plan.merge_counts && plan.receiver is .None && plan.check_keys == [0] && plan.combine is .None
+        assert plan.ids == [7, 8] && plan.types == [exec.Type.Int, .Int, .Int]
+        let build: view ExchangeInput = plan.inputs[1]
+        assert build.ids == [1, 8] && build.keys == [0] && build.types == [exec.Type.Int, .Int]
+        assert build.producers.len() == 2 && build.producers.all(|p: Producer| -> bool { p.operators is .None })
+
+        // Feed literal rows through both generated producer statements. Replace
+        // only the pinned scans and sealed runs, leaving all operators intact.
+        let a = "select * from (values (7,10,1),(7,11,1),(7,null,1),(7,19,0),(8,null,1)) v(c0,c1,c2)"
+        let b = "select * from (values (7,12,1),(null,13,1),(9,90,null)) v(c0,c1,c2)"
+        let one = build.producers[0].sql.replace(raw.inputs[1].producers[0].sql, a)
+        let two = build.producers[1].sql.replace(raw.inputs[1].producers[1].sql, b)
+        assert answer("$one order by 1")? == "7,2;8,0"
+        assert answer("$two order by 1 nulls last")? == "7,1;NULL,1"
+        let left = Destination { rows: 6, files: ["customers.parquet"] }
+        let right = Destination { rows: 4, files: ["orders.parquet"] }
+        let jobs = owner_tasks(plan, [[left.clone(), right.clone()]])?
+        assert jobs.len() == 1
+        let customers = "(values (7),(7),(8),(9),(null),(null)) as l(c0)"
+        let owner = jobs[0].sql.replace(input_source(left, "l", plan.inputs[0]), customers)
+        let from = input_source(right, "r", build)
+        let counts = owner.replace(from, "($one union all $two) as r")
+        assert answer("$counts order by 1 nulls last")? == "7,6,2;8,0,1;9,0,1;NULL,0,2"
+        let empty = owner.replace(from, partition_source(Destination {}, "r", build.types))
+        assert answer("$empty order by 1 nulls last")? == "7,0,2;8,0,1;9,0,1;NULL,0,2"
+        let overflow = owner.replace(from, "(values (7,9223372036854775807)) as r(c0,c1)")
+        assert failing(overflow)?.contains("out of range")
+        let limit = owner.replace(from, "(values (8,9223372036854775807)) as r(c0,c1)")
+        assert answer("$limit order by 1 nulls last")? == "7,0,2;8,9223372036854775807,1;9,0,1;NULL,0,2"
+    }
+}
+
+test "left join counts retain raw scans for small or sparse inputs and ineligible aggregates" {
+    provide { std.tasks.PoolTasks } {
+        let join = JoinInfo { kind: .Left, on: [level(0, 1, .Int)] }
+        let input = count_join_input(join)
+        let agg = count_join_agg()
+        let .Some(tiny) = reduce_join(exchange_runner(), input, agg, 2) else { assert false; return }
+        let .Some(sparse) = reduce_join(count_fixture(24000), input, agg, 2) else { assert false; return }
+        assert !tiny.merge_counts && !sparse.merge_counts
+        assert tiny.inputs[1].ids == [1, 2, 3] && sparse.inputs[1].ids == [1, 2, 3]
+        let r = count_fixture()
+        let .Some(counted) = reduce_join(r, input, agg, 2) else { assert false; return }
+        assert counted.merge_counts && counted.inputs[1].ids == [1, 8]
+        r.opt.off = scan.shortcut_bit("early-groups") ?? 0
+        let .Some(disabled) = reduce_join(r, input, agg, 2) else { assert false; return }
+        assert !disabled.merge_counts && disabled.inputs[1].ids == [1, 2, 3]
+        r.opt.off = 0
+        for i in 0..6 {
+            let a = agg.clone()
+            let j = join.clone()
+            match i {
+                0 => { a.aggs[0].distinct = true }
+                1 => { a.aggs[0].arg = [] }
+                2 => { a.aggs[0].arg = [exec.Ex.col(4, .Int)] }
+                3 => { a.aggs[0].filter = [exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(5, .Int))] }
+                4 => { j.on[0] = exec.Ex.call2(.Same, .Bool, exec.Ex.col(0, .Int), exec.Ex.col(1, .Int)) }
+                _ => { j.on.push(exec.Ex.call2(.Less, .Bool, exec.Ex.col(0, .Int), exec.Ex.col(3, .Int))) }
+            }
+            let .Some(raw) = reduce_join(r, count_join_input(j), a, 2) else { assert false; return }
+            assert !raw.merge_counts && raw.inputs[1].ids == [1, 2, 3] && raw.check_keys == [0]
+        }
+        // A non-null value can be replaced by the right join key itself.
+        agg.aggs[0].arg = [exec.Ex.col(6, .Int)]
+        let .Some(keys) = reduce_join(r, input, agg, 2) else { assert false; return }
+        assert keys.inputs[1].ids == [1, 8]
+        // A count above BIGINT in a group that never joins must not fail early.
+        let orders = Plan.Scan { table: 1, ids: [1, 2, 3], fields: [0, 1, 2], filter: [], extra: [] }
+        assert count_build_pays(r, orders, keys.inputs[1], 1.0)
+        keys.inputs[1].producers[0].max_rows = std.i64.MAX.to_u64()
+        assert !count_build_pays(r, orders, keys.inputs[1], 1.0)
+        // A single file that large cannot be admitted even as a raw input.
+        r.stats[1].files[0].rows = std.i64.MAX.to_u64()
+        assert reduce_join(r, input, agg, 2) is .None
+    }
+}

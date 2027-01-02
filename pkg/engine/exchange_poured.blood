@@ -1,0 +1,198 @@
+/// Divides the rows of a producer while its statement runs. Without this its whole answer is gathered first, and then copied three
+/// times: out of the answer, into a batch and into the order of the owners. Here each batch of the scan goes straight into a row
+/// group for each owner, and a file ends when its row groups have as many rows as a run.
+namespace engine
+
+/// The bytes of batches that wait for each task that divides them, besides the one it works on.
+priv const POURED_ROOM: u64 = 2_097_152
+
+/// What one of the tasks may keep of row groups that aren't in files yet, for all owners together: no less than the first, and of a
+/// limited memory one part in so many for all tasks.
+priv const PENDING_LEAST: u64 = 1_048_576
+priv const PENDING_PART: u64 = 8
+
+/// What a column chunk takes besides its pages.
+priv const CHUNK_HEAD: u64 = 512
+
+/// Row groups for one owner that aren't in a file yet.
+priv struct PouredRun {
+    priv chunks: Vec<(u64, Vec<pqwrite.Chunk>)> = [],
+    priv bytes: u64 = 0,
+    priv rows: u64 = 0,
+}
+
+/// What one of the tasks has.
+priv struct Pouring {
+    priv runs: Vec<PouredRun>,
+    priv sc: pqwrite.Scratch,
+    priv bytes: u64 = 0,
+    /// The bytes of all runs, and how many they may be.
+    priv held: u64 = 0,
+    priv most: u64 = std.u64.MAX,
+    priv null_key: bool = false,
+}
+
+/// Whether the rows of `p` may be written as they come: nothing is asked of them that needs all of them, or their order.
+priv fn can_pour(p: PartitionRequest, pool: objstore.Pool) -> bool {
+    !p.keep && p.relay is .None && p.retain is .None && !p.partial_groups && !p.collect_domain &&
+        p.operators is .None && p.bounds.len() == 0 && !pool.is_alone() && !p.types.any(|t: str| -> bool { t.starts_with("DECIMAL(38") })
+}
+
+/// Runs the statement of `p` and writes its rows below `dir`. Nothing if rows that were written have to be taken back, which only
+/// happens where the strings of a scan turn out to be too many for their numbers. `dir` is empty again then.
+priv fn execute_poured(p: PartitionRequest, dir: str, width: u64, mut l: Lake, pool: objstore.Pool, most: Limits) -> Option<Answer>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let lanes = std.num.clamp(std.num.min(std.tasks.Tasks.width(), most.scan.workers), 1, 32)
+    let f = std.sync.Shared.new<exec.Flow>(exec.Flow.for_batches(lanes, lanes * POURED_ROOM))
+    defer exec.drop_flow(move f)
+    let spill = std.sync.Mutex.new<Vec<ExchangeSpill>>([])
+    let pending = pending_room(most.memory, lanes)
+    let (ran, written): (Result<Answer, Error>, Vec<Result<(u64, bool), Error>>) = scope {
+        let tasks: Vec<std.tasks.Task<Result<(u64, bool), Error>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(u64, bool), Error>, std.tasks.NoError>>()
+        for k in 0..lanes {
+            tasks.push(fork {
+                let out = try pour_lane(p, dir, width, pool, f, k, pending, spill)
+                if out is .Err(_) { f.with(|x: exec.Flow| { x.shut() }) }
+                move out
+            })
+        }
+        let ran = try execute_task(p.statement, [], mut l, pool, most, .Some(f), .None)
+        f.with(|x: exec.Flow| {
+            if ran is .Ok(_) { x.open() }
+            x.end(ran is .Ok(_))
+        })
+        let written: Vec<Result<(u64, bool), Error>> = []
+        for t in move tasks { written.push(t.join_ok()) }
+        (move ran, move written)
+    }
+    let laid = spill.into_inner()
+    let restarted = f.with(|x: exec.Flow| -> bool { x.is_shut() }) && !written.any(|r: Result<(u64, bool), Error>| -> bool { r is .Err(_) })
+    if restarted {
+        if move ran is .Ok(a) { a.close() }
+        check_stopped(pool)?
+        std.sys.Fs.remove_tree(dir) catch { e => fail said("distributed exchange: $e") }
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail said("distributed exchange: $e") }
+        return .None
+    }
+    let (bytes, null_key): (u64, bool) = (0, false)
+    let why: Option<Error> = .None
+    for r in written {
+        match r {
+            .Ok((n, null)) => {
+                bytes = std.u64.saturating_add(bytes, n)
+                if null { null_key = true }
+            }
+            .Err(e) => if why is .None { why = .Some(e.clone()) },
+        }
+    }
+    if why is .Some(e) {
+        if move ran is .Ok(a) { a.close() }
+        fail e.clone()
+    }
+    let a = (move ran)?
+    defer a.close()
+    let s = match laid.try_pop() { .Some(x) => move x, .None => partition_layout(p, dir, width, a.types)? }
+    s.null_key = null_key
+    let poured = f.with(|x: exec.Flow| -> u64 { x.rows() })
+    if s.rows.fold(0u64, |n: u64, r: u64| -> u64 { n + r }) != poured { fail said("lost poured exchange rows") }
+    if poured > p.max_rows || a.rows() > p.max_rows - poured { fail said("distributed exchange returned too many rows") }
+    // What is too little for a batch stays with the answer.
+    let rest = write_exchange_answer(mut a, mut s, p.max_rows - poured, pool, .None)?
+    .Some(partition_receipt(s, std.u64.saturating_add(bytes, rest)))
+}
+
+priv fn pending_room(memory: u64, lanes: u64) -> u64 requires lanes > 0 {
+    if memory == std.u64.MAX { std.u64.MAX } else { std.num.max(memory / PENDING_PART / lanes, PENDING_LEAST) }
+}
+
+/// Takes batches of lane `k` of `f` until there are no more, and gives their bytes.
+priv fn pour_lane(p: PartitionRequest, dir: str, width: u64, pool: objstore.Pool, f: std.sync.Shared<exec.Flow>, k: u64, pending: u64, spill: view std.sync.Mutex<Vec<ExchangeSpill>>) -> (u64, bool)
+    needs { std.sys.Fs } fails { Error }
+{
+    let w = Pouring { runs: [PouredRun {} for _ in 0..p.owners], sc: pqwrite.Scratch.new(), most: pending }
+    let schema: Option<(pqwrite.Schema, Vec<u64>)> = .None
+    loop {
+        check_stopped(pool)?
+        let .Some(got) = f.with(|x: exec.Flow| -> Option<exec.Got> { x.take(k) }) else { continue }
+        // The statement says what went wrong.
+        if got is .Broken { return (0, false) }
+        if got is .End { break }
+        let .Batch(m) = move got else { fail said("incomplete poured batch") }
+        let .Some(b) = move m.native else { fail said("expected native columns") }
+        if schema is .None {
+            let h = f.with(|x: exec.Flow| -> exec.Heading { x.heading() })
+            for i in 0..h.names.len() { if h.names[i] != "c$i" { fail said("unexpected poured column c$i") } }
+            let laid: Result<(pqwrite.Schema, Vec<u64>), Error> = spill.with(|mut s: Vec<ExchangeSpill>| -> Result<(pqwrite.Schema, Vec<u64>), Error> {
+                try {
+                    if s.len() == 0 { s.push(partition_layout(p, dir, width, h.types)?) }
+                    (s[0].schema.clone(), s[0].buckets.clone())
+                }
+            })
+            schema = .Some(laid?)
+        }
+        let .Some((sch, buckets)) = schema else { fail said("missing exchange layout") }
+        if b.rows.cols.len() != width { fail said("invalid distributed exchange batch") }
+        pour_batch(mut w, sch, p.keys, buckets, p.route, b, spill)?
+    }
+    if schema is .Some((sch, _)) { for d in 0..w.runs.len() { end_run(mut w, sch, d, spill)? } }
+    (w.bytes, w.null_key)
+}
+
+/// The rows of each owner in `b`, in their order.
+priv fn owners_of(b: exec.NativeBatch, keys: Vec<u64>, buckets: Vec<u64>, route: Option<ExchangeRoute>, owners: u64) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = [[] for _ in 0..owners]
+    for x in mut out { x.reserve(b.rows.n / owners + b.rows.n / 8) }
+    if route is .Some(way) {
+        let c: view exec.Col = b.rows.cols[way.at]
+        for i in 0..b.rows.n { out[routed_owner(c, i, way.starts)].push(i.to_u32()) }
+        return move out
+    }
+    for i in 0..b.rows.n { out[exchange_owner(b.rows, i, keys, buckets, b.words)].push(i.to_u32()) }
+    move out
+}
+
+priv fn pour_batch(mut w: Pouring, schema: pqwrite.Schema, keys: Vec<u64>, buckets: Vec<u64>, route: Option<ExchangeRoute>, b: exec.NativeBatch, spill: view std.sync.Mutex<Vec<ExchangeSpill>>) needs { std.sys.Fs } fails { Error } {
+    let first: view exec.Col = b.rows.cols[keys[0]]
+    if first.nulls && !w.null_key { for i in 0..b.rows.n { if !first.has(i) { w.null_key = true; break } } }
+    w.bytes = std.u64.saturating_add(w.bytes, b.bytes)
+    let by_owner = owners_of(b, keys, buckets, route, w.runs.len())
+    let none = parquet.StrTable.new()
+    for d in 0..by_owner.len() {
+        let n = by_owner[d].len()
+        if n == 0 { continue }
+        let chunks: Vec<pqwrite.Chunk> = []
+        for k in 0..b.rows.cols.len() {
+            let c: view exec.Col = b.rows.cols[k]
+            put_run(schema, k, c, if c.typ == .Text { b.words[c.dict] } else { none }, by_owner[d], mut w.sc, mut chunks)?
+        }
+        w.runs[d].rows += n
+        // What is kept, not the owner's part of the batch: one owner may get all long texts.
+        let held = chunks.fold(0u64, |sum: u64, c: pqwrite.Chunk| -> u64 { sum + c.held() + CHUNK_HEAD })
+        w.runs[d].bytes += held
+        w.held += held
+        w.runs[d].chunks.push((n, move chunks))
+        if w.runs[d].rows >= RUN_ROWS || w.runs[d].bytes >= EXCHANGE_TEXT_BYTES { end_run(mut w, schema, d, spill)? }
+        while w.held > w.most { end_run(mut w, schema, longest_run(w), spill)? }
+    }
+}
+
+/// The owner whose run has the most bytes.
+priv fn longest_run(w: Pouring) -> u64 {
+    let best: u64 = 0
+    for d in 1..w.runs.len() { if w.runs[d].bytes > w.runs[best].bytes { best = d } }
+    best
+}
+
+/// Writes the file of owner `d`, if it has rows.
+priv fn end_run(mut w: Pouring, schema: pqwrite.Schema, d: u64, spill: view std.sync.Mutex<Vec<ExchangeSpill>>) needs { std.sys.Fs } fails { Error } {
+    let r = std.mem.replace<PouredRun>(mut w.runs[d], PouredRun {})
+    w.held -= r.bytes
+    if r.rows == 0 { return }
+    let file = pqwrite.File.new(schema)
+    for (n, chunks) in r.chunks { file.add_group(schema, n, chunks, RUN_OPTIONS) }
+    file.finish(schema, RUN_OPTIONS)
+    let data = file.take()
+    let added: Result<(), exec.Error> = spill.with(|mut s: Vec<ExchangeSpill>| -> Result<(), exec.Error> { try add_run(mut s[0], d, r.rows, data) })
+    if added is .Err(e) { fail located("", e.clone()) }
+}

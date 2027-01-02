@@ -56,6 +56,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [sql-catalog](sql-catalog/README.md) | SQL catalogs in a real PostgreSQL, shared with PyIceberg and Spark: turns, races, lost connections, logins and rights |
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [wasm](wasm/README.md) | The WebAssembly build in Chromium: TPC-H and TPC-DS answers and times against DuckDB-Wasm, catalogs, files, errors and spilling |
+| [distributed-gate](distributed-gate/README.md) | Queries split over several workers (experimental), against one node: TPC-H, random queries, lost workers |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [events](events/README.md) | Latency, CPU time, peak RSS and bytes of analytics query shapes on synthetic event tables, against DuckDB and between builds |
 | [mcp](mcp/README.md) | `iceblood mcp` and `/mcp`: tools, rights, tasks, skills, notebooks and cancelling, in two revisions of the protocol |

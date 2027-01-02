@@ -312,9 +312,16 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
             "server" => {
                 let has_tx: bool = s.fronts() && s.cfg.max_transactions > 0
                 let features: Vec<str> = if has_tx { ["types", "estimates", "uploads"] } else { ["types", "estimates"] }
+                let exchange = s.cfg.exchange_root is .Some(_)
+                if exchange { features.push(engine.FOLDED_RELAYS.clone()) }
+                let worker_mem: Option<u64> = if exchange { worker_memory_for(s.cfg) } else { .None }
+                let worker_threads: Option<u64> = if exchange { worker_threads_for(s.cfg, worker_mem) } else { .None }
                 let max_up: Option<u64> = if has_tx { .Some(s.cfg.max_upload_bytes) } else { .None }
                 out.push_str(std.json.encode(sqlwire.Info {
                     name: "iceblood", version: version.NUMBER.clone(), commit: version.commit(), protocol: 1,
+                    exchange_codec: if exchange { engine.EXCHANGE_CODEC } else { 0 },
+                    worker_memory_bytes: worker_mem,
+                    worker_threads: worker_threads,
                     codecs: ["lz4", "zstd"], max_streams: MAX_STREAMS.to_i64(), parameters: true,
                     transactions: has_tx,
                     features: move features,
@@ -485,19 +492,25 @@ priv const LEAST_PIECE: u64 = 16_777_216
 priv const MOST_PIECE: u64 = 268_435_456
 
 /// Runs a statement. Also says whether all of its rows went to `flow`.
-priv fn run_on(slot: Slot, caller: Option<auth.SecurityContext>, zone: str, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>, pg_wire: bool = false, only_reads: bool = false) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+priv fn run_on(slot: Slot, cfg: Config, r: Request, id: str, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>, pg_wire: bool = false, only_reads: bool = false) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     slot.lake.with(|mut l: engine.Lake| -> Result<(engine.Answer, bool), engine.Error> {
-        l.bind_caller(caller)
+        l.bind_caller(r.caller)
         defer l.clear_caller()
         let prev_pg: bool = l.pg_wire
         l.pg_wire = pg_wire
         defer { l.pg_wire = prev_pg }
         l.only_reads = only_reads
         defer { l.only_reads = false }
-        let before: Option<str> = if zone.len() > 0 { .Some(l.lend_zone(zone)) } else { .None }
+        let before: Option<str> = if r.zone.len() > 0 { .Some(l.lend_zone(r.zone)) } else { .None }
         defer if before is .Some(z) { let _ = l.lend_zone(z) }
         try {
-            let a: engine.Answer = engine.execute(text, values, mut l, slot.pool, most, flow)?
+            let a: engine.Answer = if text.starts_with(engine.EXCHANGE_MARKER) {
+                let .Some(root) = cfg.exchange_root else { fail engine.Error.Forbidden { what: "worker exchange requires --exchange-root" } }
+                if r.path != ["v1", "query"] || r.transaction.len() > 0 { fail engine.Error.Forbidden { what: "worker exchange requires a standalone query" } }
+                if values.len() > 0 { fail engine.Error.ExtraValues { wanted: 0, given: values.len() } }
+                l.check_caller()?
+                engine.execute_partition(root, id, text, mut l, slot.pool, most)?
+            } else { engine.execute(text, values, mut l, slot.pool, most, flow)? }
             let .Some(f) = flow else { return .Ok((move a, false)) }
             let gone: Result<bool, engine.Error> = f.with(|x: exec.Flow| -> Result<bool, engine.Error> { try results.pour(mut a, x, std.num.clamp(most.memory / 8, LEAST_PIECE, MOST_PIECE), most.scan.workers) })
             a.close()
@@ -511,6 +524,25 @@ priv fn cache_of(s: Site, k: u64) -> u64 { if s.cfg.engine { s.slots[k].pool.cac
 
 /// How much of that may be in this process's own memory rather than in `/dev/shm`.
 priv fn own_cache_of(s: Site, k: u64, r: Request) -> u64 { if s.cfg.engine && r.grant is .Some(g) { g.own } else { cache_of(s, k) } }
+
+/// Guaranteed per-query memory bytes for a worker taking exchanges, or `.None` when unlimited.
+priv fn worker_memory_for(cfg: Config) -> Option<u64> {
+    if cfg.divided > 0 {
+        let least = least_part(cfg.divided, std.num.max(cfg.turns(), 1))
+        return if least > 0 { .Some(least) } else { .None }
+    }
+    if cfg.memory > 0 && cfg.memory != std.u64.MAX { .Some(cfg.memory) } else { .None }
+}
+
+/// Guaranteed per-query scan threads for a worker taking exchanges.
+priv fn worker_threads_for(cfg: Config, mem: Option<u64>) -> Option<u64> {
+    if cfg.cores == 0 {
+        return if cfg.workers > 0 { .Some(cfg.workers) } else { .None }
+    }
+    let n: u64 = std.num.min(cfg.workers, share_cores(cfg.cores, std.num.max(cfg.turns(), 1)))
+    let bounded: u64 = if mem is .Some(m) && m > 0 { objstore.workers_within(n, m) } else { n }
+    .Some(std.num.max(bounded, 1))
+}
 
 priv fn workers_for(cfg: Config, r: Request) -> u64 {
     let .Some(g) = r.grant else { return cfg.workers }
@@ -551,7 +583,7 @@ priv fn carry_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, i
     if s.cfg.engine { s.slots[k].pool.start_at(std.u64.saturating_add(memory_for(s.cfg, r), own)) }
     let w: Watched = begin_watch(s, k, r, id, within, "", text)
     // Without engines queries share the process, so what it holds says nothing about any of them.
-    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], r.caller, r.zone, text, values, most, flow, pg_wire, only_reads) }) } else { run_on(s.slots[k], r.caller, r.zone, text, values, most, flow, pg_wire, only_reads) }
+    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], s.cfg, r, id, text, values, most, flow, pg_wire, only_reads) }) } else { run_on(s.slots[k], s.cfg, r, id, text, values, most, flow, pg_wire, only_reads) }
     match move got {
         .Ok(x) => {
             let (a, gone) = move x
@@ -627,7 +659,7 @@ priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: 
         return send_whole(mut c, mut d, s, r, id, text, move got)?
     }
     let path: str = if s.cfg.engine && s.cfg.temp.len() > 0 { "${s.cfg.temp}/flow-$id" } else { "" }
-    let flow: std.sync.Shared<exec.Flow> = std.sync.Shared.new<exec.Flow>(exec.Flow.new(std.num.min(std.num.max(r.max_streams, 1), MAX_STREAMS), std.num.clamp(memory_for(s.cfg, r) / 8, LEAST_ROOM, MOST_ROOM), path, codec_of(r), s.cfg.max_result_bytes))
+    let flow: std.sync.Shared<exec.Flow> = std.sync.Shared.new<exec.Flow>(exec.Flow.new(std.num.min(std.num.max(r.max_streams, 1), MAX_STREAMS), std.num.clamp(memory_for(s.cfg, r) / 8, LEAST_ROOM, MOST_ROOM), path, codec_of(r), s.cfg.max_result_bytes, 0, r.batch_bytes))
     let sent: Result<bool, Failed> = try query_flowing(mut c, mut d, s, r, id, text, values, flow)
     exec.drop_flow(move flow)
     match sent {
@@ -770,7 +802,7 @@ priv fn run(within: Option<otlp.Place>, s: Site, r: Request, id: str, text: str,
     } }
     if gone { return .None }
     if results.too_wide(a) is .Some(c) { fail fault(400, "22003", "column ${a.names[c]} has a number of more than 38 digits") }
-    let shape: results.Shape = results.Shape.of(a)
+    let shape: results.Shape = results.Shape.of(a, r.batch_bytes)
     if s.cfg.max_result_bytes > 0 && results.arrow_bytes_within(a, shape, s.cfg.max_result_bytes) is .None {
         a.close()
         fail result_too_large()

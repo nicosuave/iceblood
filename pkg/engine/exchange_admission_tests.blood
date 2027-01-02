@@ -1,0 +1,107 @@
+namespace engine
+
+/// Two probe producers each have one occurrence of every key, including
+/// zero. Every build producer supplies one more copy of zero.
+priv fn admission_runs(dir: str, plan: ExchangePlan) -> (Vec<ExchangeTask>, Vec<ExchangeReply>)
+    needs { std.sys.Fs } fails { exec.Error, std.sys.IoError }
+{
+    let tasks = producer_tasks(plan, 4_194_304)
+    let made: Vec<ExchangeReply> = []
+    // A filter may finish all the build tasks first.
+    tasks.swap(0, 2)
+    tasks.swap(1, 3)
+    for i in 0..tasks.len() {
+        let path = "$dir/p$i"
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        let types: view Vec<exec.Type> = tasks[i].types
+        let spill = exchange_spill(path, [0], types.len(), 2, tasks[i].quota, types)?
+        let n: u64 = if tasks[i].input == .Some(0) { 1024 } else { 1 }
+        let batch = exec.Rows.of(n, [exec.Col { typ: .Int, vals: [k.to_i64() for k in 0..n] }])
+        let decoded = 8 * n
+        let words: Vec<parquet.StrTable> = []
+        if types.contains(.Text) {
+            let dict = parquet.StrTable.new()
+            let value = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            batch.cols.push(exec.Col { typ: .Text, vals: [dict.intern(value).to_i64()] })
+            words.push(move dict)
+            decoded += 16 + value.len()
+        }
+        spill_exchange(mut spill, batch, words)?
+        finish_spill(mut spill)?
+        made.push(ExchangeReply { rows: n, decoded: decoded, spill: .Some(move spill) })
+    }
+    (move tasks, move made)
+}
+
+priv fn admission_plan() -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    let a = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+    let b = Plan.Scan { table: 1, ids: [3], fields: [0], filter: [], extra: [] }
+    let join = JoinInfo { kind: .Left, on: [level(0, 3, .Int)] }
+    let input = Plan.Join { left: move a, right: move b, join: move join }
+    let agg = AggInfo { keys: [], aggs: [exec.Agg { id: 6, kind: .Count, arg: [] }] }
+    let plan = reduce_join(exchange_runner(), input, agg, 2)?
+    for p in mut plan.inputs[0].producers { p.max_rows = 1024 }
+    for p in mut plan.inputs[1].producers { p.max_rows = 1 }
+    .Some(move plan)
+}
+
+test "broadcast reserves the hash transition on every active owner and falls back before reading the probe" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let .Some(plan) = admission_plan() else { assert false; return }
+        let w = WorkerPool { urls: ["a", "b"], token: "", worker_writes: true }
+        let (tasks, made) = admission_runs(dir, plan)?
+        let buckets = exchange_buckets(2)
+        let reserve = exchange_transition(plan)
+        let both = 2 * (reserve + 128)
+        let trace: Vec<str> = []
+        let (_, hash) = admitted_owners(w, plan, tasks, made, buckets, both - 1, 1024, true, mut trace)?
+        assert hash.len() == 2 && trace.len() == 0
+        let sql_text = std.text.join([t.sql.clone() for t in hash], " union all ")
+        assert told_in(dir, "select sum(c0), sum(c1) from ($sql_text) u")? == ["2050|2050"]
+        let (_, split) = admitted_owners(w, plan, tasks, made, buckets, both, 1024, true, mut trace)?
+        assert split.len() == 2 && trace.len() == 1 && trace[0].starts_with("exchange broadcast: input 1,")
+        for task in split { assert told_in(dir, task.sql)? == ["1025|1025"] }
+        assert (try admitted_owners(w, plan, tasks, made, buckets, reserve - 1, 1024, true, mut trace)) is .Err(_)
+        w.worker_writes = false
+        let (_, forced) = admitted_owners(w, plan, tasks, made, buckets, both, 1024, true, mut trace)?
+        assert forced.len() == hash.len() && forced[0].sql == hash[0].sql && forced[1].sql == hash[1].sql
+        tasks[0].worker = 1
+        assert (try admitted_owners(w, plan, tasks, made, buckets, both, 1024, true, mut trace)) is .Err(_)
+    }
+}
+
+test "one shared owner consumes every sealed input once when the dimension cannot coexist with its fallback" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let .Some(plan) = admission_plan() else { assert false; return }
+        let dimension = plan.inputs[1].clone()
+        dimension.ids = [7, 8]
+        dimension.types.push(.Text)
+        plan.inputs.push(move dimension)
+        plan.join = .Inner
+        plan.items = ["t0.c0 AS c0"]
+        plan.tail = "WHERE t0.c0 = t1.c0 AND t0.c0 = t2.c0 AND length(t2.c1) = 64"
+        let w = WorkerPool { urls: ["a", "b"], token: "", worker_writes: true }
+        let (tasks, made) = admission_runs(dir, plan)?
+        let buckets = exchange_buckets(2)
+        let trace: Vec<str> = []
+        // Two 88-byte decoded rows and their hash entries cost 448 bytes.
+        // Both the first spill run and the complete replica need that much.
+        let room = exchange_transition(plan, 2) + 448 + 448
+        let (width, owners) = admitted_owners(w, plan, tasks, made, buckets, room - 1, 1024, true, mut trace)?
+        assert width == 1 && owners.len() == 1 && trace[0].starts_with("exchange broadcast skipped:")
+        assert told_in(dir, owners[0].sql)? == ["8|8"]
+        let (full, copies) = admitted_owners(w, plan, tasks, made, buckets, room, 1024, true, mut trace)?
+        assert full == 2 && copies.len() == 1 && trace[1].starts_with("exchange broadcast: 1 complete inputs,")
+        assert told_in(dir, copies[0].sql)? == ["8|8"]
+        let .Some(bad) = std.mem.take(mut made[4].spill) else { assert false; return }
+        bad.failed = true
+        made[4].spill = .Some(move bad)
+        assert (try admitted_owners(w, plan, tasks, made, buckets, room, 1024, true, mut trace)) is .Err(_)
+    }
+}

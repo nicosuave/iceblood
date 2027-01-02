@@ -1,0 +1,128 @@
+namespace engine
+
+test "relay verification checks source ownership and counts across batches" {
+    let batch = exec.Rows.of(2, [
+        exec.Col { typ: .Int, vals: [4, 4] }, exec.Col { typ: .Int, vals: [3, 2] },
+    ])
+    let owner = exchange_owner(batch, 0, [0], exchange_buckets(2))
+    let check = RelayCheck { kind: "group", keys: [0], owner: owner, owners: 2, visible: 1 }
+    let remaining: u64 = 10
+    check_relay(check, batch, [], mut remaining)?
+    assert remaining == 5
+    check_relay(check, batch, [], mut remaining)?
+    assert remaining == 0
+    assert (try check_relay(check, batch, [], mut remaining)).is_err()
+    remaining = 5
+    check.owner = 1 - owner
+    assert (try check_relay(check, batch, [], mut remaining)).is_err()
+    assert remaining == 5
+    check.owner = owner
+    check.kind = "joined_group"
+    check.owner = 1 - owner
+    assert (try check_relay(check, batch, [], mut remaining)).is_err()
+    check.owner = owner
+    batch.cols[1].vals[0] = 0
+    assert (try check_relay(check, batch, [], mut remaining)).is_err()
+    batch.cols[1].vals[0] = 6
+    assert (try check_relay(check, batch, [], mut remaining)).is_err()
+    batch.cols[1].vals[0] = -1
+    assert (try check_relay(check, batch, [], mut remaining)).is_err()
+}
+
+test "a relay requires an in-bounds source key and destination schema" {
+    let p = PartitionRequest {
+        query: "", index: 0, owners: 2, quota: 1000, max_rows: 3, keys: [0],
+        types: ["BIGINT", "BIGINT"], bounds: [], prefix: [], descending: false,
+        nulls_first: false, statement: "SELECT 1",
+    }
+    assert relay_width(p)? == 2
+    let proof = RelayCheck { kind: "group", keys: [0], owner: 0, owners: 2, visible: 1 }
+    p.relay = .Some(proof.clone())
+    let roundtrip = std.json.decode<PartitionRequest>(std.json.encode(p))?
+    assert relay_width(roundtrip)? == 1
+    for kind in ["group", "joined_group"] {
+        proof.kind = kind.clone()
+        proof.keys = [1]
+        p.relay = .Some(proof.clone())
+        assert (try relay_width(p)).is_err()
+        proof.keys = [0, 0]
+        p.relay = .Some(proof.clone())
+        assert (try relay_width(p)).is_err()
+    }
+    proof.kind = "join"
+    proof.keys = [1]
+    p.relay = .Some(proof.clone())
+    assert relay_width(p)? == 1
+    proof.keys = [2]
+    p.relay = .Some(proof.clone())
+    assert (try relay_width(p)).is_err()
+    proof.keys = [0]
+    proof.owner = 2
+    p.relay = .Some(move proof)
+    assert (try relay_width(p)).is_err()
+}
+
+test "chains require a worker-side exchange" {
+    let .Some(w) = WorkerPool.new(["https://a", "https://b"], "") else { assert false; return }
+    assert !w.enable_chains()
+    assert w.exchange("/exchange", 1, true)
+    assert w.enable_chains()
+    assert w.chains && w.worker_writes
+    assert w.exchange("/exchange", 1)
+    assert !w.chains && !w.worker_writes
+}
+
+test "preaggregated left join owners account for every probe across final batches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let input = count_join_input(JoinInfo { kind: .Left, on: [level(0, 1, .Int)] })
+        let .Some(plan) = reduce_join(count_fixture(), input, count_join_agg(), 2) else { assert false; return }
+        let routes: Vec<Vec<Destination>> = [[Destination { rows: 3, files: ["left"] }, Destination { rows: 5, files: ["right"] }]]
+        let jobs = owner_tasks(plan, routes)?
+        assert plan.merge_counts && jobs.len() == 1 && jobs[0].max_rows == 3
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cx = exec.Context.new(1)
+        cx.limit_memory(1_048_576, tmp.path())
+        cx.make_dir()?
+        defer cx.close()
+        let reply = ExchangeReply {}
+        let buckets = exchange_buckets(1)
+        let first = exec.Rows.of(1, [
+            exec.Col { typ: .Int, vals: [7] }, exec.Col { typ: .Int, vals: [12] }, exec.Col { typ: .Int, vals: [2] },
+        ])
+        accept_exchange(mut reply, move first, jobs[0], plan, buckets, cx)?
+        assert (try verify_owner_complete(reply, jobs[0], plan)) is .Err(.Query { what: "distributed exchange owner lost input rows", .. })
+        let absent = exec.Rows.of(1, [
+            exec.Col { typ: .Int, vals: [8] }, exec.Col { typ: .Int, vals: [0] }, exec.Col { typ: .Int, vals: [1] },
+        ])
+        accept_exchange(mut reply, absent.clone(), jobs[0], plan, buckets, cx)?
+        verify_owner_complete(reply, jobs[0], plan)?
+        assert (try accept_exchange(mut reply, move absent, jobs[0], plan, buckets, cx)) is .Err(.Query { what: "invalid distributed group count", .. })
+    }
+}
+
+test "preaggregated left join relays require the exact probe total on the existing group wire contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let input = count_join_input(JoinInfo { kind: .Left, on: [level(0, 1, .Int)] })
+        let .Some(plan) = reduce_join(count_fixture(), input, count_join_agg(), 2) else { assert false; return }
+        let .Some(raw) = reduce_join(exchange_runner(), input, count_join_agg(), 2) else { assert false; return }
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let answer = exchange_receipt([[7, 12, 2], [8, 0, 1]])
+        defer answer.close()
+        for kind in ["join", "joined_group"] {
+            plan.kind = kind.clone()
+            let relay = std.json.decode<RelayCheck>(std.json.encode(owner_relay(plan, 0, 1)))?
+            assert relay.kind == "group"
+            let short = exchange_spill("unused", [1], 2, 2, 1000)?
+            let lost = try write_exchange_rows(mut answer, mut short, 4, pool, .Some(relay.clone()), [], EXCHANGE_ROWS)
+            assert lost is .Err(.Query { what: "distributed relay lost input rows", .. })
+            let full = exchange_spill("unused", [1], 2, 2, 1000)?
+            let _ = write_exchange_rows(mut answer, mut full, 3, pool, .Some(move relay), [], EXCHANGE_ROWS)?
+            assert full.pending.n == 2 && full.pending.cols.len() == 2
+        }
+        // Ordinary joins still have a Cartesian upper bound, even for a complete reply.
+        let bounded = exchange_spill("unused", [1], 2, 2, 1000)?
+        let _ = write_exchange_rows(mut answer, mut bounded, 4, pool, .Some(owner_relay(raw, 0, 1)), [], EXCHANGE_ROWS)?
+    }
+}

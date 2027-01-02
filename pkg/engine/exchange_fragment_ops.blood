@@ -1,0 +1,204 @@
+/// Bound producer IR. No process-local pointers, dictionaries or catalog
+/// names cross the wire. A field id belongs to an Iceberg schema. An id in
+/// the expression program names a column in this fragment only.
+namespace engine
+
+@derive(std.Json)
+priv struct OperatorInput {
+    pub field: i32,
+    pub name: str,
+    pub kind: str,
+    pub id: Option<u64>,
+    pub one_of: Vec<str>,
+    pub filled: bool,
+}
+
+@derive(Copy, std.Json)
+priv struct OperatorRange {
+    pub col: u64,
+    pub lo: i64,
+    pub hi: i64,
+    pub except: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct OperatorSet {
+    pub col: u64,
+    pub values: Vec<i64>,
+}
+
+/// Postfix, with no branches or backward references. A filter pops one
+/// boolean. A projection binds the top value to a fresh column id.
+@derive(std.Json)
+priv struct OperatorCode {
+    pub op: str,
+    pub arg: i64 = 0,
+    pub text: str = "",
+}
+
+@derive(std.Json)
+priv struct OperatorFragment {
+    pub metadata: str,
+    pub snapshot: i64,
+    pub files: Vec<str>,
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub rows: u64,
+    pub inputs: Vec<OperatorInput>,
+    pub ranges: Vec<OperatorRange>,
+    pub sets: Vec<OperatorSet>,
+    pub code: Vec<OperatorCode>,
+    pub outputs: Vec<u64>,
+    pub types: Vec<str>,
+    /// Seal the typed program together with its SQL at lowering, before
+    /// a planner can replace a producer or wrap its statement.
+    @std.Json(omit_empty: true) pub binding: str = "",
+}
+
+priv fn operator_binding(op: OperatorFragment, digest: str) -> str {
+    text_hash("$EXCHANGE_CODEC/$digest/${std.json.encode(op)}")
+}
+
+priv fn operator_matches(mut op: OperatorFragment, digest: str) -> bool {
+    let binding = std.mem.take(mut op.binding)
+    let matches = binding == operator_binding(op, digest)
+    op.binding = move binding
+    matches
+}
+
+/// Constructor and decoder use the same bounded language. Unsupported
+/// expressions keep their original typed SQL task on the coordinator.
+priv fn emit_operator(e: exec.Ex, mut code: Vec<OperatorCode>, depth: u64) -> bool {
+    if depth > 32 || code.len() >= 1024 || e.w != 0 { return false }
+    for arg in e.args { if !emit_operator(arg, mut code, depth + 1) { return false } }
+    let token: OperatorCode = match e.op {
+        .Col if e.v >= 0 => OperatorCode { op: "column", arg: e.v, text: e.typ.name() },
+        .Const if e.typ == .Int && e.s.len() == 0 => OperatorCode { op: "integer", arg: e.v },
+        .Const if e.typ == .Bool => OperatorCode { op: "boolean", arg: e.v },
+        .Const if e.typ == .Text => OperatorCode { op: "text", text: e.s.clone() },
+        .Null if e.typ is .Int | .Text | .Bool => OperatorCode { op: "null", text: e.typ.name() },
+        .IsNull => OperatorCode { op: "is_null" },
+        .Not => OperatorCode { op: "not" },
+        .And => OperatorCode { op: "and", arg: e.args.len().to_i64() },
+        .Or => OperatorCode { op: "or", arg: e.args.len().to_i64() },
+        .In => OperatorCode { op: "in", arg: e.args.len().to_i64() },
+        .Same => OperatorCode { op: "same" },
+        .Eq => OperatorCode { op: "eq" },
+        .NotEq => OperatorCode { op: "ne" },
+        .Less => OperatorCode { op: "lt" },
+        .LessEq => OperatorCode { op: "le" },
+        .Mod => OperatorCode { op: "mod" },
+        .Call(.Year) => OperatorCode { op: "year" },
+        .Call(.Month) => OperatorCode { op: "month" },
+        .Call(.Day) => OperatorCode { op: "day" },
+        .Call(.Upper) => OperatorCode { op: "upper" },
+        .Call(.Lower) => OperatorCode { op: "lower" },
+        .Call(.Length) => OperatorCode { op: "length" },
+        _ => { return false },
+    }
+    code.push(move token)
+    true
+}
+
+priv fn operator_program(steps: Vec<exec.Step>) -> Option<Vec<OperatorCode>> {
+    let out: Vec<OperatorCode> = []
+    for step in steps {
+        match step {
+            .Compute { items } => for (id, e) in items {
+                if id > std.i64.MAX.to_u64() || !emit_operator(e, mut out, 0) { return .None }
+                out.push(OperatorCode { op: "project", arg: id.to_i64(), text: e.typ.name() })
+            },
+            .Filter { all } => for e in all {
+                if !emit_operator(e, mut out, 0) { return .None }
+                out.push(OperatorCode { op: "filter" })
+            },
+            _ => { return .None },
+        }
+    }
+    .Some(move out)
+}
+
+/// Render from the very scan being encoded, including the assigned paths,
+/// span and pushed predicates. A later producer's SQL is mutable.
+priv fn bound_operators(p: exec.Pipeline, path: str, b: ScanBatch, read: Vec<u64>, output: Vec<exec.Type>) -> Option<OperatorFragment> {
+    let .Scan { rel: .Listed { table, .. }, spec, ids, types } = p.source else { return .None }
+    let .Some(snap) = table.snapshot else { return .None }
+    if b.paths.len() > 8192 { return .None }
+    let (names, from) = worker_source(p, path, b.paths, b.span, false, true)?
+    let (items, _, _) = partial_items(read, [], names)?
+    let sql = "SELECT ${std.text.join(items, ", ")} $from"
+    if sql.len() > WORKER_STATEMENT || exchange_types(p, read)? != output { return .None }
+    let inputs: Vec<OperatorInput> = []
+    for i in 0..ids.len() {
+        let c: view scan.Column = spec.columns[i]
+        let words: Vec<str> = []
+        for v in c.one_of {
+            let .Ok(word) = try std.text.from_utf8(v) else { return .None }
+            words.push(word.clone())
+        }
+        inputs.push(OperatorInput { field: c.field_id, name: c.name.clone(), kind: types[i].name(),
+            id: ids[i], one_of: move words, filled: c.filled })
+    }
+    let ranges = [OperatorRange { col: r.col, lo: r.lo, hi: r.hi, except: r.but } for r in spec.ranges]
+    let sets: Vec<OperatorSet> = []
+    for m in spec.members {
+        let values = m.minus(scan.Members.listed(0, []), 4096)?
+        sets.push(OperatorSet { col: m.col, values: move values })
+    }
+    let (start, end) = b.span ?? (0, 0)
+    let op = OperatorFragment {
+        metadata: path.clone(), snapshot: snap.id, files: b.paths.clone(), start: start, end: end, rows: b.rows,
+        inputs: move inputs, ranges: move ranges, sets: move sets, code: operator_program(p.steps)?, outputs: read.clone(), types: [t.name() for t in output],
+    }
+    op.binding = operator_binding(op, text_hash(sql))
+    if std.json.encode(op).len() > 524_288 || operator_statement(op, table, op.types) is .None { return .None }
+    .Some(move op)
+}
+
+/// The SQL envelope is already bound to the final task. Replace it only
+/// when the candidate still implements this exact revision.
+priv fn native_candidate(f: ScanFragment, p: PartitionRequest, side: ExchangeInput, task: ExchangeTask,
+    digest: str) -> Result<OperatorFragment, str>
+{
+    if task.partial_groups || p.partial_groups { return .Err("aggregate state projection") }
+    if task.worker >= side.producers.len() || side.prior is .Some(_) { return .Err("no scan producer") }
+    let source: view Producer = side.producers[task.worker]
+    if source.sql != task.sql || f.sql != task.sql { return .Err("rewritten scan SQL") }
+    let .Some(op) = source.operators.clone() else { return .Err("unsupported scan program") }
+    if op.rows != p.max_rows || op.rows != source.max_rows || op.rows != task.max_rows {
+        return .Err("changed scan row limit")
+    }
+    if op.outputs != side.ids || task.types != side.types || op.types != [t.name() for t in task.types] ||
+        f.columns.len() != op.outputs.len() || f.partition_by.len() != side.keys.len() {
+        return .Err("changed scan projection")
+    }
+    for i in 0..f.columns.len() {
+        let .Ok(t) = try fragment_type(f.columns[i]) else { return .Err("invalid scan projection") }
+        if f.columns[i].id != op.outputs[i] || t != op.types[i] {
+            return .Err("changed scan projection")
+        }
+    }
+    for i in 0..side.keys.len() {
+        let k = side.keys[i]
+        if k >= op.outputs.len() || op.outputs[k] != f.partition_by[i] { return .Err("changed scan routing") }
+    }
+    if f.version != EXCHANGE_CODEC || f.revision != scan_revision(f, digest, p.max_rows, false) ||
+        !operator_matches(mut op, digest) { return .Err("changed scan binding") }
+    .Ok(move op)
+}
+
+priv fn select_operators(mut p: PartitionRequest, side: ExchangeInput, task: ExchangeTask) {
+    if p.operators is .Some(_) { return }
+    let .Some(f) = std.mem.take(mut p.fragment) else { return }
+    let digest = text_hash(f.sql)
+    match native_candidate(f, p, side, task, digest) {
+        .Ok(op) => {
+            f.native_decline = ""
+            f.sql = ""
+            f.sql_digest = move digest
+            p.operators = .Some(move op)
+        }
+        .Err(why) => { f.native_decline = move why }
+    }
+    p.fragment = .Some(move f)
+}

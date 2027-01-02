@@ -1,0 +1,200 @@
+/// Run the public query and split-reader paths over the simulated network.
+namespace client
+
+@derive(Copy, Eq, Show)
+priv enum WorkerReply {
+    Empty
+    ZeroRows
+    Full
+    Uneven
+    Late
+    LostSibling
+    CutHttp
+    CutPrefix
+    IdleLost
+    CutArrow
+    WrongRows
+    MissingSchema
+    RepeatedSchema
+    DifferentSchema
+    WrongId
+    ExtraBatch
+    BeforePost
+    Cancel
+    Refused
+}
+
+/// Only IdleLost keeps the discovery socket open. A missing HTTP terminator
+/// is observable even if the worker already sent a complete Arrow end marker.
+priv layer OutputWorker(door: i32, first: Vec<u8>, second: Vec<u8>, mode: WorkerReply, posts: std.sync.Atomic<u64>, deletes: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net, std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let idle: std.sync.Atomic<i64> = std.sync.Atomic.new(-1i64)
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if from + n < tx.len() { return n }
+        let now = std.sim.ClockCtrl.peek_ns()
+        let previous = idle.load(.Acquire)
+        let peer = if previous >= 0 { previous.to_i32() } else { std.sim.NetCtrl.accept(door, true, now, false)? }
+        idle.store(-1, .Release)
+        let req = std.sim.NetCtrl.recv_chunk(peer, 65536, now, std.sim.NetDecision {})?
+        let info = "{\"name\":\"iceblood\",\"version\":\"test\",\"protocol\":1}"
+        let reply = if std.bytes.starts_with(req, "GET /v1/server ") {
+            let connection = if mode == .IdleLost { "keep-alive" } else { "close" }
+            if mode == .IdleLost { idle.store(peer.to_i64(), .Release) }
+            std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: $connection\r\nContent-Length: ${info.len()}\r\n\r\n$info")
+        } else if std.bytes.starts_with(req, "POST /v1/query ") && header_value(req, "iceblood-query-id") == .Some("worker") {
+            let _ = posts.fetch_add(1, .Relaxed)
+            if mode == .Late { std.sim.ClockCtrl.advance(100_000_000) }
+            first.clone()
+        } else if std.bytes.starts_with(req, "GET /v1/query/worker/1 ") {
+            second.clone()
+        } else if std.bytes.starts_with(req, "DELETE /v1/query/worker ") {
+            let _ = deletes.fetch_add(1, .Relaxed)
+            std.bytes.of_str("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        } else { std.bytes.of_str("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") }
+        if reply.len() > 0 { let _ = std.sim.NetCtrl.send_chunk(peer, reply, now, std.sim.NetDecision {})? }
+        if idle.load(.Acquire) < 0 { std.sim.NetCtrl.close(peer, now)? }
+        n
+    }
+    ..
+}
+
+priv fn worker_response(body: [u8], headers: str, id: str = "worker", cut: bool = false) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: $ARROW_STREAM\r\nIceblood-Query-Id: $id\r\n${headers}Content-Length: ${body.len() + (if cut { 1 } else { 0 })}\r\n\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn worker_replies(reply: WorkerReply) -> (Vec<u8>, Vec<u8>) fails { arrow.Error } {
+    let empty = arrow.write_stream(arrow.Schema.new([arrow.Field.new("n", .Int64, true)]), [])?
+    let full = small_stream(1)?
+    let two = "Iceblood-Streams: 2\r\n"
+    let first = worker_response(empty.view_of(), two)
+    let second = worker_response(empty.view_of(), "")
+    match reply {
+        .Empty => {}
+        .ZeroRows => {
+            let zero = small_stream(0)?
+            first = worker_response(zero.view_of(), "Iceblood-Rows: 0\r\n")
+        }
+        .Full => {
+            first = worker_response(full.view_of(), "${two}Iceblood-Rows: 4\r\n")
+            second = worker_response(full.view_of(), "")
+        }
+        .Uneven => {
+            let schema = arrow.Schema.new([arrow.Field.new("n", .Int64, true)])
+            let b = arrow.Int64Builder.new()
+            b.append(7)
+            let batch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+            let one = arrow.write_stream(schema, [move batch])?
+            first = worker_response(one.view_of(), "${two}Iceblood-Rows: 1\r\n")
+        }
+        .LostSibling => { second = std.bytes.of_str("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") }
+        .IdleLost => { first = [] }
+        .CutPrefix => {
+            let .Some(schema) = arrow.parse_encapsulated_message(full.view_of(), 0, arrow.IpcReadOptions {})? else { fail .InvalidSchema }
+            let .Some(batch) = arrow.parse_encapsulated_message(full.view_of(), schema.next_pos, arrow.IpcReadOptions {})? else { fail .InvalidHeader }
+            first = worker_response(full.view_range(0, batch.next_pos), "", "worker", true)
+        }
+        .CutHttp => { first = worker_response(full.view_of(), "", "worker", true) }
+        .CutArrow => { second = worker_response(empty.view_range(0, empty.len() - 8), "") }
+        .WrongRows => { first = worker_response(empty.view_of(), "${two}Iceblood-Rows: 1\r\n") }
+        .MissingSchema => { second = worker_response(empty.view_range(empty.len() - 8, empty.len()), "") }
+        .RepeatedSchema => {
+            let twice = std.bytes.Bytes.new()
+            twice.push_bytes(empty.view_range(0, empty.len() - 8))
+            twice.push_bytes(empty.view_of())
+            second = worker_response(twice.view_of(), "")
+        }
+        .DifferentSchema => {
+            let other = arrow.write_stream(arrow.Schema.new([arrow.Field.new("other", .Int64, true)]), [])?
+            second = worker_response(other.view_of(), "")
+        }
+        .WrongId => { second = worker_response(empty.view_of(), "", "another") }
+        .ExtraBatch => { second = worker_response(full.view_of(), "") }
+        .Cancel | .BeforePost | .Late => { first = worker_response(full.view_of(), "") }
+        .Refused => { first = std.bytes.of_str("HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") }
+    }
+    (move first, move second)
+}
+
+priv fn drain_worker(mut c: Client, reply: WorkerReply, split: bool, mut messages: Vec<MessageKind>) needs { client.Host } fails { Error } {
+    let opts = QueryOptions { single_attempt: true, max_streams: 2, max_message_bytes: 65536, timeout_ns: 100_000_000 }
+    let q = c.query_until("select 1", [], "worker", opts, || reply == .BeforePost)?
+    if split {
+        // The executor consumes the initial schema before handing off its readers.
+        let first = try q.next(mut c)
+        if first is .Err(e) {
+            c.finish(move q)
+            fail e.clone()
+        }
+        if first is .Ok(.Some(m)) { messages.push(m.kind) }
+        let (id, _, _, readers) = q.split()?
+        let got: Result<(), Error> = try {
+            for i in 0..readers.len_linear() {
+                while readers[i].next_until(|| reply == .Cancel && messages.len() > 0)? is .Some(m) { messages.push(m.kind) }
+            }
+        }
+        c.finish_streams(id, move readers, false)
+        got?
+        return
+    }
+    let got: Result<(), Error> = try {
+        while q.next_until(mut c, || reply == .Cancel && messages.len() > 0)? is .Some(m) { messages.push(m.kind) }
+    }
+    if got is .Err(e) {
+        let again = try q.next(mut c)
+        assert again is .Err(same) && same == e
+    }
+    c.finish(move q)
+    got?
+}
+
+test "an ordered or split worker result needs every schema and both HTTP and Arrow ends" {
+    for reply in [WorkerReply.Empty, .ZeroRows, .Full, .Uneven, .Late, .LostSibling, .CutHttp, .CutPrefix, .IdleLost, .CutArrow, .WrongRows, .MissingSchema,
+        .RepeatedSchema, .DifferentSchema, .WrongId, .ExtraBatch, .BeforePost, .Cancel, .Refused] {
+        for split in [false, true] {
+            let (first, second) = worker_replies(reply)?
+            let posts = std.sync.Atomic.new(0u64)
+            let deletes = std.sync.Atomic.new(0u64)
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, std.sys.TlsRoots.Empty } {
+                std.sim.Env.seed(1)
+                std.sys.DnsTable.set("worker", ["127.0.0.1"])
+                let door = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(8123), std.sys.ListenOptions {})?
+                verify_worker_output(door, reply, split, first, second, posts, deletes)?
+                std.sim.NetCtrl.close(door, std.sim.ClockCtrl.peek_ns())?
+                assert std.sim.NetCtrl.open_socket_count() == 0
+            }
+            assert posts.load(.Relaxed) == (if reply == .BeforePost { 0 } else { 1 })
+            let clean = reply is .Empty | .ZeroRows | .Full | .Uneven | .BeforePost | .Refused
+            assert deletes.load(.Relaxed) == (if clean { 0 } else { 1 })
+        }
+    }
+}
+
+priv fn verify_worker_output(door: i32, reply: WorkerReply, split: bool, first: Vec<u8>, second: Vec<u8>,
+    posts: view std.sync.Atomic<u64>, deletes: view std.sync.Atomic<u64>)
+    needs { client.Host, std.sim.NetCtrl, std.sim.ClockCtrl } fails { Error } {
+    provide { OutputWorker(door, first, second, reply, posts, deletes) } {
+        let (c, _) = Client.connect(Config { url: "http://worker:8123" })?
+        defer c.close()
+        let messages: Vec<MessageKind> = []
+        let got = try drain_worker(mut c, reply, split, mut messages)
+        match reply {
+            .Empty => assert got is .Ok(_) && messages == [.Schema]
+            .ZeroRows => assert got is .Ok(_) && messages == [.Schema, .Batch, .Batch]
+            .Uneven => assert got is .Ok(_) && messages == [.Schema, .Batch]
+            .Late => assert got is .Err(Error { kind: .Timeout, .. }) && messages.len() == 0
+            .LostSibling => assert got is .Err(Error { status: 404, .. })
+            .Full => assert got is .Ok(_) && messages == [.Schema, .Batch, .Batch, .Batch, .Batch]
+            .IdleLost => assert got is .Err(Error { sqlstate: "08006", .. }) && messages.len() == 0
+            .CutPrefix => assert got is .Err(Error { sqlstate: "08007", .. }) && messages == [.Schema, .Batch]
+            .CutHttp => assert got is .Err(Error { sqlstate: "08007", .. }) && messages == [.Schema, .Batch, .Batch]
+            .CutArrow => assert got is .Err(Error { sqlstate: "08007", .. })
+            .Cancel => assert got is .Err(Error { kind: .Cancelled, .. }) && messages == [.Schema]
+            .BeforePost => assert got is .Err(Error { kind: .Cancelled, .. }) && messages.len() == 0
+            .Refused => assert got is .Err(Error { status: 409, .. })
+            _ => assert got is .Err(Error { sqlstate: "08P01", .. })
+        }
+    }
+}

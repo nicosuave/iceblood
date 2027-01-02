@@ -1,0 +1,106 @@
+namespace engine
+
+priv fn placement_fixture(size: u64, automatic: bool = true, quota: u64 = 256) -> Runner needs { std.sys.Fs } {
+    let r = exchange_runner()
+    let w = WorkerPool { urls: ["https://a", "https://b"], token: "" }
+    assert w.exchange("/runs", quota, true)
+    assert w.enable_chains()
+    w.auto_placement = automatic
+    r.distributed = .Some(Box.new(move w))
+    r.ctx.limit_memory(536_870_912, "/runs")
+    r.stats[0].rows = 400000.0
+    for f in mut r.stats[0].files {
+        f.rows = 200000
+        f.size = size
+    }
+    move r
+}
+
+test "automatic placement stays local on a tiny filtered Iceberg scan without contacting workers" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.folder(dir)
+        defer lake.close()
+        let _ = rows_of("create table t as select i from range(5) r(i)", mut lake, pool)?
+        let _ = rows_of("insert into t select i from range(5,10) r(i)", mut lake, pool)?
+        let w = WorkerPool { urls: ["http://127.0.0.1:1", "http://127.0.0.1:2"], token: "", auto_placement: true }
+        let limits = Limits { distributed: .Some(Box.new(move w)) }
+        let sql_text = "select count(*) from '$dir/t/metadata/v2.metadata.json' where i%3=0"
+        let a = execute(sql_text, [], mut lake, pool, limits)?
+        defer a.close()
+        assert a.rows() == 1 && a.show(0, 0) == "4"
+        assert a.trace().any(|line: str| -> bool { line.starts_with("placement: local,") })
+        assert !a.trace().any(|line: str| -> bool { line.starts_with("distributed ") })
+    }
+}
+
+test "automatic placement uses bounded aggregate states and responds to measured transport cost" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let scan = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+        let p = Plan.Aggregate { input: move scan, agg: AggInfo {
+            keys: [(2, exec.Ex.col(0, .Int))], aggs: [exec.Agg { id: 3, kind: .Count, arg: [] }],
+        } }
+        let fast = placement_fixture(1_048_576)
+        select_placement(mut fast, p, objstore.TransportStats {})
+        assert fast.distributed is .Some(_) && exchange_workers(fast) is .None
+        assert fast.trace[0].starts_with("placement: reduction,")
+        // 6 possible key values and NULL, on each worker, key and COUNT.
+        assert fast.trace[0].contains("reduction=") && fast.trace[0].contains("dispatch=65536")
+        let slow = placement_fixture(1_048_576)
+        select_placement(mut slow, p, objstore.TransportStats { ttfb_ns: 100_000_000, conn_bps: 100_000_000 })
+        assert slow.distributed is .None && slow.trace[0].starts_with("placement: local,")
+        let forced = placement_fixture(1_048_576, false)
+        select_placement(mut forced, p, objstore.TransportStats {})
+        assert chain_workers(forced) == .Some(2) && forced.trace.len() == 0
+    }
+}
+
+test "automatic placement declines unbounded partials and keeps a smaller regroup result on owners" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let scan = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+        let groups = Plan.Aggregate { input: move scan, agg: AggInfo {
+            keys: [(2, exec.Ex.col(0, .Int)), (3, exec.Ex.col(1, .Int))],
+            aggs: [exec.Agg { id: 4, kind: .Count, arg: [] }],
+        } }
+        let one = placement_fixture(33_554_432)
+        select_placement(mut one, groups, objstore.TransportStats {})
+        assert exchange_workers(one) == .Some(2) && chain_workers(one) is .None
+        assert one.trace[0].starts_with("placement: exchange,") && one.trace[0].contains("reduction=unavailable")
+        let small = placement_fixture(33_554_432, true, 1)
+        select_placement(mut small, groups, objstore.TransportStats {})
+        assert small.distributed is .None && small.trace[0].contains("projected spill exceeds exchange quota")
+        let more = Plan.Aggregate { input: move groups, agg: AggInfo {
+            keys: [(5, exec.Ex.col(2, .Int))], aggs: [exec.Agg { id: 6, kind: .Max, arg: [exec.Ex.col(4, .Int)] }],
+        } }
+        let chain = placement_fixture(33_554_432)
+        select_placement(mut chain, more, objstore.TransportStats {})
+        assert chain_workers(chain) == .Some(2) && chain.trace[0].starts_with("placement: retained,")
+        assert planned_chain(chain, more, 2) is .Some(_)
+    }
+}
+
+test "automatic placement rechecks the physical group bound without changing forced gathers" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let r = placement_fixture(1_048_576)
+        let scan = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+        let .Some(from) = exchange_pipe(r, scan) else { assert false; return }
+        let end: exec.Finish = .Aggregate {
+            keys: [0], aggs: [exec.Agg { id: 1, kind: .Count, arg: [] }], sets: [], grouping: [],
+        }
+        let pipe = exec.Pipeline { source: source_of(r, from), steps: [], finish: move end }
+        let .Some(g) = gather_plan(r, mut pipe, 0, 2) else { assert false; return }
+        assert !g.raw && g.tasks.len() == 2 && g.tasks[0].contains("GROUP BY 1")
+        for f in mut r.stats[0].files { f.bounds = [int_bounds(1, .Long, std.i64.MIN, std.i64.MAX)] }
+        pipe.source = source_of(r, from)
+        assert gather_plan(r, mut pipe, 0, 2) is .None
+        let forced = placement_fixture(1_048_576, false)
+        assert gather_plan(forced, mut pipe, 0, 2) is .Some(part) && !part.raw
+        pipe.finish = .Collect { ids: [0] }
+        assert gather_plan(r, mut pipe, 0, 2) is .None
+        assert gather_plan(forced, mut pipe, 0, 2) is .Some(raw) && raw.raw
+    }
+}

@@ -1,0 +1,195 @@
+/// The worker exchange runs through query admission without granting SQL writes.
+namespace server
+
+test "worker exchange requires both serve options and leaves SQL writes disabled" {
+    assert serve_options(["--allow-paths"], false)?.exchange_root is .None
+    assert (try serve_options(["--exchange-root", "/work"], false)).is_err()
+    let args: Vec<str> = ["--allow-paths", "--exchange-root", "/work"]
+    assert (try serve_options(args, true)).is_err()
+    let o = serve_options(args, false)?
+    assert o.exchange_root == .Some("/work") && !o.allow_writes
+}
+
+test "worker exchange advertises its codec independently of transactional uploads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let s = site()?
+        defer shut(move s)
+        s.cfg.program = "unused"
+        s.cfg.memory = 96_000_000
+        s.cfg.workers = 2
+        let req = ask("GET /v1/server", "", "")
+        let plain_raw = http_body(talk(s, req)?.to_str()?)
+        assert !plain_raw.contains("worker_memory_bytes") && !plain_raw.contains("worker_threads")
+        let plain = std.json.decode<sqlwire.Info>(plain_raw)?
+        assert plain.exchange_codec == 0 && !plain.transactions && plain.max_upload_bytes is .None
+        assert plain.worker_memory_bytes is .None && plain.worker_threads is .None
+        assert !plain.features.contains("folded-relays")
+        s.cfg.exchange_root = .Some("/unused")
+        let worker = std.json.decode<sqlwire.Info>(http_body(talk(s, req)?.to_str()?))?
+        assert worker.exchange_codec == engine.EXCHANGE_CODEC && !worker.features.contains("uploads")
+        assert worker.features.contains("folded-relays")
+        assert worker.worker_memory_bytes == .Some(96_000_000) && worker.worker_threads == .Some(2)
+        // Divided memory and shared cores advertise the guaranteed per-query share under max load.
+        s.cfg.divided = 1_000_000_000
+        s.cfg.queries = 4
+        s.cfg.trials = 0
+        s.cfg.quick = 0
+        s.cfg.cores = 4
+        s.cfg.workers = 4
+        let divided = std.json.decode<sqlwire.Info>(http_body(talk(s, req)?.to_str()?))?
+        assert divided.worker_memory_bytes == .Some(least_part(1_000_000_000, 4))
+        assert divided.worker_threads == .Some(2)
+        s.cfg.divided = 0
+        s.cfg.cores = 0
+        s.cfg.max_transactions = 1
+        let front = std.json.decode<sqlwire.Info>(http_body(talk(s, req)?.to_str()?))?
+        assert front.exchange_codec == engine.EXCHANGE_CODEC && front.transactions
+        assert front.worker_memory_bytes == .Some(96_000_000) && front.worker_threads == .Some(4)
+        assert front.features.contains("types") && front.features.contains("estimates") && front.features.contains("uploads")
+        assert front.features.contains("folded-relays")
+        assert front.max_upload_bytes == .Some(s.cfg.max_upload_bytes)
+    }
+}
+
+test "worker exchange checks authentication before opt-in and leaves ordinary SQL alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let s: Site = site()?
+        defer shut(move s)
+        let body = "ICEBLOOD_EXCHANGE_V1 invalid"
+        let denied = talk(s, "POST /v1/query HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n$body")?.to_str()?
+        assert denied.starts_with("HTTP/1.1 401 ")
+        let off = talk(s, ask("POST /v1/query", "", body))?.to_str()?
+        assert off.starts_with("HTTP/1.1 403 ") && off.contains("--exchange-root")
+        let got = talk(s, ask("POST /v1/query", "", "select '$body'"))?
+        assert std.bytes.starts_with(got.view_of(), "HTTP/1.1 200 ")
+    }
+}
+
+test "worker exchange refuses parameters and transactions before reading a task" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let s: Site = site()?
+        defer shut(move s)
+        let cfg = Config { exchange_root: .Some("/unused") }
+        let r: Request = parse_request(std.bytes.of_str(ask("POST /v1/query", "", "")))? ?? { assert false; fail bad("") }
+        let body = "ICEBLOOD_EXCHANGE_V1 invalid"
+        let first = run_on(s.slots[0], cfg, r, "q1", body, [.Null], engine.Limits {}, .None)
+        match move first {
+            .Ok(x) => { let (a, _) = move x; a.close(); assert false }
+            .Err(e) => { assert e is .ExtraValues { wanted: 0, given: 1 } }
+        }
+        r.transaction = "txn"
+        let second = run_on(s.slots[0], cfg, r, "q2", body, [], engine.Limits {}, .None)
+        match move second {
+            .Ok(x) => { let (a, _) = move x; a.close(); assert false }
+            .Err(e) => { assert e is .Forbidden { .. } }
+        }
+    }
+}
+
+priv fn serve_loopback_worker(l: std.os.Fd, s: Site, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory }
+{
+    while !stop.load(.Acquire) {
+        let Ok(fd) = (try std.sys.Net.accept(l)) else { break }
+        if stop.load(.Acquire) { std.sys.Net.close_quiet(move fd); break }
+        let d: Desk = open_desk(std.sys.Poll.open() catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); break } })
+        let c: Conn = Conn.new(.Plain(move fd))
+        let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+        while attend(mut c, mut d, s) { c.wait(mut d.poller, until) catch { Lost {} => break } }
+        c.close()
+        close_desk(move d)
+    }
+}
+
+priv fn worker_site(dir: str, exchange_root: str) -> Site needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    slots.push_linear(Slot.new(move pool, engine.Lake.folder(dir)))
+    let cfg = Config { workers: 2, token: "sesame", exchange_root: .Some(exchange_root.clone()), trials: 0 }
+    let pg: PgShared = PgShared.new()
+    Site {
+        cfg: cfg, slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([0]), line: std.sync.Mutex.new<Line>(Line.new(1, 0, 0)), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), client_bodies: std.sync.Mutex.new<Map<u64, u64>>(Map.new()), uploads: std.sync.Mutex.new<UploadLedger>(UploadLedger.new(DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOADS_TOTAL)), full: std.sync.Atomic.new(false), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(MAX_SLOW)), threads: front_threads(8, 0, 256), queries: std.sync.Mutex.new<Registry>(Registry.new()), twins: std.sync.Mutex.new<Twins>(Twins.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
+        fleet: std.sync.Mutex.new<Fleet>(Fleet.new(1, "")),
+        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(1)), transaction_slots: std.sync.Semaphore.new(0), agent: Agent.new(Config {}), auth_state: AuthState.new(Config { token: "sesame" }, [1u8; 32].to_vec()), pg: move pg, flight_state: std.sync.Mutex.new<FlightState>(FlightState.new()), out: .None,
+    }
+}
+
+test "TPC-H Q2 partsupp scan runs on workers and matches one node" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let ex_dir = "$dir/ex"
+        std.sys.Fs.create_dir_mode(ex_dir, 0o700)?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake = engine.Lake.folder(dir.clone())
+
+        let ddl: Vec<str> = [
+            "CREATE TABLE region(r_regionkey BIGINT, r_name TEXT)",
+            "INSERT INTO region VALUES (0, 'AFRICA'), (1, 'AMERICA'), (2, 'ASIA'), (3, 'EUROPE'), (4, 'MIDDLE EAST')",
+            "CREATE TABLE nation(n_nationkey BIGINT, n_name TEXT, n_regionkey BIGINT)",
+            "INSERT INTO nation SELECT i, 'NATION_' || i, i % 5 FROM range(0, 25) r(i)",
+            "CREATE TABLE supplier(s_suppkey BIGINT, s_name TEXT, s_address TEXT, s_nationkey BIGINT, s_phone TEXT, s_acctbal DECIMAL(15,2), s_comment TEXT)",
+            "INSERT INTO supplier SELECT i, 'Supp#' || i, 'Addr ' || i, i % 25, '10-100-' || i, CAST((i % 97) * 10.50 AS DECIMAL(15,2)), 'comm ' || i FROM range(0, 200) r(i)",
+            "CREATE TABLE part(p_partkey BIGINT, p_mfgr TEXT, p_type TEXT, p_size BIGINT)",
+            "INSERT INTO part SELECT i, 'Mfgr#' || (i % 5), CASE WHEN i % 50 = 0 THEN 'SMALL BRASS' ELSE 'LARGE TIN' END, CASE WHEN i % 100 = 0 THEN 15 ELSE 20 END FROM range(0, 3000, 3) r(i)",
+            "INSERT INTO part SELECT i, 'Mfgr#' || (i % 5), CASE WHEN i % 50 = 0 THEN 'SMALL BRASS' ELSE 'LARGE TIN' END, CASE WHEN i % 100 = 0 THEN 15 ELSE 20 END FROM range(1, 3000, 3) r(i)",
+            "INSERT INTO part SELECT i, 'Mfgr#' || (i % 5), CASE WHEN i % 50 = 0 THEN 'SMALL BRASS' ELSE 'LARGE TIN' END, CASE WHEN i % 100 = 0 THEN 15 ELSE 20 END FROM range(2, 3000, 3) r(i)",
+            "CREATE TABLE partsupp(ps_partkey BIGINT, ps_suppkey BIGINT, ps_supplycost DECIMAL(15,2))",
+            "INSERT INTO partsupp SELECT i / 4, (i * 7 + (i % 4) * 31) % 200, CAST(((i * 13) % 500 + 1) * 1.25 AS DECIMAL(15,2)) FROM range(0, 12000, 3) r(i)",
+            "INSERT INTO partsupp SELECT i / 4, (i * 7 + (i % 4) * 31) % 200, CAST(((i * 13) % 500 + 1) * 1.25 AS DECIMAL(15,2)) FROM range(1, 12000, 3) r(i)",
+            "INSERT INTO partsupp SELECT i / 4, (i * 7 + (i % 4) * 31) % 200, CAST(((i * 13) % 500 + 1) * 1.25 AS DECIMAL(15,2)) FROM range(2, 12000, 3) r(i)",
+        ]
+        for stmt in ddl {
+            let a = engine.execute(stmt, [], mut lake, pool, engine.Limits {})?
+            a.close()
+        }
+
+        let s1 = worker_site(dir, ex_dir)?
+        defer shut(move s1)
+        let s2 = worker_site(dir, ex_dir)?
+        defer shut(move s2)
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l1)
+        let l2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l2)
+        let p1 = std.sys.Net.local_port(l1)?
+        let p2 = std.sys.Net.local_port(l2)?
+
+        let .Some(wp) = engine.WorkerPool.new(["http://127.0.0.1:$p1", "http://127.0.0.1:$p2"], "sesame") else { assert false; return }
+        assert wp.exchange(ex_dir, 256, true)
+        assert wp.configure_stages(engine.StagePolicies { partial_aggregates: true, replicated_joins: true, always_split: true }) is .None
+        let dist_lim = engine.Limits { memory: 512_000_000, dir: "$dir/spill", distributed: .Some(Box.new(move wp)) }
+        let local_lim = engine.Limits { memory: 512_000_000, dir: "$dir/spill" }
+        let q2: str = "select s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment from part, supplier, partsupp, nation, region where p_partkey = ps_partkey and s_suppkey = ps_suppkey and p_size = 15 and p_type like '%BRASS' and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE' and ps_supplycost = (select min(ps_supplycost) from partsupp, supplier, nation, region where p_partkey = ps_partkey and s_suppkey = ps_suppkey and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE') order by s_acctbal desc, n_name, s_name, p_partkey limit 100"
+
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let t1: std.tasks.Task<(), std.tasks.NoError> = fork { serve_loopback_worker(l1, s1, stop) }
+            let t2: std.tasks.Task<(), std.tasks.NoError> = fork { serve_loopback_worker(l2, s2, stop) }
+            defer t1.join_ok()
+            defer t2.join_ok()
+            defer {
+                stop.store(true, .Release)
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(p1), .None)) is .Ok(w1) { std.sys.Net.close_quiet(move w1) }
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(p2), .None)) is .Ok(w2) { std.sys.Net.close_quiet(move w2) }
+            }
+            let want = engine.execute(q2, [], mut lake, pool, local_lim)?
+            let want_rows: Vec<str> = [std.text.join([want.show(i, j) for j in 0..want.names.len()], "|") for i in 0..want.rows()]
+            want.close()
+            assert want_rows.len() > 0
+
+            let got = engine.execute(q2, [], mut lake, pool, dist_lim)?
+            let got_rows: Vec<str> = [std.text.join([got.show(i, j) for j in 0..got.names.len()], "|") for i in 0..got.rows()]
+            let trace = got.trace()
+            got.close()
+
+            assert got_rows == want_rows
+            // Both part (table 0) and partsupp (table 2, via shared_scan twin) run on workers.
+            assert trace.any(|l: str| -> bool { l.starts_with("fragments: 2 workers scanned table 2,") })
+            assert !trace.any(|l: str| -> bool { l.contains("scan of table 2: scan was not prepared for workers") })
+        }
+    }
+}

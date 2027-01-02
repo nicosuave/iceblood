@@ -1,0 +1,91 @@
+/// The dispatcher divides the remaining spill quota among a wave's tasks.
+/// Keep live bytes in run.total.bytes and restore cumulative writes for stats.
+namespace engine
+
+priv struct RemoteRetention {
+    priv readers: Vec<u64> = [],
+    priv released: u64 = 0,
+    priv peak: u64 = 0,
+}
+
+/// An owner reads either an existing table or fresh scan and rehash runs.
+/// Multiple occurrences of a shared table each hold a reader.
+priv struct RemoteReads {
+    priv sources: Vec<u64> = [],
+    priv temporary: Vec<Destination> = [],
+    priv bytes: u64 = 0,
+}
+
+/// `p<task>-<attempt>/runs/<owner>-<run>.parquet`.
+priv fn private_run(key: str) -> bool {
+    let parts = key.split("/")
+    if parts.len() != 3 || parts[1] != "runs" || !parts[0].starts_with("p") || !parts[2].ends_with(".parquet") { return false }
+    let task = parts[0].split("-")
+    let run = parts[2].split("-")
+    if task.len() != 2 || run.len() != 2 { return false }
+    digits(task[0][1..task[0].len()].clone()) && partition_id(task[1]) && digits(run[0]) && digits(run[1][0..run[1].len() - 8].clone())
+}
+
+priv fn digits(s: str) -> bool { s.len() > 0 && std.bytes.of_str(s).all(|b: u8| -> bool { b >= '0' && b <= '9' }) }
+
+/// Only remove files reconstructed by accept_receipt in this attempt's
+/// private exchange. A partial unlink failure aborts without granting space.
+priv fn release_remote_files(mut held: RemoteRetention, mut total: ExchangeTotals, root: str, parts: Vec<Destination>, bytes: u64)
+    needs { std.sys.Fs } fails { exec.Error }
+{
+    if bytes > total.bytes { fail wrong("invalid retained exchange charge") }
+    let remaining = bytes
+    for part in parts {
+        for path in part.files {
+            let key = std.text.strip_prefix(path, "$root/") catch { _ => fail wrong("wrong remote exchange root") }
+            if !key.ends_with(".parquet") || !private_run(key) { fail wrong("invalid remote exchange run") }
+            let st = std.sys.Fs.stat(path) catch { e => fail .Disk { what: "missing retained exchange run: $e" } }
+            if st.len == 0 || st.len > remaining { fail wrong("invalid retained exchange run size") }
+            std.sys.Fs.remove(path) catch { e => fail .Disk { what: "cannot remove remote exchange run: $e" } }
+            remaining -= st.len
+        }
+    }
+    if remaining != 0 { fail wrong("missing retained exchange runs") }
+    total.bytes -= bytes
+    held.released = std.u64.saturating_add(held.released, bytes)
+}
+
+priv fn remote_reader_done(mut held: RemoteRetention, mut run: RemoteRun, root: str, stage: u64)
+    needs { std.sys.Fs } fails { exec.Error }
+{
+    if stage >= held.readers.len() || stage >= run.tables.len() || held.readers[stage] == 0 {
+        fail wrong("unexpected remote table reader")
+    }
+    if held.readers[stage] == 1 {
+        release_remote_files(mut held, mut run.total, root, run.tables[stage].parts, run.tables[stage].bytes)?
+        run.tables[stage].parts = []
+    }
+    held.readers[stage] -= 1
+}
+
+/// A sealed replacement ends the original read before the next rehash
+/// requests its quota. Keep the replacement itself until the owners join.
+/// Each reference to the same source still releases exactly one reader.
+priv fn track_remote_read(mut held: RemoteRetention, mut reads: RemoteReads, mut run: RemoteRun,
+    w: WorkerPool, root: str, prior: Option<u64>, replaced: bool, t: ExchangeTable)
+    needs { std.sys.Fs } fails { exec.Error }
+{
+    held.peak = std.num.max(held.peak, run.total.bytes)
+    if prior is .Some(stage) {
+        if !replaced { reads.sources.push(stage); return }
+        remote_reader_done(mut held, mut run, root, stage)?
+    }
+    if reads.bytes > run.total.bytes || t.bytes > run.total.bytes - reads.bytes { fail wrong("invalid routed exchange charge") }
+    reads.bytes += t.bytes
+    reads.temporary.append_cloned(t.parts)
+}
+
+/// Only a successful owner wave ends these reads. Its new output and every
+/// input overlap until this barrier, including both copies during a rehash.
+priv fn remote_owners_done(mut held: RemoteRetention, mut run: RemoteRun, root: str, reads: RemoteReads)
+    needs { std.sys.Fs } fails { exec.Error }
+{
+    held.peak = std.num.max(held.peak, run.total.bytes)
+    for stage in reads.sources { remote_reader_done(mut held, mut run, root, stage)? }
+    release_remote_files(mut held, mut run.total, root, reads.temporary, reads.bytes)?
+}

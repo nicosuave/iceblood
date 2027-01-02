@@ -1,0 +1,158 @@
+/// Partition the scan on its worker, before any result is encoded for the coordinator.
+namespace engine
+
+/// As in frame_budget, bound the strings as well as the number of rows.
+priv const EXCHANGE_TEXT_BYTES: u64 = exec.NATIVE_TEXT
+
+priv fn write_exchange_answer(mut a: Answer, mut spill: ExchangeSpill, max_rows: u64, pool: objstore.Pool, relay: Option<RelayCheck>) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    check_stopped(pool)?
+    if a.rows() > max_rows { fail said("distributed exchange returned too many rows") }
+    let width = if relay is .Some(_) { a.types.len() } else { spill.pending.cols.len() }
+    if width == 0 || width > EXCHANGE_CELLS || a.ids.len() != width || a.names.len() != width || a.types.len() != width {
+        fail said("distributed exchange column count mismatch")
+    }
+    let texts: Vec<u64> = []
+    for k in 0..width {
+        if a.names[k] != "c$k" || !exchange_state_type(a.types[k]) || (k < spill.pending.cols.len() && a.types[k] != spill.pending.cols[k].typ) { fail said("unexpected distributed exchange column c$k") }
+        if a.types[k] == .Text { texts.push(k) }
+    }
+    let limit = std.num.min(EXCHANGE_ROWS, EXCHANGE_CELLS / width)
+    let bytes = write_exchange_rows(mut a, mut spill, max_rows, pool, relay, texts, limit)?
+    finish_spill(mut spill) catch { e => fail located("", e) }
+    check_stopped(pool)?
+    bytes
+}
+
+priv fn write_exchange_rows(mut a: Answer, mut spill: ExchangeSpill, max_rows: u64, pool: objstore.Pool, relay: Option<RelayCheck>, texts: Vec<u64>, limit: u64) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let total = a.rows()
+    let remaining = max_rows
+    // A disk piece contains whole spill chunks. An in-memory piece is the entire answer.
+    let rows = if a.on_disk() && texts.len() > 0 { std.num.clamp(a.rows_in(EXCHANGE_TEXT_BYTES), 1, limit) } else { limit }
+    let apart = encodes_apart(spill, a, relay is .Some(_))
+    let at = Piece { rows: if apart { rows * ranges_at_once(texts.len()) } else { rows }, unordered: true }
+    let (seen, bytes): (u64, u64) = (0, 0)
+    while a.open_piece(mut at)? {
+        let n = a.rows()
+        if n > total - seen { fail said("distributed exchange returned too many rows") }
+        seen += n
+        if apart && n > limit {
+            bytes = std.u64.saturating_add(bytes, write_ranges(a, mut spill, texts, limit, n, pool)?)
+            continue
+        }
+        let base: u64 = 0
+        while base < n {
+            check_stopped(pool)?
+            let to = base + std.num.min(limit, n - base)
+            let widths = exchange_text_widths(a, texts, base, to)
+            let from = base
+            while from < to {
+                let end = if texts.len() == 0 { to } else { from }
+                let size: u64 = 0
+                while end < to {
+                    let more = widths[end - base]
+                    if more > EXCHANGE_TEXT_BYTES - size { break }
+                    size += more
+                    end += 1
+                }
+                if end == from { fail said("distributed exchange row exceeds text budget") }
+                let fixed = write_exchange_batch(a, mut spill, from, end, relay, mut remaining)?
+                bytes = std.u64.saturating_add(bytes, fixed + size)
+                from = end
+                check_stopped(pool)?
+            }
+            base = to
+        }
+    }
+    a.rewind(at)
+    if relay is .Some(r) && ((r.kind == "window" && seen != max_rows) || (r.kind == "group" && remaining != 0)) {
+        fail said("distributed relay lost input rows")
+    }
+    if seen != total { fail said("incomplete distributed exchange result") }
+    check_stopped(pool)?
+    bytes
+}
+
+/// Charge every occurrence, including an offset, even when many rows share one dictionary entry.
+priv fn exchange_text_widths(a: Answer, texts: Vec<u64>, from: u64, to: u64) -> Vec<u64> {
+    if texts.len() == 0 { return [] }
+    let widths = Vec.filled<u64>(to - from, 0)
+    for k in texts {
+        let src: view exec.Col = a.column(k)
+        let dict: view parquet.StrTable = a.words(k)
+        for i in from..to {
+            if src.has(i) { widths[i - from] += 8 + dict.at(src.vals[i].to_u64()).len() }
+        }
+    }
+    widths
+}
+
+/// Rows `from..to` of column `k` by themselves, with just the strings that they name.
+priv fn own_column(a: Answer, k: u64, from: u64, to: u64) -> (exec.Col, parquet.StrTable) fails { Error } {
+    let words = parquet.StrTable.new()
+    let src: view exec.Col = a.column(k)
+    if src.high.len() != 0 && !(a.types[k] is .Decimal { precision: 38, .. }) { fail said("wide distributed exchange column c$k") }
+    let dst = exec.Col.new(a.types[k], 0)
+    if dst.typ == .Text {
+        let dict: view parquet.StrTable = a.words(k)
+        let local = parquet.StrTable.new()
+        dst.dict = 0
+        for i in from..to {
+            if !src.has(i) { dst.add_one(.None); continue }
+            let value: [u8] = dict.at(src.vals[i].to_u64())
+            let id = local.intern_hashed(value, std.hash.xxh64(value, 1))
+            dst.add_one(.Some(id.to_i64()))
+        }
+        words = move local
+    } else if !src.nulls || from == 0 {
+        dst.append(src.vals[from..to], src.nulls, src.valid, to - from)
+        if src.high.len() > 0 { dst.append_high(src.high[from..to], to - from) }
+    } else {
+        for i in from..to { dst.add_one(if src.has(i) { .Some(src.vals[i]) } else { .None }) }
+        if src.high.len() > 0 { dst.append_high(src.high[from..to], to - from) }
+    }
+    if dst.typ is .Decimal { precision, .. } && precision <= 18 && exceeds(dst, precision) { fail said("distributed exchange decimal overflow in c$k") }
+    (move dst, move words)
+}
+
+/// Use the logical types from the SELECT, since a widening cast can share the input's storage.
+/// Dictionary IDs are local to a piece. Copy just the strings named by this batch.
+priv fn write_exchange_batch(a: Answer, mut spill: ExchangeSpill, from: u64, to: u64, relay: Option<RelayCheck>, mut remaining: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let cols: Vec<exec.Col> = []
+    let words: Vec<parquet.StrTable> = []
+    let bytes: u64 = 0
+    let width = if relay is .Some(_) { a.ids.len() } else { spill.pending.cols.len() }
+    for k in 0..width {
+        let (dst, own) = own_column(a, k, from, to)?
+        if dst.typ == .Text {
+            dst.dict = words.len()
+            words.push(move own)
+        }
+        bytes += dst.bytes()
+        cols.push(move dst)
+    }
+    let batch = exec.Rows.of(to - from, move cols)
+    if relay is .Some(r) {
+        check_relay(r, batch, words, mut remaining)?
+        batch.cols.truncate(r.visible)
+    }
+    spill_exchange(mut spill, batch, words) catch { e => fail located("", e) }
+    bytes
+}
+
+/// The receipt always includes every owner, even those with no files.
+priv fn exchange_receipt(rows: Vec<Vec<i64>>) -> Answer requires rows.len() > 0 {
+    let ids: Vec<u64> = [k for k in 0..rows[0].len()]
+    let cols: Vec<exec.Col> = [exec.Col { typ: .Int, vals: [r[k] for r in rows] } for k in ids]
+    let n = rows.len()
+    let s = Statement { plan: .One, output: [], names: [], columns: [], shared: [], params: [] }
+    let r = new_runner(s, [], [], exec.Context.new(1), scan.ScanOptions { workers: 1 })
+    let table = r.ctx.add(exec.Rows.of(n, move cols), ids)
+    Answer {
+        names: ["c$k" for k in ids], types: [.Int for _ in ids], said: ["BIGINT" for _ in ids],
+        runner: move r, table: table, ids: move ids,
+    }
+}

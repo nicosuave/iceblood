@@ -1,0 +1,148 @@
+namespace engine
+
+/// Pick keys by the exchange hash, independent of hash constants.
+priv fn skew_test_keys(workers: u64, count: u64 = 2) -> Vec<i64> {
+    let rows = exec.Rows.of(256, [exec.Col { typ: .Int, vals: [i.to_i64() for i in 0..256u64] }])
+    let buckets = exchange_buckets(workers)
+    let owners: Vec<u64> = []
+    let keys: Vec<i64> = []
+    for i in 0..rows.n {
+        let owner = exchange_owner(rows, i, [0], buckets)
+        if owners.contains(owner) { continue }
+        owners.push(owner)
+        keys.push(i.to_i64())
+        if keys.len() == count { break }
+    }
+    move keys
+}
+
+test "two equally hot destinations split together and preserve each probe decision" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let keys = skew_test_keys(4)
+        assert keys.len() == 2
+        std.sys.Fs.make_dir_all("$dir/probe")?
+        std.sys.Fs.make_dir_all("$dir/build")?
+        let made: Vec<ExchangeReply> = [skew_fixture("$dir/probe", true, false, keys)?, skew_fixture("$dir/build", false, false, keys)?]
+        let producers: Vec<ExchangeTask> = [ExchangeTask { sql: "", worker: 0, input: .Some(i), max_rows: made[i].rows, types: [.Int, .Int] } for i in 0..made.len()]
+        let routes = destinations(producers, made, 4, 2, exchange_buckets(4))?
+        let .Some(build) = made[1].spill else { assert false; return }
+        let charge = build.bytes + 66 * made[1].rows
+        for kind in [JoinType.Inner, JoinType.Left, JoinType.Semi, JoinType.Anti] {
+            let .Some(plan) = skew_test_plan(kind) else { assert false; return }
+            let hot = skew_candidates(plan, routes)
+            assert hot.len() == 2
+            let tasks = owner_tasks(plan, routes)?
+            let trace: Vec<str> = []
+            split_skew(plan, routes, producers, made, 4_000_000, mut tasks, mut trace)?
+            assert tasks.len() == 4 && !has_twice([t.worker for t in tasks])
+            assert trace[trace.len() - 1].contains("2 owners") && trace[trace.len() - 1].contains("$charge charged of 4000000")
+            let inputs = exec.Rows.of(2, [exec.Col { typ: .Int, vals: keys.clone() }])
+            for i in 0..keys.len() {
+                let owner = exchange_owner(inputs, i, [0], exchange_buckets(4))
+                let jobs = [t.sql.clone() for t in tasks if t.logical_owner == .Some(owner)]
+                assert jobs.len() == 2
+                let sql = std.text.join(jobs, " union all ")
+                let sums = if kind is .Semi | .Anti { "" } else { ", count(c1), sum(c1)" }
+                let key = "c${plan.check_keys[0]}"
+                let got = told_in(dir, "select $key, c0, count(*)$sums from ($sql) u group by $key, c0 order by c0")?
+                let k = keys[i]
+                if kind == .Inner { assert got == ["$k|1|24|24|0", "$k|2|48|48|24"] }
+                if kind == .Left { assert got == ["$k|0|65530|0|NULL", "$k|1|24|24|0", "$k|2|48|48|24"] }
+                if kind == .Semi { assert got == ["$k|1|3", "$k|2|3"] }
+                if kind == .Anti { assert got == ["$k|0|65530"] }
+            }
+        }
+    }
+}
+
+test "two projected inner grids share a single replication budget across physical keys" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let keys = skew_test_keys(8)
+        assert keys.len() == 2
+        let w = WorkerPool { urls: ["a", "b", "c", "d", "e", "f", "g", "h"], token: "", worker_writes: true, skew: true }
+        let run = RemoteRun {}
+        let .Some(plan) = skew_test_plan(.Inner) else { assert false; return }
+        let routes: Vec<Vec<Destination>> = [[] for _ in 0..8u64]
+        let charge: u64 = 0
+        for i in 0..2u64 {
+            std.sys.Fs.make_dir_all("$root/$i")?
+            let reply = skew_fixture("$root/$i", i == 0, true, keys, 8)?
+            let .Some(s) = reply.spill else { assert false; return }
+            let per_row: u64 = if i == 0 { 27 } else { 75 }
+            charge += s.bytes + reply.rows * per_row
+            let table = ExchangeTable {
+                ids: [10, 11, 12], types: [.Int, .Int, .Int], keys: s.keys.clone(), rows: reply.rows, bytes: s.bytes,
+                parts: [Destination { rows: s.rows[d], files: s.paths[d].clone() } for d in 0..8u64],
+            }
+            plan.inputs[i].prior = .Some(i)
+            plan.inputs[i].producers.clear()
+            plan.inputs[i].positions = if i == 0 { [2, 1] } else { [1, 2] }
+            check_remote_read(table, plan.inputs[i], 8)?
+            remote_destinations(mut routes, table.clone(), 8)?
+            run.tables.push(move table)
+        }
+        let trace: Vec<str> = []
+        let partial = remote_terminal_owners(w, run, plan, routes, charge - 1, mut trace)?
+        assert partial.len() == 6
+        let grids = [i for i in 0..trace.len() if trace[i].contains("2 x 2 tiles")]
+        assert grids.len() == 1
+        trace.clear()
+        let tasks = remote_terminal_owners(w, run, plan, routes, charge, mut trace)?
+        assert tasks.len() == 8 && !has_twice([t.worker for t in tasks])
+        assert trace.len() == 3 && trace[2].contains("$charge charged of $charge")
+        for i in 0..2u64 { assert trace[i].contains("2 x 2 tiles, 1048576 observed pairs") }
+        let sql = std.text.join([t.sql.clone() for t in tasks], " union all ")
+        let got = told_in(root, "select c2, c0, count(*), sum(c1) from ($sql) u group by c2, c0 order by c2, c0")?
+        assert got == ["0|1|24|0", "0|2|48|24", "${keys[1]}|1|24|0", "${keys[1]}|2|48|24"]
+    }
+}
+
+test "a cold owner's resident build limits the second split without dropping its original task" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let keys = skew_test_keys(4, 3)
+        assert keys.len() == 3
+        let made: Vec<ExchangeReply> = []
+        for i in 0..2u64 {
+            std.sys.Fs.make_dir_all("$dir/hot$i")?
+            made.push(skew_fixture("$dir/hot$i", i == 0, false, [keys[0], keys[1]])?)
+        }
+        for i in 0..2u64 {
+            std.sys.Fs.make_dir_all("$dir/cold$i")?
+            let s = exchange_spill("$dir/cold$i", [0], 2, 4, 4_000_000)?
+            let n: u64 = if i == 0 { 1 } else { 4096 }
+            let k = exec.Col { typ: .Int, vals: Vec.filled<i64>(n, keys[2]) }
+            let v = exec.Col { typ: .Int, vals: Vec.filled<i64>(n, 0) }
+            spill_exchange(mut s, exec.Rows.of(n, [move k, move v]))?
+            finish_spill(mut s)?
+            made.push(ExchangeReply { rows: n, spill: .Some(move s) })
+        }
+        let producers: Vec<ExchangeTask> = [ExchangeTask { sql: "", worker: i / 2, input: .Some(i % 2), max_rows: made[i].rows, types: [.Int, .Int] } for i in 0..made.len()]
+        let routes = destinations(producers, made, 4, 2, exchange_buckets(4))?
+        let .Some(plan) = skew_test_plan(.Anti) else { assert false; return }
+        let .Some(hot) = made[1].spill else { assert false; return }
+        let .Some(cold) = made[3].spill else { assert false; return }
+        let tasks = owner_tasks(plan, routes)?
+        let trace: Vec<str> = []
+        // Two full replicas fit the stage. The busy helper lacks room for
+        // the encoded files of even one, and the idle helper is already used.
+        let room = cold.bytes + 66 * (made[3].rows + 16)
+        split_skew(plan, routes, producers, made, room, mut tasks, mut trace)?
+        assert tasks.len() == 3 && tasks.all(|t: ExchangeTask| -> bool { t.logical_owner is .None })
+        split_skew(plan, routes, producers, made, room + hot.bytes, mut tasks, mut trace)?
+        assert tasks.len() == 5
+        let kept = [t.worker for t in tasks if t.logical_owner is .None]
+        assert kept.len() == 1 && cold.rows[kept[0]] == made[3].rows
+        let sql = std.text.join([t.sql.clone() for t in tasks], " union all ")
+        let got = told_in(dir, "select c1, count(*) from ($sql) u group by c1 order by c1")?
+        assert got == ["0|65530", "${keys[1]}|65530", "${keys[2]}|1"]
+    }
+}

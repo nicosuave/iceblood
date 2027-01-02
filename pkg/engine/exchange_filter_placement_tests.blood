@@ -1,0 +1,141 @@
+namespace engine
+
+test "the completed filter prunes actual Parquet row groups and leaves a covered reader unchanged" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.empty()
+        defer lake.close()
+        let p = filter_fixture()
+        p.join = .Semi
+        p.inputs[0].producers.clear()
+        for n in [6144u64, 8] {
+            let path = "$d/$n.parquet"
+            told_in(d, "copy (select i as k from range($n) r(i) order by i) to '$path' (row_group_size 2048, field_ids {k: 9})")?
+            let meta = parquet.read_metadata_slice(std.sys.Fs.read(path)?)?
+            let kept = std.sync.Shared.new<parquet.FileMetaData>(move meta)
+            pool.keep_footer(path, kept)
+            std.sync.Shared.release<parquet.FileMetaData>(move kept)
+            let sql = "SELECT k AS c0 FROM '$path'"
+            let op = OperatorFragment { metadata: "/v.metadata.json", snapshot: 1, files: [path.clone()], rows: n,
+                inputs: [OperatorInput { field: 9, name: "k", kind: "BIGINT", id: .Some(1), one_of: [], filled: false }],
+                ranges: [], sets: [], code: [], outputs: [1], types: ["BIGINT"] }
+            op.binding = operator_binding(op, text_hash(sql))
+            p.inputs[0].producers.push(Producer { sql: move sql, max_rows: n, operators: .Some(move op) })
+        }
+        let tasks = producer_tasks(p, 1_048_576)
+        let .Some(choice) = choose_filter(p, tasks, pool) else { assert false; return }
+        let .Some(scan) = choice.probe else { assert false; return }
+        assert choice.build == 1 && scan.complete && scan.readers.len() == 2
+        let path = "$d/p0-0123456789abcdef0123456789abcdef"
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        let s = exchange_spill(path, [0], 1, 2, tasks[2].quota)?
+        s.domain = .Some(JoinDomain {})
+        spill_exchange(mut s, exec.Rows.of(2, [exec.Col { typ: .Int, vals: [0, 7] }]))?
+        finish_spill(mut s)?
+        let made: Vec<ExchangeReply> = [ExchangeReply { rows: 2, spill: .Some(move s) }]
+        let .Some(w) = WorkerPool.new(["https://a", "https://b"], "") else { assert false; return }
+        assert scoped_domain(w, d, p.inputs[choice.build], exchange_buckets(2), made)? is .Some(_)
+        let ranges = filter_ranges(made, choice.same)
+        let trace: Vec<str> = []
+        assert place_filter(mut tasks[0], choice, ranges, mut trace)
+        assert !place_filter(mut tasks[1], choice, ranges, mut trace)
+        assert tasks[1].sql == p.inputs[0].producers[1].sql
+        let a = execute(tasks[0].sql, [], mut lake, pool, Limits {})?
+        defer a.close()
+        assert a.rows() == 8
+        let stats = a.scans()
+        assert stats.len() == 1 && stats[0].1.groups_pruned == 2
+        assert told_in(d, "${tasks[1].sql} ORDER BY 1")? == ["0", "1", "2", "3", "4", "5", "6", "7"]
+    }
+}
+
+test "reader placement leaves unmatched and duplicate rows on the preserved side of outer and anti joins" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        for (kind, name) in [(JoinType.Left, "LEFT"), (.Anti, "ANTI"), (.Semi, "SEMI")] {
+            for same in [false, true] {
+                let p = filter_fixture()
+                p.join = kind
+                let cmp: str = if same { "IS NOT DISTINCT FROM" } else { "=" }
+                p.tail = "ON l.c0 $cmp r.c0"
+                let left = "SELECT * FROM (VALUES (NULL), (1), (1), (2)) AS x(c0)"
+                let right = "SELECT * FROM (VALUES (NULL), (1), (1), (3), (4)) AS y(c0)"
+                p.inputs[0].producers[0] = Producer { sql: left.clone(), max_rows: 4 }
+                p.inputs[1].producers[0] = Producer { sql: right.clone(), max_rows: 5 }
+                let tasks = producer_tasks(p, 8192)
+                let .Some(choice) = choose_filter(p, tasks, pool) else { assert false; return }
+                let probe = 1u64 - choice.build
+                assert probe == (if kind == .Semi { 0 } else { 1 }) && choice.same == same
+                let high: i64 = if kind == .Semi { 4 } else { 2 }
+                let ranges: Vec<JoinDomain> = [JoinDomain { low: 1, high: high, count: if kind == .Semi { 4 } else { 3 }, nulls: same }]
+                let trace: Vec<str> = []
+                assert place_filter(mut tasks[probe], choice, ranges, mut trace)
+                let before = owner_statement(p, "($left) AS l $name JOIN ($right) AS r ${p.tail} ORDER BY 1")?
+                let after = owner_statement(p, "(${tasks[0].sql}) AS l $name JOIN (${tasks[1].sql}) AS r ${p.tail} ORDER BY 1")?
+                let rows = told_in(tmp.path(), after)?
+                assert rows == told_in(tmp.path(), before)?
+                if kind == .Left { assert rows.len() == 6 && rows.contains("2") && rows.contains("NULL") }
+                if kind == .Anti { assert rows.contains("2") && rows.contains("NULL") == !same }
+                if kind == .Semi { assert rows.len() == (if same { 3 } else { 2 }) }
+            }
+        }
+    }
+}
+
+test "a missing builder, a full domain or insufficient grants cannot install a reader predicate" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let p = filter_fixture()
+        let tasks = producer_tasks(p, 1024)
+        assert choose_filter(p, tasks, pool, 1024) is .None
+        tasks[1].max_ipc = 256
+        assert choose_filter(p, tasks, pool, std.u64.MAX, true) is .None
+        tasks[1].quota = 0
+        assert choose_filter(p, tasks, pool) is .None
+        assert filter_terms([JoinDomain { count: 2, low: std.i64.MIN, high: std.i64.MAX }]) is .None
+        let original = tasks[0].sql.clone()
+        let choice = FilterChoice { build: 1, same: false, probe: filter_scan(p.inputs[0], pool) }
+        let trace: Vec<str> = []
+        tasks[0].input = .Some(1)
+        assert !place_filter(mut tasks[0], choice, [JoinDomain {}], mut trace)
+        tasks[0].input = .Some(0)
+        tasks[0].sql = "SELECT 42 AS c0"
+        assert !place_filter(mut tasks[0], choice, [JoinDomain {}], mut trace)
+        tasks[0].sql = original.clone()
+        tasks[0].quota = 0
+        assert !place_filter(mut tasks[0], choice, [JoinDomain {}], mut trace)
+        assert tasks[0].sql == original
+        assert filter_ranges([ExchangeReply {}], true).len() == 0
+        p.inputs[1].keys.push(0)
+        assert filter_comparison(p) is .None
+    }
+}
+
+test "disjoint signed writer ranges exclude gaps without losing NULL or either endpoint" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let ready: Vec<ExchangeReply> = []
+        for v in [std.i64.MAX, std.i64.MIN, std.i64.MIN + 1] {
+            let s = exchange_spill("test", [0], 1, 2, 4096)?
+            s.closed = true
+            s.null_key = v == std.i64.MAX
+            s.domain = .Some(JoinDomain { count: 1, low: v, high: v, nulls: s.null_key })
+            ready.push(ExchangeReply { rows: if s.null_key { 2 } else { 1 }, spill: .Some(move s) })
+        }
+        assert global_domain(ready, 3)?.count == 3
+        let ranges = filter_ranges(ready, true)
+        assert ranges.len() == 2
+        let .Some(term) = filter_terms(ranges) else { assert false; return }
+        let values = "(VALUES (NULL), (-9223372036854775807 - 1), (-9223372036854775807), (0), (9223372036854775807)) AS x(c0)"
+        assert told_in(tmp.path(), "SELECT count(*), count(c0) FROM $values WHERE $term")? == ["4|3"]
+    }
+}

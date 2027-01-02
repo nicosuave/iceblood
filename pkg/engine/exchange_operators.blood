@@ -1,0 +1,258 @@
+/// A join needs matching routes on both sides. A window needs a route that
+/// never splits any of its partitions. Both return rows under the original column IDs.
+namespace engine
+
+/// Look through the projections that name window keys without running any input.
+/// Keep the scan's residual predicates and pass aliases on to the producer.
+priv fn exchange_pipe(r: Runner, p: Plan) -> Option<Pipe> needs { std.tasks.Tasks } {
+    match p {
+        .Scan { table, ids, fields, filter, extra } => {
+            if table >= r.tables.len() || ids.len() != fields.len() { return .None }
+            let side = producer_schema(r, p)?
+            for (id, _) in extra {
+                if id >= r.columns.len() || side.ids.contains(id) { return .None }
+                side.ids.push(id)
+                side.types.push(r.columns[id].typ)
+            }
+            for e in filter { if e.draws() || !wire_expression(e, side) { return .None } }
+            if r.tables[table].upload is .Some(_) || r.tables[table].row_source is .Some(_) || r.tables[table].pending.len() > 0 { return .None }
+            // This is a placement probe. Ordinary lowering reports scan errors.
+            let .Ok(pipe) = try lower_scan(r, p, []) else { return .None }
+            .Some(move pipe)
+        }
+        .Filter { input, all } => {
+            let side = producer_schema(r, input)?
+            for e in all { if e.draws() || !wire_expression(e, side) { return .None } }
+            let out = exchange_pipe(r, input)?
+            with_filter(mut out, all)
+            .Some(move out)
+        }
+        .Project { input, items } => {
+            if !producer_projection(r, input, items) { return .None }
+            let out = exchange_pipe(r, input)?
+            let aliases: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if e.op != .Col || e.v.to_u64() != id]
+            if aliases.len() > 0 { out.steps.push(.Compute { items: move aliases }) }
+            .Some(move out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn exchange_side(r: Runner, p: Plan, keys: Vec<u64>, workers: u64, allow_single: bool = false) -> Option<ExchangeInput> needs { std.tasks.Tasks } {
+    let ids = p.outputs()
+    for id in keys { if !ids.contains(id) { return .None } }
+    let from = exchange_pipe(r, p)?
+    let .Scan(d) = from.source else { return .None }
+    let source = source_of(r, from)
+    let pipeline = exec.Pipeline { source: move source, steps: move from.steps, finish: .Collect { ids: move ids } }
+    exchange_input(r, pipeline, d.table, keys, workers, allow_single)
+}
+
+/// Any subset of mandatory equalities suffices. Preserve the correspondence of
+/// the key positions, even when SQL writes the right input first in some terms.
+priv fn exchange_pairs(all: Vec<exec.Ex>, left: Vec<u64>, right: Vec<u64>) -> Option<(Vec<u64>, Vec<u64>)> {
+    let (ls, rs): (Vec<u64>, Vec<u64>) = ([], [])
+    for e in all {
+        if !(e.op is .Eq | .Same) || e.args.len() != 2 { continue }
+        if e.args[0].typ != e.args[1].typ || !e.args.all(|a: exec.Ex| -> bool { a.op == .Col && exchange_value_type(a.typ) }) { continue }
+        let (a, b) = (e.args[0].v.to_u64(), e.args[1].v.to_u64())
+        let (l, r) = if left.contains(a) && right.contains(b) { (a, b) } else if left.contains(b) && right.contains(a) { (b, a) } else { continue }
+        if !ls.contains(l) && !rs.contains(r) { ls.push(l); rs.push(r) }
+    }
+    if ls.len() == 0 { return .None }
+    .Some((move ls, move rs))
+}
+
+/// A local join can compute expressions as soon as their inputs meet. If the
+/// join runs on owners, retain the input columns and evaluate those expressions
+/// over the joined rows. They are independent of the join predicates.
+priv fn exchange_region(r: Runner, reg: Region, ks: Vec<Keys>, workers: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    if reg.made.len() == 0 { return exchange_join(r, reg, ks, workers) }
+    let input = reg.clone()
+    input.made.clear()
+    let made: Vec<u64> = [id for (id, _) in reg.made]
+    input.ids = [id for id in reg.ids if !made.contains(id)]
+    for (_, e) in reg.made {
+        if e.touches(made) { return .None }
+        want_ids(mut input.ids, e.column_list())
+    }
+    exchange_join(r, input, ks, workers)
+}
+
+/// Evaluate every predicate again on the owner, including the routing equalities.
+/// Hash collisions and SQL nulls can put unrelated rows in the same bucket.
+priv fn exchange_join(r: Runner, reg: Region, ks: Vec<Keys>, workers: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    if ks.len() > 0 || reg.made.len() > 0 || reg.spelled.len() > 0 { return .None }
+    if r.started.any(|s: Steps| -> bool { s.w.name == reg.name() }) { return .None }
+    if reg.parts.len() > 2 { return exchange_multi(r, reg, workers) }
+    if reg.parts.len() == 2 && reg.hung.len() == 0 {
+        return exchange_pair(r, reg.parts[0], reg.parts[1], JoinInfo { kind: .Inner, on: reg.all.clone() }, reg.ids, workers)
+    }
+    if reg.parts.len() != 1 || reg.hung.len() != 1 { return .None }
+    exchange_pair(r, reg.parts[0], reg.hung[0].plan, reg.hung[0].join, reg.ids, workers, reg.all)
+}
+
+priv fn exchange_pair(r: Runner, a: Plan, b: Plan, join: JoinInfo, outputs: Vec<u64>, workers: u64, after: Vec<exec.Ex> = []) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    // A single uncorrelated NOT IN needs only two global facts about the completed build.
+    // With a second key or a residual, a build null need not affect every probe.
+    if join.null_aware && (join.kind != .Anti || join.on.len() != 1 || join.on[0].op != .Eq || after.len() > 0) { return .None }
+    if join.kind == .Mark || join.single || join.depend || join.nearest || join.positional || join.lone || join.latest is .Some(_) { return .None }
+    let (ls, rs) = exchange_pairs(join.on, a.outputs(), b.outputs())?
+    // One unsplittable input (e.g. a one-row dimension) still participates in the same partitioning.
+    let left = exchange_side(r, a, ls, workers, true)?
+    let right = exchange_side(r, b, rs, workers, true)?
+    bound_pair(join, outputs, ls, rs, move left, move right, after)
+}
+
+priv fn pair_condition(on: Vec<exec.Ex>, after: Vec<exec.Ex>, names: Map<u64, str>) -> Option<str> {
+    let terms: Vec<str> = []
+    for e in on { terms.push(partial_predicate(e, names)?) }
+    let tail: str = "ON ${std.text.join(terms, " AND ")}"
+    // Keep filters on null-extended rows outside the join condition.
+    if after.len() > 0 {
+        let filters: Vec<str> = []
+        for e in after { filters.push(partial_predicate(e, names)?) }
+        tail = "$tail WHERE ${std.text.join(filters, " AND ")}"
+    }
+    .Some(move tail)
+}
+
+priv fn bound_pair(join: JoinInfo, outputs: Vec<u64>, ls: Vec<u64>, rs: Vec<u64>, move left: ExchangeInput,
+    move right: ExchangeInput, after: Vec<exec.Ex>) -> Option<ExchangePlan>
+{
+    let names = exchange_names(left, "l")
+    for (id, name) in exchange_names(right, "r").entries() {
+        if names.contains(id) { return .None }
+        names.insert(id, name.clone())
+    }
+    // A producer count can absorb build-only terms before stage verification.
+    for e in join.on { if e.within(right.ids) && !wire_expression(e, right) { return .None } }
+    let tail = pair_condition(join.on, after, names)?
+    // A count of the pairs may read no columns. Keep the routing keys for validation.
+    let out = outputs.clone()
+    let check: Vec<u64> = []
+    for i in 0..ls.len() {
+        if join.kind == .Full { break }
+        let id: u64 = if join.kind == .Inner && out.contains(rs[i]) { rs[i] } else { ls[i] }
+        if !out.contains(id) { out.push(id) }
+        check.push(place_in(out, id)?)
+    }
+    if out.len() > 64 || has_twice(out) { return .None }
+    let (items, ids, types) = partial_items(out, [], names)?
+    preserve_types(mut types, out, left)
+    preserve_types(mut types, out, right)
+    if join.kind == .Full {
+        // For an unmatched row only one side has a value. These check columns never leave the exchange.
+        for i in 0..ls.len() {
+            check.push(items.len())
+            items.push("coalesce(${names.lookup(ls[i])?}, ${names.lookup(rs[i])?}) AS c${items.len()}")
+            types.push(left.types[i])
+        }
+    }
+    if items.len() > 64 { return .None }
+    let spec = receiver_pair(left, right, join, after, out)
+    .Some(ExchangePlan {
+        receiver: move spec, inputs: [move left, move right], items: move items, tail: move tail,
+        ids: move ids, types: move types, kind: "join", join: join.kind, null_aware: join.null_aware, check_keys: move check,
+    })
+}
+
+priv fn exchange_edge(e: exec.FrameEdge) -> Option<str> {
+    let n: i64 = match e {
+        .Start => { return .Some("UNBOUNDED PRECEDING") },
+        .End => { return .Some("UNBOUNDED FOLLOWING") },
+        .Peers | .Row(0) | .Group(0) | .Near { by: 0, months: 0 } => { return .Some("CURRENT ROW") },
+        .Row(x) | .Group(x) | .Near { by: x, months: 0 } => x,
+        _ => { return .None },
+    }
+    if n == std.i64.MIN { return .None }
+    if n < 0 { .Some("${0 - n} PRECEDING") } else { .Some("$n FOLLOWING") }
+}
+
+/// Only constant offsets on integer order keys reach here. A group and a range
+/// with only CURRENT ROW and unbounded edges agree on the entire peer set.
+priv fn exchange_frame(c: exec.WindowCall) -> Option<str> {
+    if c.order.len() == 0 {
+        if !spans_partition(c) { return .None }
+        return .Some("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")
+    }
+    let unit: str = if c.from is .Row(_) || c.to is .Row(_) || (c.from == .Start && c.to == .End) { "ROWS" }
+        else if c.from is .Group(_) || c.to is .Group(_) { "GROUPS" } else { "RANGE" }
+    .Some("$unit BETWEEN ${exchange_edge(c.from)?} AND ${exchange_edge(c.to)?}")
+}
+
+priv fn exchange_call(c: exec.WindowCall, names: Map<u64, str>) -> Option<(str, exec.Type)> {
+    if c.partition.len() == 0 || c.hole != .Nothing || c.skip || c.varies || c.distinct || c.once { return .None }
+    if c.keep.len() > 0 || c.rank.len() > 0 || c.fallback.len() > 0 || c.offsets.len() > 0 { return .None }
+    let by: Vec<str> = []
+    for id in c.partition { by.push(names.lookup(id)?) }
+    let order: Vec<str> = []
+    for k in c.order {
+        let direction: str = if k.descending { "DESC" } else { "ASC" }
+        let nulls: str = if k.nulls_first { "FIRST" } else { "LAST" }
+        order.push("${names.lookup(k.id)?} $direction NULLS $nulls")
+    }
+    let over: str = "PARTITION BY ${std.text.join(by, ", ")}"
+    if order.len() > 0 { over = "$over ORDER BY ${std.text.join(order, ", ")}" }
+    if c.kind is .Aggregate(k) {
+        let fun: str = match k { .Count => "count", .Sum => "sum", .Min => "min", .Max => "max", .Avg => "avg", _ => { return .None } }
+        let arg: str = if c.args.len() == 1 { names.lookup(c.args[0])? } else if k == .Count && c.args.len() == 0 { "*" } else { return .None }
+        let wire: exec.Type = if k == .Sum { .Whole(.I128) } else if k == .Avg { .Double } else { .Int }
+        return .Some(("$fun($arg) OVER ($over ${exchange_frame(c)?})", wire))
+    }
+    if order.len() == 0 { return .None }
+    if c.args.len() == 1 {
+        let arg: str = names.lookup(c.args[0])?
+        let fun: str = match c.kind {
+            .Lag => "lag($arg, ${c.n})", .Lead => "lead($arg, ${c.n})",
+            .FirstValue => "first_value($arg)", .LastValue => "last_value($arg)",
+            .NthValue => "nth_value($arg, ${c.n})", _ => { return .None },
+        }
+        return .Some(("$fun OVER ($over ${exchange_frame(c)?})", .Int))
+    }
+    if c.args.len() > 0 { return .None }
+    let fun: str = match c.kind {
+        .RowNumber => "row_number()", .Rank => "rank()", .DenseRank => "dense_rank()",
+        .PercentRank => "percent_rank()", .CumeDist => "cume_dist()", .Ntile => "ntile(${c.n})",
+        _ => { return .None },
+    }
+    .Some(("$fun OVER ($over)", if c.kind is .PercentRank | .CumeDist { .Double } else { .Int }))
+}
+
+priv fn exchange_window(r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.WindowCall>, most: Option<u64>, workers: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    if ks.len() > 0 || calls.len() == 0 { return .None }
+    // A rank bound is a hint. Return the entire window and leave its filter above it.
+    if most is .Some(_) && !calls.any(|c: exec.WindowCall| -> bool { c.kind is .RowNumber | .Rank }) { return .None }
+    let keys = partitioned_by(calls)
+    if keys.len() == 0 { return .None }
+    let read = input.outputs()
+    let side = exchange_side(r, input, keys, workers)?
+    exchange_window_owner(move side, read, calls, keys)
+}
+
+priv fn exchange_window_owner(move side: ExchangeInput, read: Vec<u64>, calls: Vec<exec.WindowCall>, keys: Vec<u64>) -> Option<ExchangePlan> {
+    if read.len() + calls.len() > 64 { return .None }
+    let check: Vec<u64> = []
+    for id in keys { check.push(place_in(read, id)?) }
+    let names = exchange_names(side, "l")
+    let (items, ids, types) = partial_items(read, [], names)?
+    preserve_types(mut types, read, side)
+    for c in calls {
+        let (expr, wire) = exchange_call(c, names)?
+        if c.from is .Near { .. } || c.to is .Near { .. } {
+            if c.order.len() != 1 || side.types[place_in(side.ids, c.order[0].id)?] != .Int { return .None }
+        }
+        if c.args.len() == 1 {
+            let arg = side.types[place_in(side.ids, c.args[0])?]
+            wire = if c.kind is .Aggregate(k) { exchange_aggregate_type(k, arg)? } else { arg }
+        }
+        items.push("$expr AS c${items.len()}")
+        ids.push(c.id)
+        types.push(wire)
+    }
+    if has_twice(ids) { return .None }
+    .Some(ExchangePlan {
+        inputs: [move side], items: move items, tail: "", ids: move ids, types: move types,
+        kind: "window", check_keys: move check,
+    })
+}

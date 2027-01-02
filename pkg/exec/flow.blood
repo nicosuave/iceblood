@@ -23,15 +23,19 @@ priv const LEAST_RATE: u64 = 16_000_000
 /// How often whoever waits looks around, should nobody wake it.
 priv const LOOK_MS: i64 = 50
 
+/// How many empty places a queue without a file may have at its front before they are removed.
+priv const TAKEN_KEPT: u64 = 64
+
 /// An encoded batch.
 pub struct Message {
     pub head: std.bytes.Bytes,
     pub body: arrow.BatchBody,
+    pub native: Option<NativeBatch> = .None,
 }
 
 pub fn Message.new() -> Message { Message { head: std.bytes.Bytes.new(), body: arrow.BatchBody.new(.None) } }
 
-pub fn Message.bytes(m: Message) -> u64 { m.head.len() + m.body.bytes().len() }
+pub fn Message.bytes(m: Message) -> u64 { if m.native is .Some(b) { b.bytes } else { m.head.len() + m.body.bytes().len() } }
 
 /// Where a batch is that waits for its reader.
 priv enum Parked {
@@ -84,7 +88,7 @@ priv struct FlowState {
     priv stuck: Option<(u64, u64)> = .None,
     /// Uncompressed Arrow buffer bytes produced across all streams.
     priv produced: u64 = 0,
-    /// Whether [[Flow.max_bytes]] was exceeded.
+    /// Whether the result or an encoded batch exceeded its byte limit.
     priv too_large: bool = false,
     /// Batches to encode in, so that each doesn't take new pages.
     priv spare: Vec<Message> = [],
@@ -97,6 +101,9 @@ pub struct Flow {
     priv max_bytes: u64,
     /// Maximum encoded byte size of a single record batch message, or 0 for none.
     priv max_batch_bytes: u64 = 0,
+    /// Rows are cut into batches of at most this many bytes, except for a single row that has more. 0 for no such wish.
+    priv batch_aim: u64 = 0,
+    priv native: bool = false,
     /// The file for batches that wait, or empty if there can't be one.
     priv path: str,
     priv compression: arrow.IpcCompression,
@@ -121,9 +128,9 @@ pub enum Got {
 pub fn Flow.is_upload(f: Flow) -> bool { f.max_batch_bytes > 0 }
 
 /// For `lanes` readers, with at most `room` bytes of batches in memory, or one larger batch.
-pub fn Flow.new(lanes: u64, room: u64, path: str, compression: arrow.IpcCompression, max_bytes: u64 = 0, max_batch_bytes: u64 = 0) -> Flow requires lanes > 0 {
+pub fn Flow.new(lanes: u64, room: u64, path: str, compression: arrow.IpcCompression, max_bytes: u64 = 0, max_batch_bytes: u64 = 0, batch_aim: u64 = 0) -> Flow requires lanes > 0 {
     Flow {
-        now: std.sync.Mutex.new<FlowState>(FlowState { lanes: [Queue {} for _ in 0..lanes] }), room: room, max_bytes: max_bytes, max_batch_bytes: max_batch_bytes, path: path.clone(), compression: compression, freed: std.sync.Semaphore.new(0),
+        now: std.sync.Mutex.new<FlowState>(FlowState { lanes: [Queue {} for _ in 0..lanes] }), room: room, max_bytes: max_bytes, max_batch_bytes: max_batch_bytes, batch_aim: batch_aim, path: path.clone(), compression: compression, freed: std.sync.Semaphore.new(0),
         wakes: [std.sync.Semaphore.new(0) for _ in 0..lanes], begun: std.sync.Semaphore.new(0), shut: std.sync.Atomic.new(false),
     }
 }
@@ -131,6 +138,8 @@ pub fn Flow.new(lanes: u64, room: u64, path: str, compression: arrow.IpcCompress
 pub fn Flow.lanes(f: Flow) -> u64 { f.wakes.len() }
 
 pub fn Flow.max_bytes(f: Flow) -> u64 { f.max_bytes }
+
+pub fn Flow.batch_aim(f: Flow) -> u64 { f.batch_aim }
 
 pub fn Flow.is_too_large(f: Flow) -> bool { f.now.with(|mut c: FlowState| -> bool { c.too_large }) }
 
@@ -157,6 +166,7 @@ pub fn Flow.rows(f: Flow) -> u64 { f.now.with(|mut c: FlowState| -> u64 { c.rows
 /// Waits for the first batch that readers may have, or for the end. Says whether there is one.
 pub fn Flow.wait_first(f: Flow) -> bool {
     loop {
+        if f.is_shut() { return false }
         if f.now.with(|mut c: FlowState| -> Option<bool> { if c.open && c.batches > 0 { .Some(true) } else if c.phase != .Running { .Some(false) } else { .None } }) is .Some(any) { return any }
         let _ = f.begun.acquire_timeout(1, std.time.millis(LOOK_MS))
     }
@@ -221,12 +231,14 @@ pub fn Flow.blank(f: Flow) -> Message {
 
 /// Gives a batch's memory back.
 pub fn Flow.give_back(f: Flow, move m: Message) {
+    if m.native is .Some(_) { return }
     let one: Vec<Message> = [move m]
     f.now.with(|mut c: FlowState| -> () { if c.spare.len() < 4 { while one.try_pop() is .Some(x) { c.spare.push(move x) } } })
 }
 
-/// Hands over a batch of `rows` rows, once there is room for it. Returns false if nobody wants it.
+/// Hands over a batch of `rows` rows once there is room. An upload part must fit even on an empty lane.
 pub fn Flow.put(f: Flow, move m: Message, rows: u64) -> bool {
+    if f.native != (m.native is .Some(_)) { return false }
     let bytes: u64 = m.bytes()
     let raw: u64 = m.body.uncompressed_bytes()
     let one: Vec<Message> = [move m]
@@ -236,14 +248,16 @@ pub fn Flow.put(f: Flow, move m: Message, rows: u64) -> bool {
         let over: bool = false
         let opened: bool = false
         let lane: Option<u64> = f.now.with(|mut c: FlowState| -> Option<u64> {
-            if !c.void && f.max_bytes > 0 && std.u64.saturating_add(c.produced, raw) > f.max_bytes {
+            let too_big = (f.max_batch_bytes > 0 && bytes > f.max_batch_bytes) ||
+                (f.max_bytes > 0 && std.u64.saturating_add(c.produced, raw) > f.max_bytes)
+            if !c.void && too_big {
                 if waits { c.done_waiting(now) }
                 c.too_large = true
                 over = true
                 opened = c.open
                 return .None
             }
-            if !c.void && c.held > 0 && c.held + bytes > f.room {
+            if !c.void && c.held > 0 && bytes > std.u64.saturating_sub(f.room, c.held) {
                 if !waits {
                     if c.waiting == 0 { c.since = now }
                     c.waiting += 1
@@ -284,6 +298,15 @@ priv fn FlowState.done_waiting(mut c: FlowState, now: u64) {
     if c.waiting == 0 { c.waited += std.u64.saturating_sub(now, c.since) }
 }
 
+/// Removes the empty places at the front once they are half of all, so that each batch is moved at most once on average.
+priv fn Queue.drop_taken(mut q: Queue) {
+    if q.taken < q.queue.len() && (q.taken < TAKEN_KEPT || q.taken * 2 < q.queue.len()) { return }
+    let left: Vec<Parked> = []
+    for i in q.taken..q.queue.len() { left.push(std.mem.replace<Parked>(mut q.queue[i], .Leaving)) }
+    q.queue = move left
+    q.taken = 0
+}
+
 /// The next batch of lane `k`. Waits for one, but not for long, and returns nothing then.
 pub fn Flow.take(f: Flow, k: u64) -> Option<Got> requires k < f.wakes.len() {
     if f.shut.load(.Acquire) { return .Some(.Broken) }
@@ -297,6 +320,9 @@ pub fn Flow.take(f: Flow, k: u64) -> Option<Got> requires k < f.wakes.len() {
         c.read = true
         match std.mem.replace<Parked>(mut c.lanes[k].queue[at], .Leaving) {
             .Here(m) => {
+                // The native queue has one reader and no file mover. Retire its
+                // consumed slots too, so metadata cannot grow with the scan.
+                if f.native { c.lanes[k].drop_taken() }
                 c.held -= m.bytes()
                 c.sent += m.bytes()
                 .Some(.Batch(move m))
@@ -479,6 +505,11 @@ pub fn Flow.send(f: Flow, r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>
             continue
         }
         if made is .Err(e) { return .Err(wrong("a batch of rows can't be sent: $e")) }
+        if f.batch_aim > 0 && m.body.uncompressed_bytes() > f.batch_aim && end - at > 1 {
+            f.give_back(move m)
+            most = (end - at) / 2
+            continue
+        }
         if f.max_batch_bytes > 0 && m.bytes() > f.max_batch_bytes {
             let sent_rows: u64 = end - at
             if sent_rows > 1 {

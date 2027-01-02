@@ -73,6 +73,20 @@ priv fn plan_sql_with_ctes_opaque(
     .Ok((move sql, move opaque))
 }
 
+/// The scan that delivers column `key` reads only the rows that `rows` names, with `{}` for the scan's alias, or for its column
+/// `column`.
+priv struct SplitScan {
+    priv key: u64,
+    priv rows: str,
+    priv column: Option<u64> = .None,
+    /// Runs that hold the scan's rows already, filtered, with its columns from c1 on. They are read instead, for the alias `{}`.
+    priv moved: Option<str> = .None,
+    /// The first key of the grouping over that scan whose groups they hold, if not the scan's rows.
+    priv grouped: Option<u64> = .None,
+    /// Where the scan's columns are in those runs, if they hold more than that. The first is c1.
+    priv places: Vec<u64> = [],
+}
+
 priv struct SqlWriter {
     priv columns: view Vec<ColumnInfo>,
     priv tables: view Vec<TableInfo>,
@@ -86,6 +100,12 @@ priv struct SqlWriter {
     priv next_q: u64 = 0,
     priv in_agg: bool = false,
     priv why: str = "",
+    /// For workers: what part of its table each of these scans reads.
+    priv splits: Vec<SplitScan> = [],
+    /// Whether `names` has metadata files.
+    priv files: bool = false,
+    /// The first place of each row's file, for workers, by table, with `{}` for the scan's alias.
+    priv places: Vec<(u64, str)> = [],
 }
 
 priv fn next_alias(mut w: SqlWriter) -> str {
@@ -100,7 +120,8 @@ priv fn refuse(mut w: SqlWriter, msg: str) -> Option<str> {
 }
 
 priv fn check_len(mut w: SqlWriter, move s: str) -> Option<str> {
-    if s.len() > MAX_SQL_LEN { return refuse(mut w, "sql exceeds 1 MB limit") }
+    // A statement for a worker lists the files that it reads.
+    if s.len() > (if w.files { WORKER_STATEMENT } else { MAX_SQL_LEN }) { return refuse(mut w, "the statement is too long") }
     .Some(move s)
 }
 
@@ -295,6 +316,7 @@ priv fn is_remote_opaque(t: exec.Type) -> bool {
 
 /// Resolves the SQL expression reading field `field_idx` of `table` on alias `alias` with exact kept type `target`.
 priv fn scan_field_sql(mut w: SqlWriter, table: u64, field_idx: u64, alias: str, target: exec.Type, col_id: u64) -> Option<str> {
+    if field_idx == PLACE { for (t, first) in w.places { if t == table { return .Some("${with_alias(first, alias)} + $alias.file_row_number") } } }
     if field_idx == PLACE || field_idx >= w.tables[table].table.fields.len() {
         return refuse(mut w, "virtual or invalid scan field")
     }
@@ -415,6 +437,25 @@ priv fn find_part_path(parts: Vec<tabular.Part>, i: u64, want_id: i32, want_name
     false
 }
 
+/// The runs that hold what a scan, or a grouping with `grouped`, gives as `ids`.
+priv fn moved_source(w: SqlWriter, ids: Vec<u64>, grouped: bool) -> Option<(str, Vec<u64>)> {
+    for s in w.splits {
+        let key: u64 = if s.grouped is .Some(k) { k } else { s.key }
+        if s.grouped.is_some() == grouped && s.moved is .Some(text) && ids.contains(key) { return .Some((text.clone(), s.places.clone())) }
+    }
+    .None
+}
+
+priv fn emit_moved(mut w: SqlWriter, ids: Vec<u64>, source: str, places: Vec<u64>, alias: str, top: bool) -> Option<str> {
+    let cols: Map<u64, str> = Map.new()
+    for i in 0..ids.len() {
+        if !check_col_info(mut w, ids[i], true) { return .None }
+        cols.insert(ids[i], "$alias.c${if places.len() > 0 { places[i] } else { i }}")
+    }
+    let sel: str = select_list(mut w, ids, cols, top)?
+    .Some("SELECT $sel FROM ${with_alias(source, alias)}")
+}
+
 priv fn emit_scan(mut w: SqlWriter, table: u64, ids: Vec<u64>, fields: Vec<u64>, filter: Vec<exec.Ex>, extra: Vec<(u64, u64)>, depth: u64, top: bool) -> Option<str> {
     if table >= w.names.len() || table >= w.tables.len() { return refuse(mut w, "table index out of bounds") }
     let .Some(remote_path) = w.names[table] else { return refuse(mut w, "table not on remote server") }
@@ -426,12 +467,14 @@ priv fn emit_scan(mut w: SqlWriter, table: u64, ids: Vec<u64>, fields: Vec<u64>,
     if ids.len() != fields.len() { return refuse(mut w, "scan ids/fields mismatch") }
     let quoted_parts: Vec<str> = []
     for part in remote_path {
+        if w.files { quoted_parts.push(quoted_text(part)); continue }
         let .Some(q) = quote_ident(part) else { return refuse(mut w, "unquotable table path") }
         quoted_parts.push(move q)
     }
     let table_sql: str = std.text.join(quoted_parts, ".")
     let alias: str = next_alias(mut w)
     let scan_cols: Map<u64, str> = Map.new()
+    if moved_source(w, ids, false) is .Some((source, places)) { return emit_moved(mut w, ids, source, places, alias, top) }
     for i in 0..ids.len() {
         let kt: exec.Type = w.columns[ids[i]].typ
         let expr: str = scan_field_sql(mut w, table, fields[i], alias, kt, ids[i])?
@@ -445,12 +488,52 @@ priv fn emit_scan(mut w: SqlWriter, table: u64, ids: Vec<u64>, fields: Vec<u64>,
         scan_cols.insert(id, move expr)
     }
     let sel: str = select_list(mut w, ids, scan_cols, top)?
-    let where_sql: str = if filter.len() > 0 {
-        let preds: Vec<str> = []
-        for f in filter { preds.push(emit_ex(mut w, f, scan_cols, depth + 1)?) }
+    let preds: Vec<str> = []
+    for s in w.splits {
+        if !ids.contains(s.key) && !extra.any(|x: (u64, u64)| -> bool { x.0 == s.key }) { continue }
+        let name: str = if s.column is .Some(c) { scan_cols.lookup(c)? } else { alias.clone() }
+        preds.push(with_alias(s.rows, name))
+    }
+    let where_sql: str = if filter.len() > 0 || preds.len() > 0 {
+        for f in filter {
+            if w.files && long_list(f, scan_cols) is .Some(text) { preds.push(text.clone()); continue }
+            preds.push(emit_ex(mut w, f, scan_cols, depth + 1)?)
+        }
         " WHERE ${std.text.join(preds, " AND ")}"
     } else { "" }
     .Some("SELECT $sel FROM $table_sql AS $alias$where_sql")
+}
+
+/// `text` with `name` for each `{}` outside quotes: names of files and other texts in it may have braces of their own.
+priv fn with_alias(text: str, name: str) -> str {
+    let out: str = ""
+    let parts: Vec<str> = text.split("'")
+    // A doubled quote within a text ends one and begins the next, so what is quoted stays at odd places.
+    for i in 0..parts.len() {
+        if i > 0 { out.push("'") }
+        if i % 2 == 0 { out.push(parts[i].replace("{}", name)) } else { out.push(parts[i]) }
+    }
+    move out
+}
+
+/// A longer list of numbers goes to workers as one text. As literals, each would be parsed, bound and planned, at 3 microseconds.
+priv const LONG_LIST: u64 = 100
+
+/// The condition `f` of a scan, if it is a long list of whole numbers for a column.
+priv fn long_list(f: exec.Ex, cols: Map<u64, str>) -> Option<str> {
+    if f.op != .In || f.args.len() <= LONG_LIST + 1 || f.args[0].op != .Col || f.args[0].typ != .Int { return .None }
+    let values: Vec<i64> = []
+    for a in f.args[1..] {
+        if a.op != .Const || a.typ != .Int || a.s.len() > 0 { return .None }
+        values.push(a.v)
+    }
+    .Some("${cols.lookup(f.args[0].v.to_u64())?} ${among_values(values)}")
+}
+
+/// A test for being one of `values`, to go after what is tested.
+priv fn among_values(values: Vec<i64>) -> str {
+    if values.len() <= LONG_LIST { return "IN (${std.text.join(["CAST($v AS BIGINT)" for v in values], ", ")})" }
+    "IN (SELECT CAST(u.x AS BIGINT) FROM (SELECT unnest(string_split('${std.text.join(["$v" for v in values], ",")}', ',')) AS x) AS u)"
 }
 
 // ---- Filter & Project ----
@@ -759,6 +842,12 @@ priv fn needed_from_hung(reg: Region, hi: u64, post_all: Vec<exec.Ex>) -> Vec<u6
 // ---- Aggregate ----
 
 priv fn emit_aggregate(mut w: SqlWriter, input: Plan, agg: AggInfo, depth: u64, top: bool) -> Option<str> {
+    if agg.keys.len() > 0 && moved_source(w, [agg.keys[0].0], true) is .Some((source, places)) {
+        let ids: Vec<u64> = [id for (id, _) in agg.keys]
+        for a in agg.aggs { ids.push(a.id) }
+        let alias: str = next_alias(mut w)
+        return emit_moved(mut w, ids, source, places, alias, top)
+    }
     let saved_in_agg: bool = w.in_agg
     w.in_agg = true
     let wrapped: Option<(str, Map<u64, str>, Vec<u64>)> = wrap_input(mut w, input, depth)

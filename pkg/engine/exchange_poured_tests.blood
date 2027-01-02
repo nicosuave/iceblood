@@ -1,0 +1,130 @@
+namespace engine
+
+/// The rows of each owner below `dir`, as a count, sums and the texts' lengths.
+priv fn poured_rows(dir: str, owners: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let out: Vec<str> = []
+    for d in 0..owners {
+        let files = quoted_text("$dir/$d-*.parquet")
+        out.append_move(told_in(dir, "SELECT count(*), count(c0), sum(c0), sum(c1), count(c2), sum(length(c2)), count(DISTINCT c2), min(c2), max(c2), sum(hash(c0, c1, c2) % 1000003) FROM read_parquet($files)")?)
+    }
+    move out
+}
+
+test "rows that are divided while a scan runs go to the same workers as those of a whole answer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake = Lake.folder("$root/lake")
+        defer lake.close()
+        let _ = run_text(mut lake, pool, "CREATE TABLE t AS SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE i * 37 % 200003 END AS k, i AS v, CASE WHEN i % 5 = 0 THEN NULL ELSE concat('word ', i % 1000) END AS s FROM range(300000) r(i)")?
+        let id = "0123456789abcdef0123456789abcdef"
+        let limits = Limits { scan: scan.ScanOptions { workers: 2 } }
+        let p = PartitionRequest {
+            query: id.clone(), index: 0, owners: 3, quota: 100_000_000, max_rows: 300_000, keys: [0], types: ["BIGINT", "BIGINT", "VARCHAR"],
+            bounds: [], prefix: [], descending: false, nulls_first: false, statement: "SELECT k AS c0, v AS c1, s AS c2 FROM t",
+        }
+        // By hashes, by ranges, and a statement that leaves too few rows for a batch.
+        for way in 0..3 {
+            p.route = if way == 1 { .Some(ExchangeRoute { at: 0, starts: [50_000, 120_000] }) } else { .None }
+            if way == 2 { p.statement = "${p.statement} WHERE v < 10" }
+            let seen: Vec<Vec<str>> = []
+            for whole in [false, true] {
+                p.index = way * 2 + if whole { 1 } else { 0 }
+                // An answer that is to be kept is never divided while it is made.
+                p.keep = whole
+                assert can_pour(p, pool) == !whole
+                let dir: str = "$root/iceblood-exchange-$id/p${p.index}-$id"
+                std.sys.Fs.make_dir_all(dir)?
+                let a = execute_partition(root, id, "$EXCHANGE_MARKER${std.json.encode(p)}", mut lake, pool, limits)?
+                assert a.rows() == 3
+                // A key was null, whichever worker got it.
+                assert a.show(0, 4) == "1"
+                let counts: Vec<str> = [a.show(d, 1) for d in 0..3]
+                a.close()
+                if way < 2 { seen.push(poured_rows("$dir/runs", 3)?) } else { seen.push(move counts) }
+            }
+            assert seen[0] == seen[1]
+            if way == 1 {
+                let wanted = told_in("$root/lake", "SELECT count(*), count(k), sum(k) FROM t GROUP BY CASE WHEN k < 50000 THEN 0 WHEN k < 120000 THEN 1 ELSE 2 END ORDER BY min(CASE WHEN k < 50000 THEN 0 WHEN k < 120000 THEN 1 ELSE 2 END)")?
+                for d in 0..3 { assert seen[0][d].starts_with("${wanted[d]}|") }
+            }
+        }
+    }
+}
+
+test "what needs all rows of an answer, or their order, isn't divided while it is made" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let p = PartitionRequest {
+            query: "", index: 0, owners: 2, quota: 1024, max_rows: 50, keys: [0], types: ["BIGINT", "VARCHAR"],
+            bounds: [], prefix: [], descending: false, nulls_first: false, statement: "SELECT 1 AS c0, 'foo' AS c1",
+        }
+        assert can_pour(p, pool)
+        for i in 0..6 {
+            let other = p.clone()
+            match i {
+                0 => { other.keep = true }
+                1 => { other.partial_groups = true }
+                2 => { other.collect_domain = true }
+                3 => { other.bounds = [7] }
+                4 => { other.retain = .Some(RETAIN_VERSION) }
+                _ => { other.types[0] = "DECIMAL(38,2)" }
+            }
+            assert !can_pour(other, pool)
+        }
+    }
+}
+
+test "rows wait by what they take, for all owners together, and one owner's long texts aren't spread over the others" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let owners: u64 = 16
+        let p = PartitionRequest {
+            query: "", index: 0, owners: owners, quota: 1_000_000_000, max_rows: 1_000_000, keys: [0], types: ["BIGINT", "VARCHAR"],
+            bounds: [], prefix: [], descending: false, nulls_first: false, statement: "", route: .Some(ExchangeRoute { at: 0, starts: [(i + 1).to_i64() for i in 0..owners - 1] }),
+        }
+        let first = partition_layout(p, dir, 2, [.Int, .Text])?
+        let spill = std.sync.Mutex.new<Vec<ExchangeSpill>>([move first])
+        defer { let _ = spill.into_inner() }
+        let (sch, buckets): (pqwrite.Schema, Vec<u64>) = spill.with(|mut s: Vec<ExchangeSpill>| -> (pqwrite.Schema, Vec<u64>) { (s[0].schema.clone(), s[0].buckets.clone()) })
+        assert pending_room(std.u64.MAX, 4) == std.u64.MAX && pending_room(256 << 20, 4) == 8 << 20 && pending_room(1 << 20, 4) == PENDING_LEAST
+        let w = Pouring { runs: [PouredRun {} for _ in 0..owners], sc: pqwrite.Scratch.new(), most: pending_room(1 << 20, 1) }
+        let (rows, widest): (u64, u64) = (0, 0)
+        for b in 0..40u64 {
+            // Every eighth row, those of the first owner, has a text of 4,000 letters, and the others one of a letter.
+            let words = parquet.StrTable.new()
+            let n: u64 = 800
+            let (keys, texts): (Vec<i64>, Vec<i64>) = ([], [])
+            let size: u64 = 0
+            for i in 0..n {
+                let long = i % 8 == 0
+                let text = Vec.filled<u8>(if long { 4000 } else { 1 }, 97)
+                let h = std.hash.xxh64(std.bytes.of_str("$b $i"), 7)
+                if long { for k in 0..text.len() { h = std.hash.xxh64(std.bytes.of_str("$h"), k); text[k] = 97 + ((h >> 40) % 26).to_u8() } }
+                size += text.len() + 8
+                keys.push(if long { 0 } else { (1 + i % (owners - 1)).to_i64() })
+                texts.push(words.intern_hashed(text, std.hash.xxh64(text, 1)).to_i64())
+            }
+            let batch = exec.NativeBatch { rows: exec.Rows.of(n, [exec.Col { typ: .Int, vals: move keys }, exec.Col { typ: .Text, vals: move texts }]), words: [move words], bytes: size }
+            pour_batch(mut w, sch, [0], buckets, p.route, batch, spill)?
+            rows += n
+            assert w.held <= w.most && w.held == w.runs.fold(0u64, |sum: u64, r: PouredRun| -> u64 { sum + r.bytes })
+            for d in 1..owners { widest = std.num.max(widest, w.runs[d].bytes) }
+        }
+        // The others' rows are still in their first runs: only the first owner's were many bytes.
+        assert widest < w.most / 4
+        for d in 0..owners { end_run(mut w, sch, d, spill)? }
+        assert w.held == 0
+        spill.with(|mut s: Vec<ExchangeSpill>| -> () {
+            assert s[0].rows.fold(0u64, |sum: u64, x: u64| -> u64 { sum + x }) == rows && s[0].rows[0] == 4000
+            assert s[0].paths[0].len() >= 8 && s[0].paths[1].len() == 1
+        })
+    }
+}

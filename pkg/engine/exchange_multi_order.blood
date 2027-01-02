@@ -1,0 +1,136 @@
+/// Cost connected inner-join prefixes. The partitioned pair fixes ownership,
+/// the remaining builds reach every owner. The owner can still reoptimize
+/// its local join after seeing the partition files.
+namespace engine
+
+@derive(Copy)
+priv struct MultiSize {
+    priv rows: f64,
+    priv bytes: f64,
+    priv state: u64,
+    priv run: u64,
+}
+
+priv fn multi_size(side: ExchangeInput) -> MultiSize {
+    let rows = exchange_input_rows(side)
+    let width = exchange_row_width(side.types)
+    let bytes = std.u64.saturating_mul(rows, width)
+    let run = exchange_run_rows(rows, side.types.len())
+    MultiSize {
+        rows: rows.to_f64(), bytes: bytes.to_f64(), state: replica_state(rows, bytes),
+        run: replica_state(run, std.u64.saturating_mul(run, width)),
+    }
+}
+
+@derive(Copy)
+priv struct MultiPrefix {
+    priv cost: f64 = std.f64.INFINITY,
+    priv rows: f64 = 0.0,
+    priv last: u64 = 0,
+}
+
+/// No credit for even partitioning at admission. One spill run can be
+/// live alongside every full replica and the widest input or output frame.
+priv fn multi_pair_cost(sizes: Vec<MultiSize>, probe: u64, build: u64, workers: u64,
+    room: u64, limit: u64) -> Option<f64>
+{
+    let replicas: u64 = 0
+    let cost = sizes[build].state.to_f64()
+    for i in 0..sizes.len() {
+        if i == probe || i == build { continue }
+        replicas = std.u64.saturating_add(replicas, sizes[i].state)
+        // Relative to a single read, each additional owner both transfers
+        // the payload and constructs another hash table.
+        cost += workers.to_f64() * sizes[i].state.to_f64() + (workers - 1).to_f64() * sizes[i].bytes
+    }
+    if replicas > limit || replicas > room || sizes[build].run > room - replicas { return .None }
+    .Some(cost)
+}
+
+/// A repeated key or cycle must not get the selectivity of several
+/// independent predicates. Use the strongest distinct count available,
+/// assuming a many-to-one join in the absence of column statistics.
+priv fn multi_divisor(r: Runner, ls: Vec<u64>, rs: Vec<u64>, fallback: f64) -> f64 {
+    let d: f64 = 0.0
+    for i in 0..ls.len() {
+        if r.known.lookup(ls[i]) is .Some(a) && !a.assumed { d = std.num.max(d, a.distinct) }
+        if r.known.lookup(rs[i]) is .Some(b) && !b.assumed { d = std.num.max(d, b.distinct) }
+    }
+    if d >= 1.0 { d } else { std.num.max(1.0, fallback) }
+}
+
+priv fn multi_seed(r: Runner, reg: Region, inputs: Vec<ExchangeInput>, sizes: Vec<MultiSize>, workers: u64,
+    mut best: Vec<MultiPrefix>, mut edges: Vec<Vec<f64>>)
+{
+    let frame: u64 = 0
+    let types: Vec<exec.Type> = [.Int for _ in reg.ids]
+    for side in inputs {
+        let n = if side.producers.len() == 0 { EXCHANGE_ROWS } else { exchange_input_rows(side) }
+        frame = std.num.max(frame, frame_budget(side.types, n))
+        preserve_types(mut types, reg.ids, side)
+    }
+    let free = worker_free_memory(r)
+    for a in 0..inputs.len() {
+        for b in a + 1..inputs.len() {
+            let .Some((ls, rs)) = exchange_pairs(reg.all, inputs[a].ids, inputs[b].ids) else { continue }
+            let divisor = multi_divisor(r, ls, rs, std.num.min(sizes[a].rows, sizes[b].rows))
+            edges[a][b] = divisor
+            edges[b][a] = divisor
+            let out = types.clone()
+            for k in 0..ls.len() {
+                if reg.ids.contains(ls[k]) || reg.ids.contains(rs[k]) { continue }
+                if place_in(inputs[a].ids, ls[k]) is .Some(pos) { out.push(inputs[a].types[pos]) }
+            }
+            let buffers = exchange_memory(std.num.max(frame, frame_budget(out)))
+            if out.len() > 64 || buffers > free { continue }
+            let pair = (1u64 << a) | (1u64 << b)
+            for (probe, build) in [(a, b), (b, a)] {
+                let .Some(cost) = multi_pair_cost(sizes, probe, build, workers, free - buffers, broadcast_limit_for(free)) else { continue }
+                let rows = sizes[a].rows * sizes[b].rows / divisor
+                let work = sizes[probe].rows * probe_cost(sizes[build].rows / workers.to_f64()) + rows
+                if cost + 8.0 * work < best[pair].cost {
+                    best[pair] = MultiPrefix { cost: cost + 8.0 * work, rows: rows, last: build }
+                }
+            }
+        }
+    }
+}
+
+/// At most 256 subsets. Price hash probes and output row references in
+/// machine words. Estimates do not change the Cartesian bound on replies.
+priv fn multi_order(r: Runner, reg: Region, inputs: Vec<ExchangeInput>, workers: u64) -> Option<Vec<u64>> {
+    let n = inputs.len()
+    if n < 3 || n > 8 || workers == 0 { return .None }
+    let sizes = [multi_size(side) for side in inputs]
+    let edges = [Vec.filled<f64>(n, 0.0) for _ in 0..n]
+    let best = [MultiPrefix {} for _ in 0..(1u64 << n)]
+    multi_seed(r, reg, inputs, sizes, workers, mut best, mut edges)
+    let full = best.len() - 1
+    for mask in 1..full {
+        let prefix = best[mask]
+        if prefix.cost == std.f64.INFINITY { continue }
+        for i in 0..n {
+            let next = mask | (1u64 << i)
+            if next == mask { continue }
+            let divisor: f64 = 0.0
+            for j in 0..n {
+                if mask & (1u64 << j) != 0 { divisor = std.num.max(divisor, edges[i][j]) }
+            }
+            if divisor == 0.0 { continue }
+            let rows = prefix.rows * sizes[i].rows / divisor
+            let cost = prefix.cost + 8.0 * (prefix.rows * probe_cost(sizes[i].rows) + rows)
+            if cost < best[next].cost { best[next] = MultiPrefix { cost: cost, rows: rows, last: i } }
+        }
+    }
+    if best[full].cost == std.f64.INFINITY { return .None }
+    let order: Vec<u64> = []
+    let mask = full
+    while mask & (mask - 1) != 0 {
+        let i = best[mask].last
+        order.push(i)
+        mask -= 1u64 << i
+    }
+    order.push(std.u64.trailing_zeros(mask))
+    order.reverse()
+    .Some(move order)
+}

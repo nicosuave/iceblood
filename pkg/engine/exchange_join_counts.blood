@@ -1,0 +1,142 @@
+/// COUNT(right_column) over a left equijoin. The scan filters still see
+/// the original right row, before it contributes to any producer state.
+namespace engine
+
+priv fn count_filter(r: Runner, input: Plan, left: u64, build: ExchangeInput) -> Option<(str, bool)> {
+    match input {
+        .Project { input: below, .. } => count_filter(r, below, left, build),
+        .Join { right, join, .. } => count_predicates(r, right, join, left, build),
+        .Region { inner } if inner.parts.len() == 1 && inner.hung.len() == 1 && inner.all.len() == 0 =>
+            count_predicates(r, inner.hung[0].plan, inner.hung[0].join, left, build),
+        _ => .None,
+    }
+}
+
+/// Only the routing equality may read both inputs. A right-only ON
+/// predicate belongs below COUNT, even when it rejects every order.
+priv fn count_predicates(r: Runner, input: Plan, join: JoinInfo, left: u64, right: ExchangeInput) -> Option<(str, bool)> {
+    let names = exchange_names(right, "s")
+    let terms: Vec<str> = []
+    let equality = false
+    let share: f64 = 1.0
+    for e in join.on {
+        if e.within(right.ids) {
+            terms.push(partial_predicate(e, names)?)
+            share = share * share_by_shape(e, r.known)
+            continue
+        }
+        if equality || e.op != .Eq || e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Col ||
+            e.args[0].typ != .Int || e.args[1].typ != .Int { return .None }
+        let (a, b) = (e.args[0].v.to_u64(), e.args[1].v.to_u64())
+        if !((a == left && b == right.ids[0]) || (b == left && a == right.ids[0])) { return .None }
+        equality = true
+    }
+    if !equality { return .None }
+    let filter = if terms.len() > 0 { " WHERE ${std.text.join(terms, " AND ")}" } else { "" }
+    .Some((move filter, count_build_pays(r, input, right, share)))
+}
+
+priv fn count_scan_share(p: Plan, known: Map<u64, tabular.ColumnStats>) -> f64 {
+    match p {
+        .Project { input, .. } => count_scan_share(input, known),
+        .Filter { input, all } => {
+            let share = count_scan_share(input, known)
+            for e in all { share = share * share_by_shape(e, known) }
+            share
+        }
+        .Scan { filter, .. } => {
+            let share: f64 = 1.0
+            for e in filter { share = share * share_by_shape(e, known) }
+            share
+        }
+        _ => 0.0,
+    }
+}
+
+/// Price a copy of each distinct key (and NULL) on *each* producer. Count
+/// a batch of setup per hash table in addition to the two words per state.
+/// Only the physical row limits, never an estimate, bound the merged count.
+priv fn count_build_pays(r: Runner, p: Plan, side: ExchangeInput, on_share: f64) -> bool {
+    let .Some((table, field)) = field_below(p, side.ids[0]) else { return false }
+    let st: view TableStats = r.stats[table]
+    let t: view tabular.Table = r.tables[table].table
+    let found = tabular.Estimates {}
+    found.hold_for([st.files.len()])
+    let stats = column_stats(t, st, t.fields[field], true, mut found)
+    if stats.assumed || stats.distinct < 1.0 { return false }
+    let share = on_share * count_scan_share(p, r.known)
+    let rows: f64 = 0.0
+    let states: f64 = 0.0
+    let room = std.i64.MAX.to_u64()
+    for source in side.producers {
+        if source.max_rows > room { return false }
+        room -= source.max_rows
+        let n = source.max_rows.to_f64() * share
+        rows += n
+        states += std.num.min(n, stats.distinct + 1.0)
+    }
+    let raw = rows * side.types.len().to_f64()
+    let partial = states * 2.0 + exec.BATCH.to_f64() * side.producers.len().to_f64()
+    rows >= EARLY_ROWS * states && partial < raw
+}
+
+priv struct OwnerCount {
+    priv pos: u64,
+    priv filter: str,
+}
+
+priv fn count_rows_sql(source: str, count: OwnerCount) -> str {
+    "SELECT s.c0 AS c0, count(s.c${count.pos}) AS c1 FROM $source${count.filter} GROUP BY 1"
+}
+
+priv fn counted_join(plan: ExchangePlan) -> bool {
+    plan.merge_counts || plan.owner_count is .Some(_)
+}
+
+priv enum CountPlacement {
+    Producers(Vec<Producer>)
+    Owner(OwnerCount)
+}
+
+/// Resolve aliases against the original joined schema. Build fresh producers
+/// so a native scan program cannot bypass the new SQL aggregate.
+priv fn count_placement(r: Runner, input: Plan, agg: AggInfo, plan: ExchangePlan, side: ExchangeInput, check: Vec<u64>)
+    -> Option<CountPlacement>
+{
+    if !r.opt.takes(.EarlyGroups) || plan.join != .Left || plan.inputs.len() != 2 || plan.null_aware ||
+        agg.keys.len() != 1 || agg.aggs.len() != 1 || check != [0] || agg.aggs[0].filter.len() > 0 { return .None }
+    let left: view ExchangeInput = plan.inputs[0]
+    let right: view ExchangeInput = plan.inputs[1]
+    if left.keys != [0] || right.keys != [0] || right.types[0] != .Int || right.producers.len() == 0 ||
+        right.prior is .Some(_) || right.ids[0] == agg.aggs[0].id { return .None }
+    let arg = place_in(side.ids, counted_column(agg.aggs[0])?)?
+    let pos = place_in(right.ids, plan.ids[arg])?
+    if right.types[pos] != agg.aggs[0].arg[0].typ { return .None }
+    // A group for a key that never joins must not overflow early. Bound both
+    // the right count and the hidden count of preserved rows independently.
+    let orders = exchange_input_rows(right)
+    let customers = exchange_input_rows(left)
+    if orders > std.i64.MAX.to_u64() || customers > std.i64.MAX.to_u64() { return .None }
+    let (filter, pays) = count_filter(r, input, left.ids[0], right)?
+    let count = OwnerCount { pos: pos, filter: move filter }
+    // Keep small joins in one batch. Otherwise a bad estimate or a hot key
+    // could expand sparse raw runs into a Cartesian product on one owner.
+    if !pays {
+        if customers <= exec.BATCH / (orders + 1) { return .None }
+        return .Some(.Owner(move count))
+    }
+    let out: Vec<Producer> = []
+    for source in right.producers {
+        let sql = count_rows_sql("(${source.sql}) AS s", count)
+        if sql.len() > WORKER_STATEMENT { return .Some(.Owner(move count)) }
+        out.push(Producer { sql: move sql, max_rows: source.max_rows })
+    }
+    .Some(.Producers(move out))
+}
+
+/// A producer may have a partial for the same key as every other producer.
+/// Merge once before matching duplicate left rows. SUM over BIGINT has a
+/// wide accumulator. Narrow only the finished counts back to BIGINT.
+priv fn merged_counts(source: str) -> str {
+    "(SELECT r.c0 AS c0, CAST(sum(r.c1) AS BIGINT) AS c1 FROM $source GROUP BY 1) AS r"
+}
