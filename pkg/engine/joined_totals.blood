@@ -33,37 +33,96 @@ priv fn totals_joined(mut r: Runner, rows: Plan, calls: Vec<exec.WindowCall>, po
     let eff_all: f64 = all
     for k in p_ks { eff_all = eff_all * std.num.clamp(k.share, 0.0, 1.0) }
     if p_ks.len() > 0 && !(rows is .Stored { .. }) && eff_all < TOTALS_KEYED_MIN { return .None }
+    totals_joined_from(mut r, rows, rows, calls, pool, p_ks, .None, .Some(eff_all / TOTAL_ROWS))?
+}
+
+/// Computes whole-partition totals of `source` for `calls` (optionally filtered by scan keys `ks` and a streaming
+/// null-safe semi join `semi = (build_table, build_key_ids)` on `dedup_ids(calls[0].partition)`) and joins them back
+/// onto `rows` on the partition keys (null-safe). When `max_groups` is `.Some(limit)`, returns `.None` if the grouped
+/// table has more rows than `limit`.
+@inline(never)
+priv fn totals_joined_from(
+    mut r: Runner,
+    rows: Plan,
+    source: Plan,
+    calls: Vec<exec.WindowCall>,
+    pool: objstore.Pool,
+    ks: Vec<Keys> = [],
+    semi: Option<(u64, Vec<u64>)> = .None,
+    max_groups: Option<f64> = .None,
+) -> Option<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let keys: Vec<u64> = dedup_ids(calls[0].partition)
     let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
-    let from: Plan = if rows is .Stored { .. } { rows.clone() } else { copied(rows, mut r.columns, mut old, mut new) }
+    let from: Plan = if source is .Stored { .. } { source.clone() } else { copied(source, mut r.columns, mut old, mut new) }
     let agg = AggInfo { keys: [], aggs: [] }
-    let (on, ids): (Vec<exec.Ex>, Vec<u64>) = ([], [])
+    let (ids, key_ids): (Vec<u64>, Vec<u64>) = ([], [])
     for k in keys {
         let id: u64 = new_id(mut r, r.columns[k].typ)
         agg.keys.push((id, held_column(r, k).replace(old, new)))
         ids.push(id)
-        on.push(exec.Ex.call2(.Same, .Bool, held_column(r, k), held_column(r, id)))
-    }
-    let agg_ks: Vec<Keys> = []
-    for k in p_ks {
-        if place_in(keys, k.id) is .Some(idx) {
-            let x: Keys = k.clone()
-            x.id = ids[idx]
-            agg_ks.push(move x)
-        }
+        key_ids.push(id)
     }
     for c in calls {
         let .Aggregate(kind) = c.kind else { return .None }
         agg.aggs.push(exec.Agg { id: c.id, kind: kind, distinct: c.distinct, arg: [held_column(r, a).replace(old, new) for a in c.args], filter: [held_column(r, a).replace(old, new) for a in c.keep] })
         ids.push(c.id)
     }
-    let read: Vec<Vec<u64>> = [[] for _ in r.shared]
-    let totals: Pipe = lower(mut r, prune(.Aggregate { input: move from, agg: move agg }, ids, mut read), agg_ks, pool)?
-    let t: u64 = store(mut r, totals, ids, pool)?
+    let t: u64 = if semi is .Some((pt, p_out)) {
+        let need_in: Vec<u64> = []
+        for (_, e) in agg.keys { e.columns(mut need_in) }
+        for a in agg.aggs {
+            for e in a.arg { e.columns(mut need_in) }
+            for e in a.filter { e.columns(mut need_in) }
+        }
+        let from_ks: Vec<Keys> = remap_keys_copy(ks, old, new)
+        let src_outs: Vec<u64> = from.outputs()
+        for k in from_ks { if !need_in.contains(k.id) && src_outs.contains(k.id) { need_in.push(k.id) } }
+        let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+        let pruned_from: Plan = if from is .Stored { .. } { move from } else { prune(from, need_in, mut read) }
+        let from_outs: Vec<u64> = pruned_from.outputs()
+        let active_ks: Vec<Keys> = if pruned_from is .Stored { .. } { [] } else { [k.clone() for k in from_ks if from_outs.contains(k.id)] }
+        let probe_p: Vec<exec.Ex> = [e.clone() for (_, e) in agg.keys]
+        let .Some(semi_j) = exec.set_join(r.ctx, .Intersect, probe_p, pt, p_out)? else { return .None }
+        let p: Pipe = lower(mut r, pruned_from, active_ks, pool)?
+        p.steps.push(.Join { join: move semi_j })
+        let g: Unended = last_step(mut r, pruned_from, agg, [], .None, .Some(move p), pool)?
+        g.from.last = g.from.own
+        let raw_t: u64 = finish_own(mut r, mut g.from, g.end, pool)?
+        let named: u64 = called_right(mut r, g, raw_t)
+        if named != raw_t { r.ctx.forget(raw_t) }
+        named
+    } else {
+        let agg_ks: Vec<Keys> = []
+        for k in ks {
+            if place_in(keys, k.id) is .Some(idx) {
+                let x: Keys = k.clone()
+                x.id = key_ids[idx]
+                agg_ks.push(move x)
+            }
+        }
+        let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+        let totals: Pipe = lower(mut r, prune(.Aggregate { input: move from, agg: move agg }, ids, mut read), agg_ks, pool)?
+        store(mut r, totals, ids, pool)?
+    }
     // A text key's number of values isn't known before.
-    if r.ctx.rows(t).to_f64() * TOTAL_ROWS > eff_all { return .None }
+    if max_groups is .Some(limit) && r.ctx.rows(t).to_f64() > limit {
+        if is_unnamed(r, t) { r.ctx.forget(t) }
+        return .None
+    }
+    let on: Vec<exec.Ex> = []
+    let rows_t: Option<u64> = if rows is .Stored { table, .. } { .Some(table) } else { .None }
+    for i in 0..keys.len() {
+        let k: u64 = keys[i]
+        let id: u64 = key_ids[i]
+        let eq_ok: bool = if rows_t is .Some(rt) { r.columns[k].typ != .Double && r.ctx.is_full(rt, k) && r.ctx.is_full(t, id) } else { false }
+        let op: exec.Op = if eq_ok { .Eq } else { .Same }
+        on.push(exec.Ex.call2(op, .Bool, held_column(r, k), held_column(r, id)))
+    }
     let out: Vec<u64> = rows.outputs()
     for c in calls { out.push(c.id) }
-    .Some(.Region { inner: Region { parts: [rows.clone()], hung: [Hung { plan: .Stored { table: t, ids: ids.clone(), keys: .Some(ids[0..keys.len()].to_vec()) }, join: JoinInfo { kind: .Left, on: move on } }], all: [], ids: move out } })
+    .Some(.Region { inner: Region { parts: [rows.clone()], hung: [Hung { plan: .Stored { table: t, ids: ids.clone(), keys: .Some(move key_ids) }, join: JoinInfo { kind: .Left, on: move on } }], all: [], ids: move out } })
 }
 
 /// Whether `c` is a total of all rows, whichever order they come in.
