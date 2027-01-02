@@ -53,6 +53,92 @@ def parquet(put):
     write('bloom-free-groups', {c: many[c] for c in 'ks'}, row_group_size=50, store_schema=False)
     write('empty', {c: pa.array([], a.type) for c, a in rows(1).items()})
     write('checksums', {'l': all['l']}, write_page_checksum=True)
+    variants(put)
+
+def variants(put):
+    """Columns annotated VARIANT, whole and taken apart into typed columns. DuckDB writes those at the top. In lists and structs pyarrow does, without the annotation."""
+    import duckdb, tempfile
+    con = duckdb.connect()
+    con.execute('set threads = 1')
+    con.execute("""create table t as select i::int i, v::json::variant v from (values (0, '{"a": 1, "l": [1, "x", null], "n": {"k": "p"}}'), (1, '{"a": "one", "l": [], "n": {"k": "q", "z": true}, "b": [2.5]}'), (2, null),
+        (3, '[1, [2, 3], {"a": null}]'), (4, '7'), (5, '"text"'), (6, 'null'), (7, '{"a": 5, "l": [3]}')) x(i, v)""")
+    con.execute("insert into t values (8, date '2024-02-29'::variant), (9, 1.25::decimal(9, 2)::variant), (10, timestamp '2024-01-01 00:00:01'::variant), (11, 'ab'::blob::variant), (12, 2.5::double::variant)")
+    with tempfile.TemporaryDirectory() as d:
+        for name, query, how in [('whole', 'from t', "shredding {'v': 'VARIANT'}"), ('guessed', 'from t where i in (0, 1, 7)', "parquet_version v1"), ('numbers', 'select i, i::variant v from t', "shredding {'v': 'BIGINT'}"),
+                                 ('dictionary', 'select (i % 2)::varchar::variant v from t', 'parquet_version v2'), ('shredded', 'from t', "shredding {'v': 'STRUCT(a BIGINT, l BIGINT[], n STRUCT(k VARCHAR))'}")]:
+            con.execute(f"copy ({query}) to '{d}/{name}' (format parquet, compression uncompressed, {how})")
+            with open(f'{d}/{name}', 'rb') as f: put(f'variant-{name}', f.read())
+            if name not in ('whole', 'shredded'): continue
+            v = pq.read_table(f'{d}/{name}')['v'].combine_chunks()
+            v, n = getattr(v, 'storage', v), len(v)
+            some = pa.array(range(n), pa.int32())
+            for kind, a in {'list': pa.ListArray.from_arrays(pa.array([0, 0, 3, *range(4, n + 1), n], pa.int32()), v), 'struct': pa.StructArray.from_arrays([v, some], names=['v', 'i']),
+                            'map': pa.MapArray.from_arrays(pa.array([*range(0, n, 2), n], pa.int32()), some.cast(pa.string()), v)}.items():
+                sink = pa.BufferOutputStream()
+                pq.write_table(pa.table({'c': a}), sink, compression='none', store_schema=False, use_dictionary=kind == 'map')
+                put(f'variant-{name}-{kind}', annotated(sink.getvalue().to_pybytes(), {'v', 'element', 'value'}))
+
+def annotated(b, names):
+    """The Parquet file `b` with the annotation VARIANT on each group in `names` that starts with a field `metadata`."""
+    size = int.from_bytes(b[-8:-4], 'little')
+    meta, _ = thrift(b[:-8], len(b) - 8 - size, 12)
+    schema = next(v for k, (_, v) in meta if k == 2)[1]
+    for e, first in zip(schema, schema[1:]):
+        has, leads = dict(e), dict(first)
+        if 5 in has and has[4][1].decode() in names and leads[4][1] == b'metadata': e.append((10, (12, [(16, (12, [(1, (3, 1))]))])))
+    foot = unthrift(12, meta)
+    return b[:-8 - size] + foot + struct.pack('<I', len(foot)) + b'PAR1'
+
+def varint(n): return bytes([n]) if n < 128 else bytes([n & 127 | 128]) + varint(n >> 7)
+
+def thrift(b, at, kind):
+    """The value of Thrift's compact protocol at `at`, and where it ends. A struct is [(field, (kind, value))], a list (kind, values)."""
+    def number(at):
+        n = shift = 0
+        while True:
+            n |= (b[at] & 127) << shift
+            at, shift = at + 1, shift + 7
+            if b[at - 1] < 128: return n, at
+    if kind in (1, 2): return kind == 1, at
+    if kind == 3: return b[at], at + 1
+    if kind in (4, 5, 6):
+        n, at = number(at)
+        return n >> 1 ^ -(n & 1), at
+    if kind == 7: return b[at:at + 8], at + 8
+    if kind == 8:
+        n, at = number(at)
+        return b[at:at + n], at + n
+    if kind == 9:
+        n, of, at, out = b[at] >> 4, b[at] & 15, at + 1, []
+        if n == 15: n, at = number(at)
+        for _ in range(n):
+            v, at = (b[at] == 1, at + 1) if of in (1, 2) else thrift(b, at, of)
+            out.append(v)
+        return (of, out), at
+    assert kind == 12, kind
+    out, last = [], 0
+    while b[at]:
+        step, of, at = b[at] >> 4, b[at] & 15, at + 1
+        if step: last += step
+        else: last, at = thrift(b, at, 4)
+        v, at = thrift(b, at, of)
+        out.append((last, (of, v)))
+    return out, at + 1
+
+def unthrift(kind, v):
+    """What [[thrift]] reads as `v`."""
+    if kind in (1, 2): return b''
+    if kind == 3: return bytes([v])
+    if kind in (4, 5, 6): return varint(v << 1 if v >= 0 else (-v << 1) - 1)
+    if kind == 7: return v
+    if kind == 8: return varint(len(v)) + v
+    if kind == 9: return bytes([min(len(v[1]), 15) << 4 | v[0]]) + (varint(len(v[1])) if len(v[1]) > 14 else b'') + b''.join(bytes([2 - x]) if v[0] in (1, 2) else unthrift(v[0], x) for x in v[1])
+    out, last = b'', 0
+    for k, (of, x) in v:
+        of = 2 - x if of in (1, 2) else of
+        out += (bytes([k - last << 4 | of]) if 0 < k - last < 16 else bytes([of]) + unthrift(4, k)) + unthrift(of, x)
+        last = k
+    return out + b'\0'
 
 DOCS = os.path.join(ROOT, 'docs')
 

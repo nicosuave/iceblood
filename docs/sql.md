@@ -297,8 +297,10 @@ What a DuckDB user may notice. See [Functions](functions.md#intentional-differen
 
 - **`CREATE TYPE`**: Lasts for the session. A column of an `ENUM` type keeps the names itself.
 - **`HUGEINT` in files**: `COPY` writes `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
+- **Lists of old Parquet writers**: If the repeated group of a `LIST` has no annotation and a single field, which repeats too, the elements are structs with a list in them, as the format's rules and PyArrow have it. DuckDB leaves the struct out.
 - **Errors in pruned rows**: Files, row groups, and rows that a filter, a top-N query, `MIN`, or `MAX` rules out are not evaluated, so an expression that would fail for them raises no error.
 - **`MERGE`**: Raises an error if several source rows match one target row. DuckDB takes one of them.
+- **`MAP_KEY_VALUE` in Parquet files**: An optional or required group without an annotation around one of `MAP_KEY_VALUE` is the map itself, null where the group is. DuckDB reads a struct with the map in it.
 
 ### Different results
 
@@ -370,7 +372,7 @@ The `VARIANT` type stores arbitrary semi-structured values using the Parquet/Ice
 
 ### Storage, shredding, and Arrow
 
-- **Reading**: Supported in Parquet, ORC, and Avro, including inside structs, lists, and maps. Shredded variant columns are reconstructed across heterogeneous file schemas. Field-only projections (`v.a`, `v.b.c::DATE`, `v.l[1].x`) read only the relevant shredded sub-columns, and predicates on shredded fields prune files and row groups using column min/max bounds.
+- **Reading**: Supported in Parquet, ORC, and Avro, including inside structs, lists, and maps. Shredded variant columns are reconstructed across heterogeneous file schemas. Field-only projections (`v.a`, `v.b.c::DATE`, `v.l[1].x`) read only the relevant shredded sub-columns, and predicates on shredded fields prune files and row groups using column min/max bounds. A variant whose `metadata` is null, and a `value` or `typed_value` that repeats, raise an error.
 - **Writing & Spark interop**: Variant shredding is controlled by the table property `write.parquet.shred-variants = 'true'` (off by default in Iceberg). When creating a table with a `VARIANT` column, `CREATE TABLE` automatically sets `write.parquet.shred-variants = 'true'` (unless overridden) for fast field projections, and sets `read.parquet.vectorization.enabled = 'false'` so Spark (Iceberg 1.12's vectorized reader currently fails on files containing shredded variants) can still read the table. If Spark is the primary reader, set `write.parquet.shred-variants = 'false'` instead.
 - **Shredding layout**: When enabled, top-level `VARIANT` columns are shredded per insert: any object field present in at least 10% of rows is promoted to a typed sub-column using its dominant type (up to 300 shredded columns), with min/max bounds written to Parquet and (when all values match the shredded type) Iceberg manifests. Mixed integer widths in a shredded field are widened to the largest integer type present. Variants nested inside lists or structs are written unshredded.
 - **Arrow**: Exposed as the `arrow.parquet.variant` extension type (a struct of `metadata` and `value` binary fields).

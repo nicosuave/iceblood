@@ -162,6 +162,21 @@ def make_tables(con):
     con.execute(f"create or replace view t_multi as select * from read_parquet('{multi_dir}/*.parquet')")
     tables['t_multi'] = f"read_parquet('{multi_dir}/*.parquet')"
 
+    # 10. Clustered row groups (<= 8 rivals, non-rival interior) with within-RG and neighbor-RG strays so
+    #     per-row-group `nested_levels` completion fires on unsorted inner hash tables and feeds strays to `lw`.
+    write_pq('t_nested_strays', """
+        select case
+                 when hash(i * 61 + 3) % 100 = 0 then ((i // 8192) * 2048 + (hash(i * 67) % 2048))::bigint
+                 when hash(i * 71 + 5) % 400 = 0 and i >= 8192 then ((i // 8192 - 1) * 2048 + 1800 + (hash(i * 73) % 248))::bigint
+                 else (i // 4)::bigint
+               end k,
+               (hash(i * 7) % 5)::int g,
+               (hash(i) % 50)::bigint - 10 v, ((hash(i * 3) % 200) / 4.0)::double x,
+               case when i % 9 = 0 then null else ((hash(i * 5) % 100)::decimal(9, 2)) end m,
+               (i % 3 = 0) f, date '2020-01-01' + (i // 400)::int d, 's' || (i % 11) s
+        from range(65536) r(i)
+    """, rg=8192, threads=1)
+
     # Dimension table for join-above tests.
     write_pq('dim', """
         select (i * 17)::bigint dk, ('d' || (i % 23)) dlabel from range(10000) r(i)
@@ -236,14 +251,53 @@ def main():
                 check_query(con, tables, sql, workers)
                 checked += 1
 
-        # 3. Memory-limited & small-data spilling checks (1, 4, 16 workers; --memory 100 and --memory 8).
+        # 3. Grouped groupings by the same key and subset key (exercises nested_levels + StrayBuf on inner/outer tables, with HAVING on either or both levels).
+        # Verify per-row-group nested completion actually fires on t_nested_strays (unsorted inner RG with strays).
+        ea_nested_sql = f"explain analyze select cc, count(*) from (select k, count(*) cc from (select k, count(*) a0 from {tables['t_nested_strays']} group by k having count(*) is not null) group by k) group by cc"
+        _, ea_nested, _ = run_iceblood(ea_nested_sql, ('--workers', '4'))
+        if 'nested complete groups' not in ea_nested:
+            raise AssertionError(f'Expected "nested complete groups" in EXPLAIN ANALYZE on t_nested_strays:\n{ea_nested}')
+
+        nested_shapes = [
+            # Exact regression shape 1: same-key nested grouping with HAVING on inner (`count(*) is not null`).
+            "select cc, count(*) from (select k, count(*) cc from (select k, count(*) a0 from {{{t}}} group by k having count(*) is not null) inner_g group by k) outer_g group by cc order by cc",
+            # Exact regression shape 2: multi-key inner (`k, f`) with HAVING > 1 below single-key outer (`k`) with HAVING < 3.
+            "select count(*), sum(c2), min(k), max(k) from (select k, count(*) c2 from (select k, f, count(*) a0 from {{{t}}} group by k, f having count(*) > 1) inner_g group by k having count(*) < 3) outer_g",
+            # No HAVING on either level.
+            "select count(*), sum(s2), min(m2), max(x2) from (select k, sum(sv) s2, min(mv) m2, max(xv) x2, count(*) c2 from (select k, sum(v) sv, min(v) mv, max(x) xv, count(*) c from {{{t}}} group by k) inner_g group by k) outer_g",
+            # HAVING on inner level only.
+            "select count(*), sum(s2), sum(c2), max(s2) from (select k, sum(sv) s2, sum(c) c2 from (select k, sum(v) sv, count(*) c from {{{t}}} group by k having sum(v) > 60) inner_g group by k) outer_g",
+            # HAVING on outer level only.
+            "select k, s2, c2 from (select k, sum(sv) s2, sum(c) c2 from (select k, sum(v) sv, count(*) c from {{{t}}} group by k) inner_g group by k having sum(sv) > 120) outer_g order by k nulls last limit 50",
+            # HAVING on both inner and outer levels, with WHERE.
+            "select k, s2, m2 from (select k, sum(sv) s2, sum(sm) m2 from (select k, sum(v) sv, sum(m) sm, count(*) c from {{{t}}} where v > -15 group by k having count(*) >= 2) inner_g group by k having sum(sv) > 80) outer_g order by k nulls last limit 50",
+            # Three-level same-key grouping with HAVING on middle and outer levels.
+            "select count(*), sum(s3), max(s3) from (select k, sum(s2) s3 from (select k, sum(sv) s2 from (select k, sum(v) sv from {{{t}}} group by k) l1 group by k having sum(sv) > 40) l2 group by k having sum(s2) > 90) l3",
+        ]
+        for tname in ['t_nested_strays', 't_mixed_rivals', 't_1pct', 't_4threads']:
+            for sidx, tmpl in enumerate(nested_shapes):
+                sql = tmpl.replace('{{{t}}}', '{' + tname + '}')
+                workers = [1, 4, 16][(checked + sidx) % 3]
+                check_query(con, tables, sql, workers)
+                checked += 1
+            # Also exercise spilled finish_nested + finish_disk under tight memory.
+            spill_nested = f"select count(*), sum(s2) from (select k, sum(sv) s2 from (select k, sum(v) sv, count(*) c from {{{tname}}} group by k having count(*) >= 2) g1 group by k having sum(sv) > 50) g2"
+            check_query(con, tables, spill_nested, 4, extra=('--memory', '100'))
+            checked += 1
+        # Also test multi-key inner `(k, g)` with 5-way `g` below single-key outer `k` on `t_nested_strays` across 1/4/16 workers.
+        for workers in [1, 4, 16]:
+            sql_kg = "select count(*), sum(c2), min(k), max(k) from (select k, count(*) c2 from (select k, g, count(*) a0 from {t_nested_strays} group by k, g having count(*) > 1) inner_g group by k having count(*) < 3) outer_g"
+            check_query(con, tables, sql_kg, workers)
+            checked += 1
+
+        # 4. Memory-limited & small-data spilling checks (1, 4, 16 workers; --memory 100 and --memory 8).
         for tname in ['t_1pct', 't_boundaries', 't_mixed_rivals', 't_multi']:
             for workers, mem in [(1, '100'), (4, '100'), (16, '100'), (4, '8')]:
-                sql = f"select count(*), sum(sv), min(mv), max(xv) from (select k, sum(v) sv, min(v) mv, max(v) xv from {{{tname}}} group by k) q"
+                sql = f"select count(*), sum(sv), min(mv), max(xv) from (select k, sum(v) sv, min(v) mv, max(x) xv from {{{tname}}} group by k) q"
                 check_query(con, tables, sql, workers, extra=('--memory', mem))
                 checked += 1
 
-        # 4. Randomized fuzz checks up to N.
+        # 5. Randomized fuzz checks up to N.
         tlist = ['t_zero', 't_one', 't_boundaries', 't_1pct', 't_10pct', 't_mixed_rivals', 't_4threads', 't_neg_null_many', 't_multi']
         agg_pool = ['count(*)', 'sum(v)', 'min(v)', 'max(v)', 'avg(x)', 'sum(x)', 'min(x)', 'max(x)', 'count(m)', 'sum(m)', 'sum(v) filter (where f)', 'count(*) filter (where not f)']
         for _ in range(N):
