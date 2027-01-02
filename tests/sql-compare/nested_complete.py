@@ -292,6 +292,21 @@ try:
             print('BAD rare', keys, err_r[-300:], len(got_r) if got_r is not None else None, len(want_rare), flush=True)
         else:
             ok += 1
+    # Keys that go back once within each row group, after thousands of groups: a level's table ends there and another one starts.
+    bd = f'{D}/back'
+    os.mkdir(bd)
+    c.execute(f"""copy (
+        select i // 30000 * 15000 + (i % 30000 // 2 + 7000) % 15000 as k, i % 5 as g, (hash(i) % 50)::int as v from range(200000) r(i)
+    ) to '{bd}/000.parquet' (row_group_size 50000)""")
+    bq = f"select count(*), sum(c), max(m) from (select k, count(*) c, max(s) m from (select k, g, sum(v) s from read_parquet('{bd}/*.parquet') group by k, g) group by k)"
+    want_back = [[norm(v) for v in r] for r in c.execute(bq).fetchall()]
+    for w_cnt in ['1', '2', '16']:
+        got_b, err_b = run_ib(bq, ['--workers', w_cnt])
+        if not same_rows(got_b, want_back):
+            bad += 1
+            print('BAD back', w_cnt, err_b[-300:], got_b, want_back, flush=True)
+        else:
+            ok += 1
 finally:
     shutil.rmtree(D, ignore_errors=True)
 
