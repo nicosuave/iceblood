@@ -169,9 +169,10 @@ struct ArrowArray {
 
 /* Capability bits on ib_row_source.abilities. Multi-worker execution is
    controlled separately by IB_PARALLEL on ib_function.flags. */
-#define IB_RS_FILTERS    1
-#define IB_RS_LIMIT      2
-#define IB_RS_FLAT_BATCH 4
+#define IB_RS_FILTERS     1
+#define IB_RS_LIMIT       2
+#define IB_RS_FLAT_BATCH  4
+#define IB_RS_ORDER_LIMIT 8
 
 /* Return values for step_open and step_scan. */
 #define IB_RS_STEP_ERROR 0
@@ -254,15 +255,30 @@ struct ArrowArray {
 #define IB_RS_COL_STRING_VIEW      15 /* values: 16-byte Arrow string views + data_buffers */
 #define IB_RS_COL_DICT_STRING_VIEW 16 /* codes[n_rows] + values[dict_len] 16-byte views + data_buffers */
 
+/* Flags on ib_rs_scan_request.order_flags.
+   A library MUST ignore order_keys and order_limit if any unrecognized bit is set. */
+#define IB_RS_ORDER_PREFIX 1 /* order_keys is a proper leading prefix of SQL's ORDER BY; keep ALL ties on order_keys */
+
+/* Sort key passed in ib_rs_scan_request.order_keys for ordered LIMIT (top-N) pushdown.
+   `column` is a 0-based index into describe()'s schema (matching ib_rs_filter_spec.column,
+   NOT a projected position in req->columns), so ORDER BY keys that are not projected in the
+   SELECT list still identify their table column directly. */
+typedef struct {
+    uint32_t column;     /* 0-based index into describe() schema */
+    uint8_t descending;  /* 0 = ASC, 1 = DESC */
+    uint8_t nulls_first; /* 0 = NULLS LAST, 1 = NULLS FIRST */
+    uint8_t reserved[2]; /* 0 */
+} ib_rs_order_key;
+
 /* Struct versioning:
    The host allocates ib_rs_host, ib_rs_estimate, ib_rs_read_req,
    ib_rs_scan_request, ib_rs_scan_reply and ib_rs_batch, and fills each
    struct's leading `size` field with its own sizeof(...). A library MUST read
    or write a field only when `size` covers it (size >= offsetof(T, f) + sizeof(f)).
-   For arrays of structs (`filters`, `values`, `cols`), the host supplies the
-   element stride (`filter_size`, `value_size`, `col_size`); libraries MUST
-   step through those arrays by the supplied stride and access only fields
-   within that element size.
+   For arrays of structs (`filters`, `values`, `order_keys`, `cols`), the host
+   supplies the element stride (`filter_size`, `value_size`, `order_size`,
+   `col_size`); libraries MUST step through those arrays by the supplied stride
+   and access only fields within that element size.
    A library MUST answer IB_RS_FILTER_REFUSED for any filter op or value kind
    it does not recognize. */
 
@@ -336,12 +352,53 @@ typedef struct {
     uint64_t filter_count;
     uint64_t filter_size; /* sizeof(ib_rs_filter_spec); libraries must step filters by this stride */
     const ib_rs_filter_spec *filters;
+    /* Ordered LIMIT (top-N) pushdown hint (present when size covers these fields and the
+       source advertises IB_RS_ORDER_LIMIT). Mutually exclusive with unordered limit: when
+       order_count > 0, has_limit == 0, limit == 0, and order_limit == n + offset (> 0).
+       Permission only, never a duty: the host ALWAYS sorts and slices LIMIT n OFFSET m
+       itself, so a source may ignore order_keys, emit unsorted rows, or emit more than
+       order_limit rows. If any unknown bit is set in order_flags, ignore order_keys.
+       Filter contract: the host passes order_keys only when no row-dropping or multiplying
+       operator sits above the scan and every offered filter is eligible for Exact evaluation;
+       in scan(), the library MUST ignore order_keys and order_limit unless it marks EVERY
+       offered filter IB_RS_FILTER_EXACT (and MUST leave reply->limit_applied == 0).
+       Ties and pruning scope:
+       - Full key list ((order_flags & IB_RS_ORDER_PREFIX) == 0): a matching row r may be
+         dropped ONLY IF at least order_limit other rows in this scan — all passing ALL
+         filters and guaranteed to be emitted (not themselves dropped) — sort <= r by the
+         full order_keys list. Pruning is valid per worker, per split, or scan-wide; for
+         scan-wide pruning, a shared cutoff may advance only from rows already emitted or
+         irrevocably committed for emission so concurrent workers cannot drop each other's ties.
+       - Prefix key list ((order_flags & IB_RS_ORDER_PREFIX) != 0): order_keys is only a
+         leading prefix of SQL's ORDER BY; a matching row r may be dropped ONLY IF at least
+         order_limit committed matching rows sort STRICTLY BEFORE r (<, never ==), keeping
+         all ties on order_keys.
+       Comparison semantics (MUST match Iceblood exactly, otherwise ignore order_keys):
+       - NULLs follow nulls_first (regardless of descending).
+       - Boolean: false (0) < true (1).
+       - Integers (Int8..64, UInt8..64): exact signed or unsigned order (UInt64 is unsigned).
+       - Float32 / Float64: total order -Inf < finite < -0.0 == +0.0 < +Inf < NaN == NaN.
+       - Utf8 / LargeUtf8 / Binary / LargeBinary / FixedSizeBinary: unsigned byte order
+         (memcmp); collated text columns are never passed. Dictionary columns compare by
+         dictionary value order, not raw codes.
+       - Date32: signed days since 1970-01-01. Date64: floored days floor(ms / 86400000).
+       - Time32 / Time64 / Timestamp (any unit/timezone): exact instant in the described unit.
+       - Decimal128: signed 128-bit two's-complement unscaled integer.
+       - IntervalMonthDayNano: 128-bit signed (months * 30 + days) * 86400000000 + (nanos / 1000)
+         microseconds (nanos / 1000 truncated toward zero).
+       Note: dropping rows that belong in the top order_limit (e.g. emitting fewer than
+       order_limit matching rows when more exist) cannot be detected by the host. */
+    uint64_t order_count;
+    uint64_t order_size; /* sizeof(ib_rs_order_key); libraries must step order_keys by this stride */
+    const ib_rs_order_key *order_keys;
+    uint64_t order_limit; /* Top-N row count already including OFFSET (n + m) */
+    uint64_t order_flags; /* Bitmask of IB_RS_ORDER_* */
 } ib_rs_scan_request;
 
 typedef struct {
     uint64_t size; /* sizeof(ib_rs_scan_reply) */
-    /* May only be set to 1 when req->has_limit == 1 AND every offered filter
-       is marked IB_RS_FILTER_EXACT. */
+    /* May only be set to 1 when req->has_limit == 1 (unordered limit) AND every offered
+       filter is marked IB_RS_FILTER_EXACT. Must remain 0 for ordered LIMIT (order_count > 0). */
     uint8_t limit_applied;
     uint8_t reserved[7];
     /* Host-allocated array of req->filter_count bytes, zeroed (IB_RS_FILTER_REFUSED). */
@@ -426,7 +483,7 @@ typedef struct {
    All nine callbacks are required (non-NULL). Every error buffer is char[IB_ERROR_SIZE]. */
 typedef struct {
     uint64_t size;      /* sizeof(ib_row_source); allows appending callbacks in later versions */
-    uint64_t abilities; /* Bitmask of IB_RS_FILTERS | IB_RS_LIMIT | IB_RS_FLAT_BATCH */
+    uint64_t abilities; /* Bitmask of IB_RS_FILTERS | IB_RS_LIMIT | IB_RS_FLAT_BATCH | IB_RS_ORDER_LIMIT */
     void *user;         /* Passed to open(); must remain live until ib_extension.close(user) */
 
     /* Starts a table open job. Returns 1 and writes *job_out != NULL, or 0 with error.
