@@ -537,14 +537,6 @@ pub fn probe_row_scan(
 
 // ---- Multi-worker execution of `Relation.Rows` into `Sink` ----
 
-/// Cached flat dictionary mapping for one output column on one worker.
-/// Invalidated whenever `table_gen` advances (i.e. after `drop_outgrown` clears/replaces `w.tables`).
-priv struct FlatDictCache {
-    priv dict_id: u64 = 0,
-    priv table_gen: u64 = 0,
-    priv map: Vec<u32> = [],
-}
-
 /// Shared state coordinating all workers driving one row-source scan job.
 priv struct RowJobState {
     priv error: Option<ScanError> = .None,
@@ -745,8 +737,6 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
         let w: Worker<S> = new_worker<S>(indexed_spec, sink.fork())
         w.me = k + 1
         let table_gen: u64 = 1
-        let dict_caches: Vec<FlatDictCache> = [FlatDictCache {} for _ in indexed_spec.columns]
-        let nested_buf: Vec<u8> = []
         pool.with<()>(k, |mut io: objstore.Loop| {
             let local_io: LocalIoState = LocalIoState {}
             defer close_local_io(move local_io)
@@ -819,59 +809,6 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
                             mut table_gen,
                             pool,
                         )
-                        if del_res is .Err(e) {
-                            stop_row_job(wait, row.source, scan_job, .Some(e))
-                            break
-                        }
-                        if pending.len() > 0 {
-                            let polled: Result<(u64, u64), ScanError> = try poll_pending_remote(row.source, scan_job, mut io, mut next_loop_id, mut pending)
-                            match polled {
-                                .Ok((del_rem, fin_rem)) => {
-                                    if fin_rem > 0 { let _ = wait.inflight.fetch_sub(fin_rem, .AcqRel) }
-                                    if del_rem > 0 { wake_if_waiting(wait) }
-                                }
-                                .Err(e) => {
-                                    stop_row_job(wait, row.source, scan_job, .Some(e))
-                                    break
-                                }
-                            }
-                        }
-                        let drained_r: Result<(u64, u64), ScanError> = try drain_row_reads(row.name, row.source, scan_job, row.opened_remote, row.reach, mut local_io, mut io, mut next_loop_id, mut pending, max_inflight)
-                        match drained_r {
-                            .Ok((done_now, queued)) => {
-                                if queued > 0 { let _ = wait.inflight.fetch_add(queued, .AcqRel) }
-                                if done_now > 0 { wake_if_waiting(wait) }
-                            }
-                            .Err(e) => {
-                                stop_row_job(wait, row.source, scan_job, .Some(e))
-                                break
-                            }
-                        }
-                        if w.sink.full(shared) {
-                            stop_row_job(wait, row.source, scan_job, .None)
-                            break
-                        }
-                        if pool.stopped() {
-                            stop_row_job(wait, row.source, scan_job, .Some(.Cancelled))
-                            break
-                        }
-                    }
-                    .Rows(raw_batch) => {
-                        wake_if_waiting(wait)
-                        idle_waits = 0
-                        let valid_res: Result<rowsource.DecodedBatch, rowsource.Error> = try rowsource.validate_batch(move raw_batch, expected, allow_flat)
-                        let batch: rowsource.DecodedBatch = match move valid_res {
-                            .Ok(b) => move b,
-                            .Err(e) => {
-                                stop_row_job(wait, row.source, scan_job, .Some(row_source_scan_error(row.name, e)))
-                                break
-                            }
-                        }
-                        if opt.memory > 0 && opt.memory != std.u64.MAX && batch.bytes > opt.memory {
-                            stop_row_job(wait, row.source, scan_job, .Some(.Memory { what: "a batch from read_${row.name} (${batch.bytes} bytes) exceeds the memory budget (${opt.memory} bytes)" }))
-                            break
-                        }
-                        let del_res: Result<(), ScanError> = try deliver_decoded_batch<C, S>(mut w, shared, indexed_spec, expected, batch, mut table_gen, mut dict_caches, mut nested_buf, pool)
                         if del_res is .Err(e) {
                             stop_row_job(wait, row.source, scan_job, .Some(e))
                             break
@@ -1081,11 +1018,7 @@ pub fn run_row_scan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable 
     ScanResult<S> { sink: move final_w.sink, tables: move final_w.tables, stats: final_w.stats, urls: [], whole: [] }
 }
 
-// ---- Arrow & flat batch conversion into `scan.Batch` + `parquet.StrTable` ----
-
-priv fn intern_bytes(mut tbl: parquet.StrTable, bs: [u8]) -> u32 {
-    if tbl.loose { tbl.add(bs) } else { tbl.intern(bs) }
-}
+// ---- Batch selection and filtering helpers for direct row-source delivery ----
 
 priv fn set_chunk_sel(mut sel: Vec<u64>, chunk: u64) {
     let full: u64 = chunk / 64
@@ -1095,23 +1028,6 @@ priv fn set_chunk_sel(mut sel: Vec<u64>, chunk: u64) {
         sel[full] = if rem == 0 { 0 } else { (1u64 << rem) - 1 }
         for i in full + 1..parquet.BATCH_WORDS { sel[i] = 0 }
     }
-}
-
-priv fn ensure_valid_words(mut b: Batch, c: u64) {
-    rowsource.ensure_valid_words(mut b.valid, c)
-}
-
-priv fn ensure_high_words(mut b: Batch, c: u64) {
-    rowsource.ensure_high_words(mut b.high, c)
-}
-
-priv fn find_one_of(one_of: [Vec<u8>], bs: [u8]) -> Option<u32> {
-    rowsource.find_one_of(one_of, bs)
-}
-
-@inline
-priv fn clear_sel_bit(mut sel: Vec<u64>, r: u64) {
-    rowsource.clear_sel_bit(mut sel, r)
 }
 
 priv fn count_sel_bits(sel: [u64], chunk: u64) -> u64 {
@@ -1281,190 +1197,6 @@ priv fn deliver_direct_batch<C, S: Sink<C>>(
             w.stats.rows_out += kept
         }
         start += chunk
-    }
-}
-
-/// Splits `decoded` into `<= parquet.BATCH` chunks, populates `w.batch` and `w.tables`,
-/// applies `ScanSpec` contract filters (`one_of`, `ranges`, `members`), drops outgrown loose
-/// string tables between chunks (advancing `table_gen`), interns Arrow dictionaries once per batch
-/// (or per `table_gen`), and delivers non-empty chunks to `w.sink.batch`.
-priv fn deliver_decoded_batch<C, S: Sink<C>>(
-    mut w: Worker<S>,
-    shared: C,
-    spec: ScanSpec,
-    expected: [arrow.Field],
-    decoded: rowsource.DecodedBatch,
-    mut table_gen: u64,
-    mut dict_caches: Vec<FlatDictCache>,
-    mut nested_buf: Vec<u8>,
-    pool: objstore.Pool,
-) needs { std.sys.Fs } fails { ScanError } {
-    let total: u64 = decoded.n_rows
-    if total == 0 { return }
-    w.stats.rows_in += total
-    w.stats.early += decoded.bytes
-
-    let arrow_dict_maps: Vec<Vec<u32>> = [[] for _ in decoded.cols]
-    let arrow_dict_gens: Vec<u64> = [0 for _ in decoded.cols]
-
-    let start: u64 = 0
-    while start < total {
-        if pool.stopped() || w.sink.full(shared) { return }
-        if drop_outgrown(mut w, shared) { table_gen += 1 }
-        let chunk: u64 = std.num.min(parquet.BATCH, total - start)
-        w.batch.n = chunk
-        w.batch.file = 0
-        w.batch.screened = false
-        w.batch.first_look = false
-        set_chunk_sel(mut w.batch.sel, chunk)
-
-        for c in 0..decoded.cols.len() {
-            fill_batch_col(
-                mut w.batch,
-                mut w.tables,
-                c,
-                spec.columns[c],
-                expected[c].data_type,
-                decoded.cols[c],
-                start,
-                chunk,
-                table_gen,
-                mut dict_caches[c],
-                mut arrow_dict_maps[c],
-                mut arrow_dict_gens[c],
-                mut nested_buf,
-            )?
-        }
-
-        if spec.ranges.len() > 0 || spec.members.len() > 0 {
-            apply_spec_filters(spec, mut w.batch, chunk)
-        }
-        let kept: u64 = count_sel_bits(w.batch.sel, chunk)
-        if kept > 0 {
-            w.sink.batch(shared, w.batch, w.tables)
-            write_due<C, S>(mut w.sink, shared)
-            w.stats.rows_out += kept
-        }
-        start += chunk
-    }
-}
-
-@overflow(wrap)
-priv fn fill_batch_col(
-    mut b: Batch,
-    mut tables: Vec<parquet.StrTable>,
-    c: u64,
-    col_spec: Column,
-    expected_dt: arrow.DataType,
-    col: rowsource.DecodedCol,
-    start: u64,
-    chunk: u64,
-    table_gen: u64,
-    mut dict_cache: FlatDictCache,
-    mut arrow_dict_map: Vec<u32>,
-    mut arrow_dict_gen: u64,
-    mut nested_buf: Vec<u8>,
-) fails { ScanError } {
-    b.has_nulls[c] = false
-    let has_one_of: bool = col_spec.one_of.len() > 0
-    match col {
-        .Int64 { values, valid } => {
-            if valid is .Some(bm) {
-                ensure_valid_words(mut b, c)
-                b.has_nulls[c] = rowsource.fill_valid_from_bytes(bm, start, chunk, mut b.valid[c])
-            }
-            for r in 0..chunk { b.ints[c][r] = values[start + r] }
-        }
-        .Double { values, valid } => {
-            if valid is .Some(bm) {
-                ensure_valid_words(mut b, c)
-                b.has_nulls[c] = rowsource.fill_valid_from_bytes(bm, start, chunk, mut b.valid[c])
-            }
-            for r in 0..chunk { b.ints[c][r] = values[start + r] }
-        }
-        .FlatPrim { raw, valid, .. } => {
-            let has_null: bool = false
-            if valid is .Some(bm) {
-                ensure_valid_words(mut b, c)
-                has_null = rowsource.fill_valid_from_bytes(bm, start, chunk, mut b.valid[c])
-                b.has_nulls[c] = has_null
-            }
-            if col_spec.wide { ensure_high_words(mut b, c) }
-            rowsource.fill_prim_bytes(expected_dt, raw, start, chunk, rowsource.PrimFlags { wide: col_spec.wide, has_null: has_null }, b.valid[c], mut b.ints[c], mut b.high[c]) catch { e => fail row_source_scan_error("", e) }
-        }
-        .String { offsets, bytes, valid } => {
-            for r in 0..chunk {
-                let row: u64 = start + r
-                if !rowsource.bit_valid(valid, row) {
-                    b.ids[c][r] = parquet.NULL_ID
-                    if has_one_of { clear_sel_bit(mut b.sel, r) }
-                } else {
-                    let lo: u64 = offsets[row].to_u64()
-                    let hi: u64 = offsets[row + 1].to_u64()
-                    if has_one_of {
-                        match find_one_of(col_spec.one_of, bytes[lo..hi]) {
-                            .Some(idx) => { b.ids[c][r] = idx }
-                            .None => {
-                                b.ids[c][r] = parquet.NULL_ID
-                                clear_sel_bit(mut b.sel, r)
-                            }
-                        }
-                    } else {
-                        b.ids[c][r] = intern_bytes(mut tables[c], bytes[lo..hi])
-                    }
-                }
-            }
-        }
-        .DictString { codes, dict_offsets, dict_bytes, valid, dict_id } => {
-            let dict_len: u64 = dict_offsets.len() - 1
-            let reuse: bool = dict_id != 0 && dict_cache.dict_id == dict_id && dict_cache.table_gen == table_gen && dict_cache.map.len() == dict_len
-            if !reuse {
-                dict_cache.map.clear()
-                for d in 0..dict_len {
-                    let lo: u64 = dict_offsets[d].to_u64()
-                    let hi: u64 = dict_offsets[d + 1].to_u64()
-                    if has_one_of {
-                        dict_cache.map.push(find_one_of(col_spec.one_of, dict_bytes[lo..hi]) ?? parquet.NULL_ID)
-                    } else {
-                        dict_cache.map.push(intern_bytes(mut tables[c], dict_bytes[lo..hi]))
-                    }
-                }
-                dict_cache.dict_id = dict_id
-                dict_cache.table_gen = table_gen
-            }
-            for r in 0..chunk {
-                let row: u64 = start + r
-                if !rowsource.bit_valid(valid, row) {
-                    b.ids[c][r] = parquet.NULL_ID
-                    if has_one_of { clear_sel_bit(mut b.sel, r) }
-                } else {
-                    let id: u32 = dict_cache.map[codes[row].to_u64()]
-                    b.ids[c][r] = id
-                    if has_one_of && id == parquet.NULL_ID { clear_sel_bit(mut b.sel, r) }
-                }
-            }
-        }
-        .Arrow(arr) => {
-            let target = rowsource.ColTarget { is_str: col_spec.kind == .Str, wide: col_spec.wide, one_of: col_spec.one_of.clone() }
-            rowsource.fill_arrow_col(
-                c,
-                target,
-                arr,
-                start,
-                chunk,
-                table_gen,
-                mut b.sel,
-                mut b.ints,
-                mut b.high,
-                mut b.ids,
-                mut b.has_nulls,
-                mut b.valid,
-                mut tables,
-                mut arrow_dict_map,
-                mut arrow_dict_gen,
-                mut nested_buf,
-            ) catch { e => fail row_source_scan_error("", e) }
-        }
     }
 }
 
