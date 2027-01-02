@@ -419,27 +419,66 @@ priv fn run_other_statement(j: Job, s: sql.Statement, mut lake: Lake, pool: objs
     }
 }
 
-/// Carries out an INSERT, DELETE, UPDATE or MERGE.
+/// Carries out an INSERT, DELETE, UPDATE or MERGE. In a transaction it has one try, as it would see the same version again. The statements of triggers
+/// are there, and they nest, so nothing that takes more of the stack belongs here.
 priv fn change_rows(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    if s is .Insert { conflict, .. } { if conflict.len() > 0 { return change_rows_with_triggers(j, upsert(j, s, mut lake, pool)?, true, mut lake, pool)? } }
-    change_rows_with_triggers(j, s, false, mut lake, pool)?
+    if lake.turn is .None { return change_rows_again(j, s, mut lake, pool)? }
+    let lost: bool = false
+    if s is .Insert { conflict, .. } { if conflict.len() > 0 { return change_rows_with_triggers(j, upsert(j, s, mut lake, pool)?, true, mut lost, mut lake, pool)? } }
+    change_rows_with_triggers(j, s, false, mut lost, mut lake, pool)?
 }
 
+/// The same outside a transaction. A statement that loses to another writer runs again from the start, so that triggers and constraints that came
+/// meanwhile count, and ON CONFLICT goes by the keys that the table has now.
+@inline(never)
+priv fn change_rows_again(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let since: u64 = std.sys.Clock.now()
+    let k: u64 = 0
+    loop {
+        k += 1
+        let lost: bool = false
+        let done: Result<Answer, Error> = try change_rows_once(j, s, mut lost, mut lake, pool)
+        match move done {
+            .Ok(a) => return a,
+            .Err(e) => if !lost || has_set(pool) || k >= KEY_TRIES && !ledger.in_time(since) { fail e },
+        }
+        lake.note_loss(dml_event(s)?.0)
+        ledger.wait_turn() catch { e => fail ledger_error(e) }
+    }
+}
+
+/// One try, which sets `lost` if nothing was changed since another writer was faster.
+@inline(never)
+priv fn change_rows_once(j: Job, s: sql.Statement, mut lost: bool, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Insert { name, conflict, .. } = s else { return change_rows_with_triggers(j, s, false, mut lost, mut lake, pool)? }
+    if conflict.len() == 0 { return change_rows_with_triggers(j, s, false, mut lost, mut lake, pool)? }
+    // What it is written out as goes by the keys, so it has to run on the same version of the table.
+    if lake.turn is .None { return change_keyed(j, s, open_rows(name, mut lake, pool)?, mut lost, mut lake, pool)? }
+    change_rows_with_triggers(j, upsert(j, s, mut lake, pool)?, true, mut lost, mut lake, pool)?
+}
+
+/// Whether `e` says that another writer was faster, and the statement isn't in a transaction, which would see the same version again.
+priv fn lost_to_another(e: Error, lake: Lake) -> bool { lake.turn is .None && e is .Ledger { error: .Conflict { .. } } }
+
 /// Carries out an INSERT, DELETE, UPDATE or MERGE without trigger wrapping (called after triggers are checked or inside the trigger turn).
-priv fn change_rows_bare(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, capture: Capture = Capture {}, opened: Option<ledger.Open> = .None) -> Done needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+/// Sets `lost` as [[change_rows_once]] does, but not for what [[amend]] has tried again by itself.
+@inline(never)
+priv fn change_rows_bare(j: Job, s: sql.Statement, mut lost: bool, mut lake: Lake, pool: objstore.Pool, capture: Capture = Capture {}, opened: Option<ledger.Open> = .None) -> Done needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if s is .Insert { name, columns, by_name, query, alias, overwrite, .. } {
         let o: ledger.Open = if opened is .Some(have) { have.clone() } else { open_rows(name, mut lake, pool)? }
         if lake.turn is .None && changes_keys(s, o.table) {
-            let a: Answer = change_keyed(j, s, o, mut lake, pool)?
+            let a: Answer = change_keyed(j, s, o, mut lost, mut lake, pool)?
             return Done { count: 0, rows: [move a] }
         }
         if overwrite { return overwrite_rows(j, name, columns, by_name, query, mut lake, pool, capture.new, .Some(o), alias)? }
-        return fill(j, mut o, name, columns, by_name, query, mut lake, pool, capture.new, alias)?
+        let filled: Result<Done, Error> = try fill(j, mut o, name, columns, by_name, query, mut lake, pool, capture.new, alias)
+        if filled is .Err(e) { lost = lost_to_another(e, lake) }
+        return (move filled)?
     }
     let keyed: Option<ledger.Open> = .None
     let done: Done = amend(j, s, mut keyed, mut lake, pool, capture, opened)?
     if keyed is .Some(o) {
-        let a: Answer = change_keyed(j, s, o, mut lake, pool)?
+        let a: Answer = change_keyed(j, s, o, mut lost, mut lake, pool)?
         return Done { count: 0, rows: [move a] }
     }
     done
@@ -689,8 +728,14 @@ priv fn fill(j: Job, mut o: ledger.Open, name: Vec<str>, columns: Vec<str>, by_n
     if d.count == 0 {
         if o.is_coming() { commit_none(mut o, mut lake, pool)? }
     } else {
-        let added: Vec<iceberg.FileRecord> = write_rows(a, Picked {}, fields, o, pool, j.limits.scan.workers)?
-        commit_rows(j, mut o, move added, [], mut lake, pool)?
+        let wrote: Result<(), Error> = try {
+            let added: Vec<iceberg.FileRecord> = write_rows(a, Picked {}, fields, o, pool, j.limits.scan.workers)?
+            commit_rows(j, mut o, move added, [], mut lake, pool)?
+        }
+        if wrote is .Err(e) {
+            a.close()
+            fail e.clone()
+        }
         follow_open(j, o, .Enough, mut lake, pool)
     }
     if j.returning.len() > 0 { d.rows.push(a.from(fields.len())) } else { a.close() }
