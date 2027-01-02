@@ -12,7 +12,7 @@ priv struct Scored {
 }
 
 /// The table with rows `offset..offset + limit` of `input` in the order of `keys`, or `.None` when they aren't
-/// ordered by a score over a table with a text index, or when too few rows have a word.
+/// ordered by a score over a table with a text index, or when rows without a word are needed too.
 priv fn ranked(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
@@ -20,11 +20,18 @@ priv fn ranked(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, 
     let .Some(.Scan { table, ids, fields, filter, extra }) = lone_scan(input) else { return .None }
     let .Some(score) = made_as(input, keys[0].id) else { return .None }
     let s = Scored {}
-    if score.typ != .Double || !idle(score, mut s) || s.words.len() == 0 { return .None }
-    if chosen(mut r, input, score, keys, limit, offset, pool)? is .Some(t) { return .Some(t) }
-    // What was found so is asked for again below.
+    if score.typ != .Double || !idle(score, mut s) || s.words.len() == 0 || r.ranking { return .None }
     let above: exec.Ex = exec.Ex { op: .Less, typ: .Bool, args: [double_const(0.0), exec.Ex.col(keys[0].id, .Double)] }
-    if input is .Filter { all, .. } && all.contains(above) { return .None }
+    // Where the filters leave only rows with a word, there are no others to fill up a short answer with.
+    let only_these: bool = (input is .Filter { all, .. } && all.contains(above)) || needs_a_word(input, score, s)
+    match chosen(mut r, input, score, keys, limit, offset, only_these, pool)? {
+        .Made(t) => return .Some(t),
+        .TooFew => {
+            r.trace.push(TOO_FEW.clone())
+            return .None
+        }
+        .Unsure => {}
+    }
     let more: Vec<(u64, u64)> = extra.clone()
     let any: Vec<exec.Ex> = []
     for c in 0..s.words.len() {
@@ -45,11 +52,87 @@ priv fn ranked(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, 
     let only: Vec<exec.Ex> = filter.clone()
     only.push(move one)
     let few: Plan = over_leaf(input, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move only, extra: move more })
+    r.ranking = true
     let p: Pipe = lower(mut r, .Sort { input: .Filter { input: move few, all: [move above] }, keys: keys.clone(), limit: .Some(limit), offset: offset }, [], pool)?
+    r.ranking = false
     let t: u64 = store(mut r, p, input.outputs(), pool)?
-    if r.ctx.rows(t) == limit { return .Some(t) }
-    r.trace.push("too few rows have a word of the score, so all are looked at")
+    if r.ctx.rows(t) == limit || only_these { return .Some(t) }
+    r.trace.push(TOO_FEW.clone())
     .None
+}
+
+priv const TOO_FEW: str = "too few rows have a word of the score, so all are looked at"
+
+/// Whether the filters of `input` leave only rows for which `score` is above 0, as they ask for one of its words.
+priv fn needs_a_word(input: Plan, score: exec.Ex, s: Scored) -> bool {
+    let .Some(.Scan { ids, fields, filter, extra, .. }) = lone_scan(input) else { return false }
+    let field_of: Map<u64, u64> = Map.new()
+    for i in 0..ids.len() { field_of.insert(ids[i], fields[i]) }
+    for (id, f) in extra { field_of.insert(id, f) }
+    // The fields that have a text in every row that is left.
+    let filled: Vec<u64> = []
+    let found: bool = false
+    for e in filter {
+        if e.op != .Call(.HasWords) || e.args[0].op != .Col { continue }
+        let .Some(f) = field_of.lookup(e.args[0].v.to_u64()) else { continue }
+        filled.push(f)
+        let scored: Vec<exec.Ex> = [w.clone() for (id, w) in s.words if field_of.lookup(id) == .Some(f)]
+        let shared: u64 = [1u64 for w in e.args[1..] if scored.contains(w)].len()
+        // 0 asks for any of the words.
+        if shared > 0 && (e.v != 0 || shared == e.args.len() - 1) { found = true }
+    }
+    found && adds_up(score, 1.0) && is_valued(score, [id for (id, f) in field_of.entries() if filled.contains(f)])
+}
+
+/// The least that the constant factors of a score may come to. With less the score of a row with a word may round to 0.
+priv const LEAST_FACTOR: f64 = 1e-100
+
+/// The least weight of a column of `bm25f`. A count times its weight is added to 1 and may get lost there, in a text far longer than the others.
+priv const LEAST_WEIGHT: f64 = 1e-3
+
+/// Whether `e`, which is [[idle]], is above 0 in every row with one of its words: no part takes anything off, and no factor, with those around it,
+/// which come to `by`, is so small that it rounds to 0.
+priv fn adds_up(e: exec.Ex, by: f64) -> bool {
+    match e.op {
+        .Const => double_of(e) is .Some(x) && x >= 0.0,
+        .Add => adds_up(e.args[0], by) && adds_up(e.args[1], by),
+        .Mul => {
+            let all: f64 = by
+            for a in e.args { if a.op == .Const { all *= double_of(a) ?? 0.0 } }
+            all >= LEAST_FACTOR && e.args.all(|a: exec.Ex| -> bool { a.op == .Const || adds_up(a, all) })
+        }
+        // What a condition compares are the counts that the score is made from: see [[idle]].
+        .Case if e.args.len() == 3 => (e.args[0].op != .Eq || weighs_enough(e.args[0].args[0])) && adds_up(e.args[1], by) && adds_up(e.args[2], by),
+        _ => true,
+    }
+}
+
+/// Whether all weights in `e`, which [[adds_counts]], are at least [[LEAST_WEIGHT]].
+priv fn weighs_enough(e: exec.Ex) -> bool {
+    match e.op {
+        .Add => weighs_enough(e.args[0]) && weighs_enough(e.args[1]),
+        .Mul => double_of(e.args[1]) is .Some(x) && x >= LEAST_WEIGHT && weighs_enough(e.args[0]),
+        .Case if e.args.len() == 3 => weighs_enough(e.args[1]) && weighs_enough(e.args[2]),
+        .Cast => weighs_enough(e.args[0]),
+        _ => true,
+    }
+}
+
+/// Whether `e` can't be null in rows where none of the columns `filled` is.
+priv fn is_valued(e: exec.Ex, filled: Vec<u64>) -> bool {
+    match e.op {
+        .Const => true,
+        .Col => filled.contains(e.v.to_u64()),
+        .Case if e.args.len() == 3 && e.args[0].op == .IsNull && e.args[0].args[0].op == .Col => {
+            let id: u64 = e.args[0].args[0].v.to_u64()
+            if !filled.contains(id) && !is_valued(e.args[1], filled) { return false }
+            let there: Vec<u64> = filled.clone()
+            there.push(id)
+            is_valued(e.args[2], there)
+        }
+        .Add | .Sub | .Mul | .Div | .Cast | .Case | .Eq | .Call(.CountWords) => for a in e.args { if !is_valued(a, filled) { break false } } else { true },
+        _ => false,
+    }
 }
 
 /// What column `id` of `p` is computed as, by projections and filters alone.

@@ -1,4 +1,4 @@
-# fields.py BIN SEED N: random bm25f rankings over two or three columns of a table made from that of mk.py, against the formula written again here,
+# fields.py BIN SEED N: random rankings by bm25f, and by weighted sums of bm25, over two or three columns of a table made from that of mk.py, against the formula written again here,
 # without indexes, with one on some of the columns, with one on each, and with rows added and deleted since. Prints for how many an index chose the rows.
 import csv,io,json,math,os,random,shutil,subprocess,sys,tempfile
 from collections import Counter
@@ -19,12 +19,19 @@ def load():
     for by,d in docs.items():
         for c in C:
             has=[x[c] for x in d.values() if x[c] is not None]; NN[c]=len(has); AVG[c]=sum(sum(x.values()) for x in has); DF[by,c]=Counter(w for x in has for w in x)
-def score(d,q,cols,ws,by):
+def bm25f(d,q,cols,ws,by):
     if all(d[c] is None for c in cols): return None
     n=max(NN[c] for c in cols); avg=sum(w*AVG[c] for c,w in zip(cols,ws))/n; size=sum(w*sum(d[c].values()) for c,w in zip(cols,ws) if d[c] is not None); s=0.0
     for t in q:
         tf=sum(w*d[c][t] for c,w in zip(cols,ws) if d[c] is not None)
         if tf: df=max(DF[by,c][t] for c in cols); x=math.log(1+(n-df+.5)/(df+.5)); s+=x-x/(1+tf/(1.2*(.25+.75*size/avg)))
+    return s
+def plus(d,q,cols,ws,by):
+    if any(d[c] is None for c in cols): return None
+    s=0.0
+    for c,w in zip(cols,ws):
+        for t in q:
+            if d[c][t]: n=NN[c]; x=math.log(1+(n-DF[by,c][t]+.5)/(DF[by,c][t]+.5)); s+=w*(x-x/(1+d[c][t]/(1.2*(.25+.75*sum(d[c].values())/(AVG[c]/n)))))
     return s
 load(); bad=0; chose=0
 STEPS=[[],['create index on two using text (title)'],['create index on two using text (body)','create index on two using text (tag)',"create index on two using text (title) with (stemmer = 'english')","create index on two using text (body) with (stemmer = 'english')"],
@@ -36,7 +43,8 @@ for k,step in enumerate(STEPS):
         cols=R.sample(C,R.choice([1,2,2,2,3])); ws=[R.choice([1,2,.5,3.25]) for _ in cols]; by=R.choice([None,None,'english']); some=R.random()<.3
         text=' '.join(R.choice(V[:30]) if R.random()<.4 else R.choice(V[:3000]) if R.random()<.7 else R.choice(V) for _ in range(R.randrange(1,4))); q=ref.stems(text,by)
         if some: ws=[1]*len(cols)
-        f=f"bm25f([{', '.join(cols)}], '{text}'"+('' if some else f", [{', '.join(map(str,ws))}]")+('' if by is None else f", '{by}'")+')'; n=R.choice([1,10,200]); low=R.random()<.3
+        f=f"bm25f([{', '.join(cols)}], '{text}'"+('' if some else f", [{', '.join(map(str,ws))}]")+('' if by is None else f", '{by}'")+')'; n=R.choice([1,10,200]); low=R.random()<.3; score=bm25f
+        if R.random()<.4: score=plus; f=' + '.join(f"{w} * bm25({c}, '{text}'"+('' if by is None else f", '{by}'")+')' for c,w in zip(cols,ws))
         sql=f"select id, {f} r from two"+(' where id % 4 = 1' if low else '')+f" order by r desc nulls last, id limit {n}"; r=run('--stats',sql)
         want=sorted((s is None,-(s or 0),i) for i,d in docs[by].items() if not low or i%4==1 for s in [score(d,q,cols,ws,by)])[:n]
         got=[(int(a),None if b=='NULL' or b=='' else float(b)) for a,b in list(csv.reader(io.StringIO(r.stdout)))[1:]]

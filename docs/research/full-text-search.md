@@ -125,7 +125,7 @@ Generally available since 26.2, read at 278376f.
 - Direct read puts a virtual boolean column in the place of the text column. For `LIKE` and the like the index is only a hint, used when it should leave under 20% of the rows.
 - Counts come from the index since 26.8. Intersection picks between leapfrogging and brute force. Headers, terms, absent terms and postings are cached.
 - Positions (PR 125630) come in blocks of 128 postings; those of rare terms are embedded. A phrase reads only the blocks that cover candidates.
-- BM25: counts and one-byte lengths are stored (PR 125775). The query side (PR 117519) is open, without pruning and with statistics per shard.
+- BM25: counts and one-byte lengths are stored from 27.1 on (PR 125775, merged on 17 December 2026 after 26.12 had branched). The query side (PR 117519) is open, without pruning and with statistics per shard.
 - Merges renumber rows. Functions: `hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase`, `bm25`.
 
 ### turbopuffer
