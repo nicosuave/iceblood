@@ -21,7 +21,8 @@ _Static_assert(sizeof(ib_rs_estimate) == 40, "ib_rs_estimate size");
 _Static_assert(sizeof(ib_rs_read_req) == 72, "ib_rs_read_req size");
 _Static_assert(sizeof(ib_rs_filter_value) == 48, "ib_rs_filter_value size");
 _Static_assert(sizeof(ib_rs_filter_spec) == 32, "ib_rs_filter_spec size");
-_Static_assert(sizeof(ib_rs_scan_request) == 80, "ib_rs_scan_request size");
+_Static_assert(sizeof(ib_rs_order_key) == 8, "ib_rs_order_key size");
+_Static_assert(sizeof(ib_rs_scan_request) == 120, "ib_rs_scan_request size");
 _Static_assert(sizeof(ib_rs_scan_reply) == 24, "ib_rs_scan_reply size");
 _Static_assert(sizeof(ib_rs_batch) == 64, "ib_rs_batch size");
 _Static_assert(sizeof(ib_rs_batch_col) == 272, "ib_rs_batch_col size");
@@ -59,7 +60,15 @@ enum {
     T_TIME32_S = 29,
     T_TIME32_MS = 30,
     T_TIMESTAMP_S = 31,
-    T_TIMESTAMP_MS = 32
+    T_TIMESTAMP_MS = 32,
+    T_DATE64 = 33
+};
+
+enum {
+    ORDER_MODE_PER_WORKER = 0,
+    ORDER_MODE_SCAN_WIDE = 1,
+    ORDER_MODE_IGNORE = 2,
+    ORDER_MODE_UNSORTED = 3
 };
 
 enum {
@@ -107,7 +116,8 @@ enum {
     BAD_DICT_VIEW_OFFSET = 27,
     BAD_DICT_VIEW_NEG_LEN = 28,
     BAD_DICT_VIEW_CODE = 29,
-    BAD_UNKNOWN_DICT_VIEW_REF = 30
+    BAD_UNKNOWN_DICT_VIEW_REF = 30,
+    BAD_ORDER_LIMIT = 31
 };
 
 /* ---- Global lifecycle and release counters ---- */
@@ -126,6 +136,8 @@ typedef struct {
     atomic_int_fast64_t bad_into_ptrs;
     atomic_int_fast64_t into_overflow;
     atomic_int_fast64_t cancelled_reads;
+    atomic_int_fast64_t order_pushes;
+    atomic_int_fast64_t rows_emitted;
     atomic_uint_fast64_t workers_mask;
     int parallel;
     int quiet;
@@ -224,6 +236,7 @@ typedef struct {
     char **urls;
     int mode;
     int fmode;
+    int order_mode;
     int bad;
     int use_into; /* 1 = supply req_out->into/into_size (default), 0 = NULL */
     int zero_dict_id; /* 1 = send dict_id = 0 (never cacheable) */
@@ -272,13 +285,42 @@ typedef struct {
     rsf_fval *vals;
 } rsf_filter;
 
+typedef struct {
+    const uint8_t *valid; /* NULL = all valid */
+    const uint8_t *body;
+    size_t body_len;
+} rsf_col_view;
+
+typedef struct {
+    uint32_t col;
+    uint8_t descending;
+    uint8_t nulls_first;
+} rsf_order_key;
+
+typedef struct {
+    uint32_t g;
+    uint32_t row;
+} rsf_topn_entry;
+
+typedef struct {
+    rsf_topn_entry *heap;
+    uint64_t len;
+    uint64_t cap;
+    uint64_t heap_alloc;
+    rsf_topn_entry *ties;
+    uint64_t ties_len;
+    uint64_t ties_cap;
+    int is_prefix;
+} rsf_topn;
+
 enum {
     RG_EMPTY = 0,
     RG_QUEUED = 1,
     RG_INFLIGHT = 2,
     RG_READY = 3,
     RG_CLAIMED = 4,
-    RG_DONE = 5
+    RG_DONE = 5,
+    RG_HELD = 6
 };
 
 typedef struct {
@@ -288,6 +330,7 @@ typedef struct {
     uint64_t buf_len;
     uint8_t *into_buf;
     uint64_t into_size;
+    rsf_col_view *ord_views; /* n_order entries when state == RG_HELD */
 } rsf_rg_slot;
 
 typedef struct {
@@ -299,6 +342,11 @@ typedef struct {
     uint32_t pos;
     int all_rows;
     uint64_t *last_dict_id; /* per projected column on this worker */
+    rsf_topn topn;
+    rsf_topn_entry *emit_entries;
+    uint64_t emit_len;
+    uint64_t emit_pos;
+    int emit_active;
 } rsf_worker_cur;
 
 typedef struct {
@@ -317,6 +365,14 @@ typedef struct {
     int exact_filters;
     int has_limit;
     uint64_t limit;
+    int has_order;
+    uint64_t n_order;
+    rsf_order_key *order_keys;
+    uint64_t order_limit;
+    int order_prefix;
+    uint64_t active_groups;
+    uint64_t groups_merged;
+    rsf_topn global_topn;
     atomic_uint_fast64_t emitted_rows;
     atomic_uint_fast64_t batches_out;
 
@@ -468,6 +524,7 @@ static int fill_col_schema(rsf_ext_state *ext, const rsf_col_def *c, struct Arro
     case T_FLOAT32: fmt = "f"; break;
     case T_FLOAT64: fmt = "g"; break;
     case T_DATE32: fmt = "tdD"; break;
+    case T_DATE64: fmt = "tdm"; break;
     case T_TIME32_S: fmt = "tts"; break;
     case T_TIME32_MS: fmt = "ttm"; break;
     case T_TIME64_US: fmt = "ttu"; break;
@@ -616,12 +673,6 @@ static int bytes_contains(const uint8_t *hay, size_t hlen, const uint8_t *ned, s
 }
 
 /* ---- Decoding one column span from a row-group buffer ---- */
-typedef struct {
-    const uint8_t *valid; /* NULL = all valid */
-    const uint8_t *body;
-    size_t body_len;
-} rsf_col_view;
-
 static int parse_col_view(const uint8_t *rg, uint64_t rg_len, rsf_col_span sp, uint32_t n_rows, rsf_col_view *out) {
     if ((uint64_t)sp.off + (uint64_t)sp.len > rg_len || sp.len < 1) return 0;
     const uint8_t *p = rg + sp.off;
@@ -1223,7 +1274,7 @@ static int build_arrow_col(rsf_ext_state *ext, const rsf_col_def *cd, const rsf_
     case T_INT16: case T_UINT16: ok = build_arrow_fixed(ext, cv, sel, n_sel, 2, 0, &out_col->arrow); break;
     case T_INT32: case T_UINT32: case T_FLOAT32: case T_DATE32: case T_TIME32_S: case T_TIME32_MS:
         ok = build_arrow_fixed(ext, cv, sel, n_sel, 4, 0, &out_col->arrow); break;
-    case T_INT64: case T_UINT64: case T_FLOAT64:
+    case T_INT64: case T_UINT64: case T_FLOAT64: case T_DATE64:
     case T_TIME64_US: case T_TIME64_NS:
     case T_TIMESTAMP_S: case T_TIMESTAMP_MS:
     case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS:
@@ -1266,7 +1317,7 @@ static int flat_prim_info(uint8_t tag, uint32_t *kind_out, size_t *width_out) {
     case T_INT16: *kind_out = IB_RS_COL_INT16; *width_out = 2; return 1;
     case T_INT32: case T_DATE32: case T_TIME32_S: case T_TIME32_MS:
         *kind_out = IB_RS_COL_INT32; *width_out = 4; return 1;
-    case T_INT64: case T_TIME64_US: case T_TIME64_NS:
+    case T_INT64: case T_DATE64: case T_TIME64_US: case T_TIME64_NS:
     case T_TIMESTAMP_S: case T_TIMESTAMP_MS:
     case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS:
         *kind_out = IB_RS_COL_INT64; *width_out = 8; return 1;
@@ -1638,6 +1689,307 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
     return 0;
 }
 
+/* ---- Ordered LIMIT (top-N) comparator and max-heap with prefix tie-keeping ---- */
+static int order_col_supported(uint8_t tag) {
+    switch (tag) {
+    case T_BOOL: case T_INT8: case T_INT16: case T_INT32: case T_INT64:
+    case T_UINT8: case T_UINT16: case T_UINT32: case T_UINT64:
+    case T_FLOAT32: case T_FLOAT64:
+    case T_DATE32: case T_DATE64:
+    case T_TIME32_S: case T_TIME32_MS: case T_TIME64_US: case T_TIME64_NS:
+    case T_TIMESTAMP_S: case T_TIMESTAMP_MS:
+    case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS:
+    case T_DECIMAL128: case T_INTERVAL_MDN:
+    case T_UTF8: case T_BINARY: case T_FIXED_BINARY: case T_DICT_UTF8:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int64_t date64_floor_day(int64_t ms) {
+    int64_t rem = ms % 86400000LL;
+    return ms / 86400000LL - (rem < 0 ? 1 : 0);
+}
+
+static void get_str_cell(const rsf_col_def *cd, const rsf_col_view *cv, uint32_t n_rows,
+                         uint32_t r, const uint8_t **ptr_out, size_t *len_out) {
+    if (cd->tag == T_FIXED_BINARY) {
+        *ptr_out = cv->body + (size_t)r * (size_t)cd->p1;
+        *len_out = (size_t)cd->p1;
+    } else if (cd->tag == T_DICT_UTF8) {
+        uint32_t dlen = rd_u32(cv->body);
+        const uint8_t *doff_p = cv->body + 4u;
+        uint32_t dbytes_len = rd_u32(doff_p + (size_t)dlen * 4u);
+        const uint8_t *dbytes = doff_p + (size_t)(dlen + 1u) * 4u;
+        const uint8_t *codes_p = dbytes + dbytes_len;
+        uint32_t code = rd_u32(codes_p + (size_t)r * 4u);
+        uint32_t lo = rd_u32(doff_p + (size_t)code * 4u);
+        uint32_t hi = rd_u32(doff_p + (size_t)(code + 1u) * 4u);
+        *ptr_out = dbytes + lo;
+        *len_out = (size_t)(hi - lo);
+    } else {
+        uint32_t lo = rd_u32(cv->body + (size_t)r * 4u);
+        uint32_t hi = rd_u32(cv->body + (size_t)(r + 1u) * 4u);
+        *ptr_out = cv->body + (size_t)(n_rows + 1u) * 4u + lo;
+        *len_out = (size_t)(hi - lo);
+    }
+}
+
+static int cmp_order_entries(const rsf_scan_job *s, rsf_topn_entry a, rsf_topn_entry b) {
+    const rsf_open_job *parent = s->parent;
+    const rsf_col_view *va = s->slots[a.g].ord_views;
+    const rsf_col_view *vb = s->slots[b.g].ord_views;
+    uint32_t na = parent->groups[a.g].n_rows;
+    uint32_t nb = parent->groups[b.g].n_rows;
+    for (uint64_t k = 0; k < s->n_order; k++) {
+        const rsf_order_key *ok = &s->order_keys[k];
+        const rsf_col_def *cd = &parent->cols[ok->col];
+        const rsf_col_view *ca = &va[k];
+        const rsf_col_view *cb = &vb[k];
+        int ha = bit_get(ca->valid, a.row);
+        int hb = bit_get(cb->valid, b.row);
+        if (!ha || !hb) {
+            if (!ha && !hb) continue;
+            int a_null = !ha;
+            return (a_null == (int)ok->nulls_first) ? -1 : 1;
+        }
+        int raw = 0;
+        switch (cd->tag) {
+        case T_BOOL: {
+            int xa = bit_get(ca->body, a.row);
+            int xb = bit_get(cb->body, b.row);
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_INT8: {
+            int8_t xa = (int8_t)ca->body[a.row];
+            int8_t xb = (int8_t)cb->body[b.row];
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_INT16: {
+            int16_t xa = (int16_t)rd_u16(ca->body + (size_t)a.row * 2u);
+            int16_t xb = (int16_t)rd_u16(cb->body + (size_t)b.row * 2u);
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_INT32: case T_DATE32: case T_TIME32_S: case T_TIME32_MS: {
+            int32_t xa = rd_i32(ca->body + (size_t)a.row * 4u);
+            int32_t xb = rd_i32(cb->body + (size_t)b.row * 4u);
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_INT64: case T_TIME64_US: case T_TIME64_NS:
+        case T_TIMESTAMP_S: case T_TIMESTAMP_MS:
+        case T_TIMESTAMP_US: case T_TIMESTAMPTZ_US: case T_TIMESTAMP_NS: case T_TIMESTAMPTZ_NS: {
+            int64_t xa = rd_i64(ca->body + (size_t)a.row * 8u);
+            int64_t xb = rd_i64(cb->body + (size_t)b.row * 8u);
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_DATE64: {
+            int64_t xa = date64_floor_day(rd_i64(ca->body + (size_t)a.row * 8u));
+            int64_t xb = date64_floor_day(rd_i64(cb->body + (size_t)b.row * 8u));
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_UINT8: {
+            uint8_t xa = ca->body[a.row];
+            uint8_t xb = cb->body[b.row];
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_UINT16: {
+            uint16_t xa = rd_u16(ca->body + (size_t)a.row * 2u);
+            uint16_t xb = rd_u16(cb->body + (size_t)b.row * 2u);
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_UINT32: {
+            uint32_t xa = rd_u32(ca->body + (size_t)a.row * 4u);
+            uint32_t xb = rd_u32(cb->body + (size_t)b.row * 4u);
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_UINT64: {
+            uint64_t xa = rd_u64(ca->body + (size_t)a.row * 8u);
+            uint64_t xb = rd_u64(cb->body + (size_t)b.row * 8u);
+            raw = (xa > xb) - (xa < xb);
+            break;
+        }
+        case T_FLOAT32: {
+            double xa = (double)rd_f32(ca->body + (size_t)a.row * 4u);
+            double xb = (double)rd_f32(cb->body + (size_t)b.row * 4u);
+            raw = cmp_total_f64(xa, xb);
+            break;
+        }
+        case T_FLOAT64: {
+            double xa = rd_f64(ca->body + (size_t)a.row * 8u);
+            double xb = rd_f64(cb->body + (size_t)b.row * 8u);
+            raw = cmp_total_f64(xa, xb);
+            break;
+        }
+        case T_DECIMAL128: {
+            uint64_t alo = rd_u64(ca->body + (size_t)a.row * 16u);
+            int64_t ahi = rd_i64(ca->body + (size_t)a.row * 16u + 8u);
+            uint64_t blo = rd_u64(cb->body + (size_t)b.row * 16u);
+            int64_t bhi = rd_i64(cb->body + (size_t)b.row * 16u + 8u);
+            raw = cmp_i128(ahi, alo, bhi, blo);
+            break;
+        }
+        case T_INTERVAL_MDN: {
+            int32_t am = rd_i32(ca->body + (size_t)a.row * 16u);
+            int32_t ad = rd_i32(ca->body + (size_t)a.row * 16u + 4u);
+            int64_t an = rd_i64(ca->body + (size_t)a.row * 16u + 8u);
+            int32_t bm = rd_i32(cb->body + (size_t)b.row * 16u);
+            int32_t bd = rd_i32(cb->body + (size_t)b.row * 16u + 4u);
+            int64_t bn = rd_i64(cb->body + (size_t)b.row * 16u + 8u);
+            __int128 ta = ((__int128)am * 30 + (__int128)ad) * (__int128)86400000000LL + (__int128)(an / 1000);
+            __int128 tb = ((__int128)bm * 30 + (__int128)bd) * (__int128)86400000000LL + (__int128)(bn / 1000);
+            raw = (ta > tb) - (ta < tb);
+            break;
+        }
+        case T_UTF8: case T_BINARY: case T_FIXED_BINARY: case T_DICT_UTF8: {
+            const uint8_t *pa = NULL, *pb = NULL;
+            size_t la = 0, lb = 0;
+            get_str_cell(cd, ca, na, a.row, &pa, &la);
+            get_str_cell(cd, cb, nb, b.row, &pb, &lb);
+            raw = cmp_bytes(pa, la, pb, lb);
+            break;
+        }
+        default:
+            raw = 0;
+            break;
+        }
+        if (raw != 0) return ok->descending ? -raw : raw;
+    }
+    return 0;
+}
+
+static void topn_free(rsf_topn *t) {
+    free(t->heap);
+    free(t->ties);
+    t->heap = NULL;
+    t->ties = NULL;
+    t->len = 0;
+    t->cap = 0;
+    t->heap_alloc = 0;
+    t->ties_len = 0;
+    t->ties_cap = 0;
+}
+
+static void topn_add_tie(rsf_topn *t, rsf_topn_entry e) {
+    if (t->ties_len == t->ties_cap) {
+        uint64_t nc = t->ties_cap ? t->ties_cap * 2u : 16u;
+        rsf_topn_entry *nt = (rsf_topn_entry *)realloc(t->ties, (size_t)nc * sizeof(rsf_topn_entry));
+        if (!nt) return;
+        t->ties = nt;
+        t->ties_cap = nc;
+    }
+    t->ties[t->ties_len++] = e;
+}
+
+static void topn_sift_up(rsf_topn *t, const rsf_scan_job *s, uint64_t idx) {
+    while (idx > 0) {
+        uint64_t p = (idx - 1u) / 2u;
+        if (cmp_order_entries(s, t->heap[idx], t->heap[p]) > 0) {
+            rsf_topn_entry tmp = t->heap[idx];
+            t->heap[idx] = t->heap[p];
+            t->heap[p] = tmp;
+            idx = p;
+        } else {
+            break;
+        }
+    }
+}
+
+static void topn_sift_down(rsf_topn *t, const rsf_scan_job *s, uint64_t idx) {
+    for (;;) {
+        uint64_t l = idx * 2u + 1u;
+        uint64_t r = l + 1u;
+        uint64_t big = idx;
+        if (l < t->len && cmp_order_entries(s, t->heap[l], t->heap[big]) > 0) big = l;
+        if (r < t->len && cmp_order_entries(s, t->heap[r], t->heap[big]) > 0) big = r;
+        if (big == idx) break;
+        rsf_topn_entry tmp = t->heap[idx];
+        t->heap[idx] = t->heap[big];
+        t->heap[big] = tmp;
+        idx = big;
+    }
+}
+
+static void topn_push(rsf_topn *t, const rsf_scan_job *s, uint32_t g, uint32_t row) {
+    rsf_topn_entry cand = { g, row };
+    if (t->cap == 0) return;
+    if (t->len < t->cap) {
+        if (t->len == t->heap_alloc) {
+            uint64_t nc = t->heap_alloc ? t->heap_alloc * 2u : 64u;
+            if (nc > t->cap) nc = t->cap;
+            rsf_topn_entry *nh = (rsf_topn_entry *)realloc(t->heap, (size_t)nc * sizeof(rsf_topn_entry));
+            if (!nh) return;
+            t->heap = nh;
+            t->heap_alloc = nc;
+        }
+        t->heap[t->len++] = cand;
+        topn_sift_up(t, s, t->len - 1u);
+        return;
+    }
+    int c = cmp_order_entries(s, cand, t->heap[0]);
+    if (c > 0) return;
+    if (c == 0) {
+        if (t->is_prefix) topn_add_tie(t, cand);
+        return;
+    }
+    rsf_topn_entry old_root = t->heap[0];
+    t->heap[0] = cand;
+    topn_sift_down(t, s, 0);
+    if (t->is_prefix) {
+        if (cmp_order_entries(s, old_root, t->heap[0]) == 0) {
+            topn_add_tie(t, old_root);
+        } else {
+            t->ties_len = 0;
+        }
+    }
+}
+
+static int cmp_entry_by_group(const void *pa, const void *pb) {
+    const rsf_topn_entry *a = (const rsf_topn_entry *)pa;
+    const rsf_topn_entry *b = (const rsf_topn_entry *)pb;
+    if (a->g != b->g) return a->g < b->g ? -1 : 1;
+    /* Deliberately reverse row order within a group so output is unsorted. */
+    if (a->row != b->row) return a->row > b->row ? -1 : 1;
+    return 0;
+}
+
+static void topn_build_emit(rsf_topn *t, int scramble, rsf_topn_entry **out_entries, uint64_t *out_len) {
+    uint64_t total = t->len + t->ties_len;
+    *out_entries = NULL;
+    *out_len = 0;
+    if (total == 0) return;
+    rsf_topn_entry *arr = (rsf_topn_entry *)malloc((size_t)total * sizeof(rsf_topn_entry));
+    if (!arr) return;
+    if (t->len > 0) memcpy(arr, t->heap, (size_t)t->len * sizeof(rsf_topn_entry));
+    if (t->ties_len > 0) memcpy(arr + t->len, t->ties, (size_t)t->ties_len * sizeof(rsf_topn_entry));
+    qsort(arr, (size_t)total, sizeof(rsf_topn_entry), cmp_entry_by_group);
+    if (scramble && total > 1) {
+        /* Scramble rows within each contiguous group run so host re-sort is always exercised. */
+        uint64_t i = 0;
+        while (i < total) {
+            uint64_t j = i + 1u;
+            while (j < total && arr[j].g == arr[i].g) j++;
+            for (uint64_t a = i, b = j - 1u; a < b; a++, b--) {
+                rsf_topn_entry tmp = arr[a];
+                arr[a] = arr[b];
+                arr[b] = tmp;
+            }
+            i = j;
+        }
+    }
+    *out_entries = arr;
+    *out_len = total;
+}
+
 /* ---- Footer parsing ---- */
 static int parse_footer(rsf_open_job *j, uint32_t file_idx, const uint8_t *data, size_t len) {
     size_t pos = 0;
@@ -1723,6 +2075,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
 
     int mode = MODE_AUTO;
     int fmode = FMODE_EXACT;
+    int order_mode = ORDER_MODE_PER_WORKER;
     int bad = BAD_NONE;
     int use_into = 1;
     int zero_dict_id = 0;
@@ -1741,6 +2094,12 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
             else if (opt_eq(options[i].value, "may_keep")) fmode = FMODE_MAY_KEEP;
             else if (opt_eq(options[i].value, "refuse")) fmode = FMODE_REFUSE;
             else { set_err(error, "rsf: unknown filter_mode"); return 0; }
+        } else if (opt_eq(options[i].key, "order_mode")) {
+            if (opt_eq(options[i].value, "per_worker")) order_mode = ORDER_MODE_PER_WORKER;
+            else if (opt_eq(options[i].value, "scan_wide")) order_mode = ORDER_MODE_SCAN_WIDE;
+            else if (opt_eq(options[i].value, "ignore")) order_mode = ORDER_MODE_IGNORE;
+            else if (opt_eq(options[i].value, "unsorted")) order_mode = ORDER_MODE_UNSORTED;
+            else { set_err(error, "rsf: unknown order_mode"); return 0; }
         } else if (opt_eq(options[i].key, "bad")) {
             if (opt_eq(options[i].value, "wrong_count")) bad = BAD_WRONG_COUNT;
             else if (opt_eq(options[i].value, "wrong_null_count")) bad = BAD_WRONG_NULL_COUNT;
@@ -1772,6 +2131,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
             else if (opt_eq(options[i].value, "bad_dict_view_neg_len")) bad = BAD_DICT_VIEW_NEG_LEN;
             else if (opt_eq(options[i].value, "bad_dict_view_code")) bad = BAD_DICT_VIEW_CODE;
             else if (opt_eq(options[i].value, "unknown_dict_view_ref")) bad = BAD_UNKNOWN_DICT_VIEW_REF;
+            else if (opt_eq(options[i].value, "bad_order_limit")) bad = BAD_ORDER_LIMIT;
             else { set_err(error, "rsf: unknown bad switch"); return 0; }
         } else if (opt_eq(options[i].key, "dict_id")) {
             if (opt_eq(options[i].value, "reuse")) zero_dict_id = 0;
@@ -1815,6 +2175,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
     }
     j->mode = mode;
     j->fmode = fmode;
+    j->order_mode = order_mode;
     j->bad = bad;
     j->use_into = use_into;
     j->zero_dict_id = zero_dict_id;
@@ -2018,15 +2379,52 @@ static int32_t cb_scan(void *table_job, const ib_rs_scan_request *req,
     s->exact_filters = (parent->fmode == FMODE_EXACT);
     uint8_t req_has_limit = IB_HAS(req, ib_rs_scan_request, has_limit) ? req->has_limit : 0;
     uint64_t req_limit = IB_HAS(req, ib_rs_scan_request, limit) ? req->limit : 0;
-    if (parent->bad == BAD_LIMIT) {
-        if (fcount > 0 && fstatus) fstatus[0] = IB_RS_FILTER_REFUSED;
+    uint64_t req_ord_count = IB_HAS(req, ib_rs_scan_request, order_flags) ? req->order_count : 0;
+    uint64_t req_ord_size = IB_HAS(req, ib_rs_scan_request, order_flags) ? req->order_size : 0;
+    uint64_t req_ord_limit = IB_HAS(req, ib_rs_scan_request, order_flags) ? req->order_limit : 0;
+    uint64_t req_ord_flags = IB_HAS(req, ib_rs_scan_request, order_flags) ? req->order_flags : 0;
+    if (req_ord_count > 0 && req_ord_limit > 0) {
+        atomic_fetch_add(&parent->hdr.ext->order_pushes, 1);
+    }
+    if (parent->bad == BAD_LIMIT || (parent->bad == BAD_ORDER_LIMIT && req_ord_count > 0)) {
+        if (parent->bad == BAD_LIMIT && fcount > 0 && fstatus) fstatus[0] = IB_RS_FILTER_REFUSED;
         if (IB_HAS(reply, ib_rs_scan_reply, limit_applied)) reply->limit_applied = 1; /* intentionally violates contract */
-    } else if (req_has_limit && all_exact) {
+    } else if (req_has_limit && req_ord_count == 0 && all_exact) {
         if (IB_HAS(reply, ib_rs_scan_reply, limit_applied)) reply->limit_applied = 1;
         s->has_limit = 1;
         s->limit = req_limit;
     } else {
         if (IB_HAS(reply, ib_rs_scan_reply, limit_applied)) reply->limit_applied = 0;
+    }
+
+    int ord_flags_ok = (req_ord_flags & ~(uint64_t)IB_RS_ORDER_PREFIX) == 0;
+    if (req_ord_count > 0 && req_ord_limit > 0 && req->order_keys != NULL &&
+        IB_ELEM_HAS(req_ord_size, ib_rs_order_key, nulls_first) &&
+        all_exact && ord_flags_ok && parent->order_mode != ORDER_MODE_IGNORE) {
+        int keys_ok = 1;
+        s->order_keys = (rsf_order_key *)calloc((size_t)req_ord_count, sizeof(rsf_order_key));
+        for (uint64_t k = 0; k < req_ord_count; k++) {
+            const ib_rs_order_key *ok =
+                (const ib_rs_order_key *)((const uint8_t *)req->order_keys + (size_t)k * (size_t)req_ord_size);
+            if (ok->column >= parent->num_cols || !order_col_supported(parent->cols[ok->column].tag)) {
+                keys_ok = 0;
+                break;
+            }
+            s->order_keys[k].col = ok->column;
+            s->order_keys[k].descending = ok->descending ? 1u : 0u;
+            s->order_keys[k].nulls_first = ok->nulls_first ? 1u : 0u;
+        }
+        if (keys_ok) {
+            s->has_order = 1;
+            s->n_order = req_ord_count;
+            s->order_limit = req_ord_limit;
+            s->order_prefix = (req_ord_flags & (uint64_t)IB_RS_ORDER_PREFIX) != 0;
+            s->global_topn.cap = req_ord_limit;
+            s->global_topn.is_prefix = s->order_prefix;
+        } else {
+            free(s->order_keys);
+            s->order_keys = NULL;
+        }
     }
 
     s->next_req_id = 1;
@@ -2037,12 +2435,19 @@ static int32_t cb_scan(void *table_job, const ib_rs_scan_request *req,
         if (s->n_proj > 0) {
             s->wcur[w].last_dict_id = (uint64_t *)calloc((size_t)s->n_proj, sizeof(uint64_t));
         }
+        if (s->has_order) {
+            s->wcur[w].topn.cap = s->order_limit;
+            s->wcur[w].topn.is_prefix = s->order_prefix;
+        }
     }
+    s->active_groups = 0;
+    s->groups_merged = 0;
     for (uint64_t g = 0; g < parent->num_groups; g++) {
         if (parent->fmode != FMODE_REFUSE && !rg_may_match_filters(&parent->groups[g], parent, s->n_filters, s->filters)) {
             s->slots[g].state = RG_DONE; /* pruned whole row group */
         } else {
             s->slots[g].state = RG_EMPTY;
+            s->active_groups++;
         }
     }
     atomic_init(&s->emitted_rows, 0);
@@ -2080,7 +2485,171 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
     int all_rows = 1;
     int free_rg_on_release = 1;
 
-    if (wc->rg_buf != NULL && wc->pos < wc->n_sel) {
+    if (s->has_order) {
+        /* Ordered LIMIT (top-N) pruning path: per_worker or scan_wide/unsorted. */
+        if (wc->emit_active) {
+            if (wc->emit_pos >= wc->emit_len) return IB_RS_STEP_DONE;
+            uint32_t g0 = wc->emit_entries[wc->emit_pos].g;
+            uint64_t end = wc->emit_pos + 1u;
+            uint64_t max_take = parent->batch_rows > 0 ? parent->batch_rows : UINT64_MAX;
+            while (end < wc->emit_len && wc->emit_entries[end].g == g0 && (end - wc->emit_pos) < max_take) {
+                end++;
+            }
+            uint32_t cnt = (uint32_t)(end - wc->emit_pos);
+            free(wc->sel);
+            wc->sel = (uint32_t *)malloc((size_t)cnt * sizeof(uint32_t));
+            for (uint32_t i = 0; i < cnt; i++) wc->sel[i] = wc->emit_entries[wc->emit_pos + i].row;
+            wc->emit_pos = end;
+            claimed_g = g0;
+            rg_buf = s->slots[g0].buf;
+            rg_len = s->slots[g0].buf_len;
+            sel = wc->sel;
+            n_sel = cnt;
+            slice_start = 0;
+            slice_n = cnt;
+            all_rows = 0;
+            free_rg_on_release = 0; /* owned by s->slots[g0] until cb_close */
+        } else {
+            int any_pending = 0;
+            int queued_any = 0;
+            pthread_mutex_lock(&s->mu);
+            if (s->has_io_err) {
+                set_err(error, s->io_err);
+                pthread_mutex_unlock(&s->mu);
+                return IB_RS_STEP_ERROR;
+            }
+            if (s->cancelled) {
+                pthread_mutex_unlock(&s->mu);
+                return IB_RS_STEP_DONE;
+            }
+            uint64_t prefetch_target = (uint64_t)s->max_workers * 2u;
+            if (prefetch_target < 2) prefetch_target = 2;
+            uint64_t active = 0;
+            for (uint64_t g = 0; g < parent->num_groups; g++) {
+                if (s->slots[g].state == RG_QUEUED || s->slots[g].state == RG_INFLIGHT || s->slots[g].state == RG_READY) {
+                    active++;
+                }
+            }
+            while (active < prefetch_target && s->next_to_queue < parent->num_groups) {
+                uint64_t g = s->next_to_queue++;
+                if (s->slots[g].state == RG_EMPTY) {
+                    s->slots[g].state = RG_QUEUED;
+                    active++;
+                    queued_any = 1;
+                }
+            }
+            if (parent->bad == BAD_CANCEL_INFLIGHT && s->inflight_count > 0) {
+                pthread_mutex_unlock(&s->mu);
+                set_err(error, "rsf: injected error while reads in flight");
+                return IB_RS_STEP_ERROR;
+            }
+            for (uint64_t g = 0; g < parent->num_groups; g++) {
+                if (s->slots[g].state == RG_READY) {
+                    claimed_g = g;
+                    rg_buf = s->slots[g].buf;
+                    rg_len = s->slots[g].buf_len;
+                    s->slots[g].state = RG_HELD; /* keep buf alive for top-N comparisons and emission */
+                    break;
+                }
+            }
+            if (claimed_g == UINT64_MAX) {
+                for (uint64_t g = 0; g < parent->num_groups; g++) {
+                    int st = s->slots[g].state;
+                    if (st == RG_EMPTY || st == RG_QUEUED || st == RG_INFLIGHT || st == RG_READY) {
+                        any_pending = 1;
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&s->mu);
+
+            if (claimed_g == UINT64_MAX) {
+                if (any_pending) return queued_any ? IB_RS_STEP_MORE : IB_RS_STEP_WAIT;
+                if (parent->order_mode == ORDER_MODE_PER_WORKER) {
+                    topn_build_emit(&wc->topn, 1, &wc->emit_entries, &wc->emit_len);
+                    wc->emit_pos = 0;
+                    wc->emit_active = 1;
+                    return (wc->emit_len > 0) ? IB_RS_STEP_MORE : IB_RS_STEP_DONE;
+                }
+                /* In scan_wide/unsorted mode, the last worker to finish merging emits global_topn. */
+                return IB_RS_STEP_DONE;
+            }
+
+            const rsf_group_def *gd = &parent->groups[claimed_g];
+            uint32_t n_rows = gd->n_rows;
+            rsf_col_view *ov = (rsf_col_view *)calloc((size_t)s->n_order, sizeof(rsf_col_view));
+            for (uint64_t k = 0; k < s->n_order; k++) {
+                uint32_t col = s->order_keys[k].col;
+                if (!parse_col_view(rg_buf, rg_len, gd->cols[col], n_rows, &ov[k])) {
+                    free(ov);
+                    set_err(error, "rsf: corrupt order key column");
+                    return IB_RS_STEP_ERROR;
+                }
+            }
+            s->slots[claimed_g].ord_views = ov;
+
+            int any_active_filter = 0;
+            if (s->exact_filters) {
+                for (uint64_t fi = 0; fi < s->n_filters; fi++) {
+                    if (s->filters[fi].op != 0) { any_active_filter = 1; break; }
+                }
+            }
+            uint32_t *matched = NULL;
+            uint32_t n_matched = n_rows;
+            if (any_active_filter) {
+                matched = (uint32_t *)malloc((n_rows ? (size_t)n_rows : 1u) * sizeof(uint32_t));
+                rsf_col_view *fviews = (rsf_col_view *)calloc(parent->num_cols, sizeof(rsf_col_view));
+                for (uint64_t fi = 0; fi < s->n_filters; fi++) {
+                    if (s->filters[fi].op == 0) continue;
+                    uint32_t col = s->filters[fi].col;
+                    if (!parse_col_view(rg_buf, rg_len, gd->cols[col], n_rows, &fviews[col])) {
+                        free(fviews); free(matched);
+                        set_err(error, "rsf: corrupt row group column");
+                        return IB_RS_STEP_ERROR;
+                    }
+                }
+                n_matched = 0;
+                for (uint32_t r = 0; r < n_rows; r++) {
+                    int keep = 1;
+                    for (uint64_t fi = 0; fi < s->n_filters; fi++) {
+                        if (s->filters[fi].op == 0) continue;
+                        uint32_t col = s->filters[fi].col;
+                        if (!eval_one_filter_row(&parent->cols[col], &fviews[col], n_rows, r, &s->filters[fi])) {
+                            keep = 0;
+                            break;
+                        }
+                    }
+                    if (keep) matched[n_matched++] = r;
+                }
+                free(fviews);
+            }
+            if (parent->order_mode == ORDER_MODE_PER_WORKER) {
+                for (uint32_t i = 0; i < n_matched; i++) {
+                    uint32_t r = matched ? matched[i] : i;
+                    topn_push(&wc->topn, s, (uint32_t)claimed_g, r);
+                }
+                free(matched);
+                return IB_RS_STEP_MORE;
+            }
+            int is_last = 0;
+            pthread_mutex_lock(&s->mu);
+            for (uint32_t i = 0; i < n_matched; i++) {
+                uint32_t r = matched ? matched[i] : i;
+                topn_push(&s->global_topn, s, (uint32_t)claimed_g, r);
+            }
+            s->groups_merged++;
+            if (s->groups_merged == s->active_groups) {
+                is_last = 1;
+                topn_build_emit(&s->global_topn, 1, &wc->emit_entries, &wc->emit_len);
+                wc->emit_pos = 0;
+                wc->emit_active = 1;
+            }
+            pthread_mutex_unlock(&s->mu);
+            free(matched);
+            if (is_last && wc->emit_len == 0) return IB_RS_STEP_DONE;
+            return IB_RS_STEP_MORE;
+        }
+    } else if (wc->rg_buf != NULL && wc->pos < wc->n_sel) {
         claimed_g = wc->g;
         rg_buf = wc->rg_buf;
         rg_len = wc->rg_len;
@@ -2381,6 +2950,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
         free(wc->sel);
         wc->sel = NULL;
     }
+    atomic_fetch_add(&s->hdr.ext->rows_emitted, n_sel);
     return IB_RS_STEP_ROWS;
 }
 
@@ -2664,15 +3234,22 @@ static void cb_close(void *job) {
             free(s->filters[i].vals);
         }
         free(s->filters);
-        for (uint64_t g = 0; g < s->parent->num_groups; g++) free(s->slots[g].buf);
+        for (uint64_t g = 0; g < s->parent->num_groups; g++) {
+            free(s->slots[g].buf);
+            free(s->slots[g].ord_views);
+        }
         free(s->slots);
         free(s->id_to_group);
+        free(s->order_keys);
+        topn_free(&s->global_topn);
         if (s->wcur) {
             uint32_t nw = s->max_workers ? s->max_workers : 1u;
             for (uint32_t w = 0; w < nw; w++) {
                 free(s->wcur[w].rg_buf);
                 free(s->wcur[w].sel);
                 free(s->wcur[w].last_dict_id);
+                topn_free(&s->wcur[w].topn);
+                free(s->wcur[w].emit_entries);
             }
             free(s->wcur);
         }
@@ -2694,7 +3271,7 @@ static void ext_close(void *user) {
     rsf_instance *inst = (rsf_instance *)user;
     if (!inst) return;
     if (!inst->state.quiet) {
-        fprintf(stderr, "rsf close: %lld live jobs, %lld live schemas, %lld live arrays, %lld live batches, %lld double_closes, workers_mask=%llu, releases(schema=%lld array=%lld batch=%lld), reads(pulled=%lld done=%lld live_bufs=%lld bad_into=%lld overflow=%lld cancelled=%lld)\n",
+        fprintf(stderr, "rsf close: %lld live jobs, %lld live schemas, %lld live arrays, %lld live batches, %lld double_closes, workers_mask=%llu, releases(schema=%lld array=%lld batch=%lld), reads(pulled=%lld done=%lld live_bufs=%lld bad_into=%lld overflow=%lld cancelled=%lld), order(pushes=%lld rows=%lld)\n",
                 (long long)atomic_load(&inst->state.live_jobs),
                 (long long)atomic_load(&inst->state.live_schemas),
                 (long long)atomic_load(&inst->state.live_arrays),
@@ -2709,7 +3286,9 @@ static void ext_close(void *user) {
                 (long long)atomic_load(&inst->state.live_read_bufs),
                 (long long)atomic_load(&inst->state.bad_into_ptrs),
                 (long long)atomic_load(&inst->state.into_overflow),
-                (long long)atomic_load(&inst->state.cancelled_reads));
+                (long long)atomic_load(&inst->state.cancelled_reads),
+                (long long)atomic_load(&inst->state.order_pushes),
+                (long long)atomic_load(&inst->state.rows_emitted));
     }
     free(inst);
 }
@@ -2741,7 +3320,7 @@ const ib_extension *iceblood_extension_init_v1(uint64_t abi, const char *config,
     }
 
     inst->rs_desc.size = bad_size ? 16u : (uint64_t)sizeof(ib_row_source);
-    inst->rs_desc.abilities = IB_RS_FILTERS | IB_RS_LIMIT | IB_RS_FLAT_BATCH;
+    inst->rs_desc.abilities = IB_RS_FILTERS | IB_RS_LIMIT | IB_RS_FLAT_BATCH | IB_RS_ORDER_LIMIT;
     inst->rs_desc.user = &inst->state;
     inst->rs_desc.open = cb_open;
     inst->rs_desc.describe = cb_describe;
