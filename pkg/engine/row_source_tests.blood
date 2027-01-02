@@ -1,0 +1,285 @@
+/// End-to-end SQL, planner, filter/limit pushdown, and EXPLAIN tests for row-producing sources.
+namespace engine
+
+priv fn row_source_test_rows(n: u64) -> Vec<rowsource.MemRow> {
+    let tags: Vec<str> = ["alpha", "beta", "gamma", "delta"]
+    let out: Vec<rowsource.MemRow> = []
+    for i in 0..n {
+        let id: Option<i64> = if i % 23 == 0 { .None } else { .Some(i.to_i64()) }
+        let val: Option<f64> = if i % 19 == 0 {
+            .None
+        } else if i == 1 {
+            .Some(std.f64.from_bits(0x8000_0000_0000_0000u64)) // -0.0
+        } else if i == 2 {
+            .Some(0.0 / 0.0) // NaN
+        } else if i == 3 {
+            .Some(1.0 / 0.0) // +Inf
+        } else {
+            .Some((i.to_i64() - 100).to_f64() * 0.25)
+        }
+        let name: Option<str> = if i % 17 == 0 {
+            .None
+        } else if i % 10 == 0 {
+            .Some("pre_${i}_mid_end")
+        } else if i % 10 == 1 {
+            .Some("PRE_${i}_upper")
+        } else if i % 10 == 2 {
+            .Some("")
+        } else {
+            .Some("row_${i}_sub")
+        }
+        let tag: Option<str> = if i % 13 == 0 { .None } else { .Some(tags[i % 4].clone()) }
+        let day: Option<i32> = if i % 11 == 0 { .None } else { .Some(19500i32 + (i % 120).to_i32()) }
+        let price: Option<(i64, u64)> = if i % 15 == 0 {
+            .None
+        } else {
+            let cents: i64 = (i.to_i64() - 80) * 135
+            let hi: i64 = if cents < 0 { -1 } else { 0 }
+            .Some((hi, cents.to_u64()))
+        }
+        let nums: Option<Vec<Option<i64>>> = if i % 9 == 0 {
+            .None
+        } else if i % 9 == 1 {
+            .Some([])
+        } else {
+            .Some([.Some(i.to_i64()), .None, .Some(i.to_i64() * 3)])
+        }
+        out.push(rowsource.MemRow {
+            id: id,
+            val: val,
+            name: move name,
+            tag: move tag,
+            day: day,
+            price: price,
+            nums: move nums,
+        })
+    }
+    move out
+}
+
+priv fn run_lake_sql(
+    text: str,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    workers: u64 = 2,
+    memory: u64 = std.u64.MAX,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, objstore.Host, std.sys.Env } fails { Error } {
+    let opt = scan.ScanOptions { workers: workers }
+    let a: Answer = prepare_with(text, [], mut lake, pool, opt)?.run_within(pool, opt, memory, std.sys.temp_dir())?
+    let out: Vec<str> = []
+    for r in 0..a.rows() {
+        out.push(std.text.join([a.show(r, c) for c in 0..a.names.len()], "|"))
+    }
+    move out
+}
+
+priv fn explain_lake_sql(
+    text: str,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    workers: u64 = 2,
+) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let opt = scan.ScanOptions { workers: workers }
+    let p: Prepared = prepare_with(text, [], mut lake, pool, opt)?
+    p.explain()
+}
+
+test "Lake.register_row_source validates names, built-ins, and duplicates" {
+    let lake: Lake = Lake.folder(".")
+    let s1 = rowsource.SourceInfo { name: "my_src", id: rowsource.SourceId { handle: 1, abilities: 0 } }
+    let s1_same = rowsource.SourceInfo { name: "MY_SRC", id: rowsource.SourceId { handle: 1, abilities: 0 } }
+    let s1_diff = rowsource.SourceInfo { name: "my_src", id: rowsource.SourceId { handle: 2, abilities: 0 } }
+    lake.register_row_source(s1)?
+    // Idempotent re-registration with same provider succeeds.
+    lake.register_row_source(s1_same)?
+    // Different provider with same name fails.
+    assert (try lake.register_row_source(s1_diff)) is .Err(_)
+    // Invalid identifier names fail.
+    for bad in ["", "2bad", "a-b", "a.b"] {
+        assert (try lake.register_row_source(rowsource.SourceInfo { name: bad.clone(), id: rowsource.SourceId { handle: 9, abilities: 0 } })) is .Err(_)
+    }
+    // Built-in read_* names cannot be overridden.
+    for builtin in ["parquet", "csv", "json", "xlsx", "xml", "files"] {
+        assert (try lake.register_row_source(rowsource.SourceInfo { name: builtin.clone(), id: rowsource.SourceId { handle: 9, abilities: 0 } })) is .Err(_)
+    }
+}
+
+test "row source matches Parquet across filters, joins, aggregates, windows, modes, workers, and spill" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 8)?
+        defer pool.close()
+
+        let rows: Vec<rowsource.MemRow> = row_source_test_rows(320)
+        let ibr_path: str = "$d/data.ibr1"
+        let empty_ibr: str = "$d/empty.ibr1"
+        pool.put(ibr_path, rowsource.encode_ibr1(rows))?
+        pool.put(empty_ibr, rowsource.encode_ibr1([]))?
+
+        let lake: Lake = Lake.folder(d)
+        let src: rowsource.SourceInfo = rowsource.register_memory_source("memrows")
+        defer rowsource.unregister_memory_source(src.id)
+        lake.register_row_source(src)?
+
+        // Materialize an identical Parquet table from the row source itself so all 7 types
+        // (including -0.0, NaN, +Inf, Decimal128, Date32, List<Int64>) match bit-for-bit.
+        let pq_path: str = "$d/ref.parquet"
+        let empty_pq: str = "$d/empty.parquet"
+        let _ = execute("copy (select * from read_memrows('$ibr_path', mode := 'arrow')) to '$pq_path' (format parquet)", [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+        let _ = execute("copy (select * from read_memrows('$empty_ibr', mode := 'arrow')) to '$empty_pq' (format parquet)", [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+
+        let queries: Vec<str> = [
+            // Full scan & all 7 columns.
+            "select id, val, name, tag, day, price, nums from __SRC__ order by id nulls last, name nulls last",
+            // Integer & date filters (exact-eligible).
+            "select id, day from __SRC__ where id >= 50 and id < 120 and id <> 75 order by id",
+            "select id, tag from __SRC__ where id in (5, 10, 23, 99, 250) order by id",
+            "select id, tag from __SRC__ where id in (5, 10, null) order by id",
+            "select count(*), count(id), count(name), count(tag), count(day), count(price), count(nums) from __SRC__",
+            "select count(*) from __SRC__ where id is null",
+            "select count(*) from __SRC__ where id is not null and day >= date '2023-07-01'",
+            // String filters: prefix, substring, LIKE, starts_with, contains, empty string, case-insensitive collation.
+            "select id, name from __SRC__ where starts_with(name, 'pre_') order by id nulls last, name nulls last",
+            "select id, name from __SRC__ where contains(name, '_sub') order by id nulls last, name nulls last",
+            "select id, name from __SRC__ where name like 'pre_%' order by id nulls last, name nulls last",
+            "select id, name from __SRC__ where name like '%_mid_%' order by id nulls last, name nulls last",
+            "select id, name from __SRC__ where name like 'row_1_' order by id nulls last, name nulls last",
+            "select id, name from __SRC__ where name = '' order by id nulls last, name nulls last",
+            "select id, name from __SRC__ where name collate nocase = 'pre_10_mid_end' or name collate nocase = 'pre_11_upper' order by id nulls last, name nulls last",
+            // Float special values (-0.0, NaN, +Inf) and Decimal128 (non-exact residual).
+            "select id, val from __SRC__ where val = 0.0 order by id nulls last, val nulls last",
+            "select id, val from __SRC__ where isnan(val) order by id nulls last",
+            "select id, price from __SRC__ where price > 100.00 and price <= 250.00 order by id nulls last, price nulls last",
+            // CASE / OR / complex expressions (must never be dropped as exact).
+            "select id, tag from __SRC__ where (tag = 'alpha' or tag = 'gamma') and case when id is null then true else id % 3 = 0 end order by id nulls last, tag nulls last",
+            // Grouping, HAVING, DISTINCT.
+            "select tag, count(*), sum(id), min(day), max(price) from __SRC__ group by tag having count(*) > 10 order by tag nulls last",
+            "select distinct tag from __SRC__ order by tag nulls last",
+            // ORDER BY + LIMIT + OFFSET and windows.
+            "select id, price, tag from __SRC__ where price is not null order by price desc, id asc nulls last, tag asc nulls last limit 12 offset 5",
+            "select id, tag, row_number() over (partition by tag order by id nulls last, name nulls last) rn, sum(id) over (partition by tag order by id nulls last, name nulls last) rs from __SRC__ where id < 60 order by tag nulls last, rn",
+            // Self-join and subqueries.
+            "select a.id, b.tag from __SRC__ a join __SRC__ b on a.id = b.id + 5 where a.id < 40 order by a.id",
+            "select count(*) from __SRC__ a where exists (select 1 from __SRC__ b where b.tag = a.tag and b.id = 4)",
+            // List column expressions.
+            "select id, len(nums), nums[1] from __SRC__ where id < 30 order by id",
+        ]
+
+        // Compare Parquet against multiple row-source configurations (Arrow, Flat, Mixed, 8 workers,
+        // wait_often, never_exact, refuse_filters, lie_may_keep, batch_rows > 1024).
+        let configs: Vec<(str, u64, u64)> = [
+            ("mode := 'arrow', batch_rows := '32', chunk_bytes := '512'", 1, std.u64.MAX),
+            ("mode := 'flat', batch_rows := '25', chunk_bytes := '512'", 8, std.u64.MAX),
+            ("mode := 'mixed', batch_rows := '2500', wait_often := 'true'", 4, std.u64.MAX),
+            ("mode := 'flat', never_exact := 'true', batch_rows := '40'", 4, std.u64.MAX),
+            ("mode := 'arrow', refuse_filters := 'true', batch_rows := '40'", 2, std.u64.MAX),
+            ("mode := 'flat', lie_may_keep := 'true', batch_rows := '40'", 4, std.u64.MAX),
+        ]
+
+        for q in queries {
+            let pq_q: str = q.replace("__SRC__", "read_parquet('$pq_path')")
+            let want: Vec<str> = run_lake_sql(pq_q, mut lake, pool, 2)?
+            for (opts_str, workers, mem) in configs {
+                let rs_q: str = q.replace("__SRC__", "read_memrows('$ibr_path', $opts_str)")
+                let got: Vec<str> = run_lake_sql(rs_q, mut lake, pool, workers, mem)?
+                assert got == want
+            }
+        }
+
+        // Mixed Parquet + row-source join and UNION ALL.
+        let mixed_join_got: Vec<str> = run_lake_sql(
+            "select a.id, b.tag from read_memrows('$ibr_path', mode := 'flat') a join read_parquet('$pq_path') b on a.id = b.id where a.id < 25 order by a.id",
+            mut lake, pool, 4,
+        )?
+        let mixed_join_want: Vec<str> = run_lake_sql(
+            "select a.id, b.tag from read_parquet('$pq_path') a join read_parquet('$pq_path') b on a.id = b.id where a.id < 25 order by a.id",
+            mut lake, pool, 2,
+        )?
+        assert mixed_join_got == mixed_join_want
+
+        let union_got: Vec<str> = run_lake_sql(
+            "select count(*) from (select id from read_memrows('$ibr_path', mode := 'flat') union all select id from read_parquet('$pq_path'))",
+            mut lake, pool, 4,
+        )?
+        assert union_got == ["640"]
+
+        // Plain unordered LIMIT (pushes limit to row source).
+        let lim_got: Vec<str> = run_lake_sql(
+            "select id from read_memrows('$ibr_path', mode := 'flat', batch_rows := '7') where id >= 10 limit 15",
+            mut lake, pool, 4,
+        )?
+        assert lim_got.len() == 15
+
+        // Small memory budget exercising spill on ORDER BY / GROUP BY.
+        let spill_got: Vec<str> = run_lake_sql(
+            "select tag, count(*), sum(id) from read_memrows('$ibr_path', mode := 'flat', batch_rows := '32') group by tag order by tag nulls last",
+            mut lake, pool, 2, 2 * 1024 * 1024,
+        )?
+        let spill_want: Vec<str> = run_lake_sql(
+            "select tag, count(*), sum(id) from read_parquet('$pq_path') group by tag order by tag nulls last",
+            mut lake, pool, 2,
+        )?
+        assert spill_got == spill_want
+
+        // Empty table (0 rows) matches empty Parquet.
+        assert run_lake_sql("select count(*), sum(id) from read_memrows('$empty_ibr', mode := 'flat')", mut lake, pool, 2)? == ["0|NULL"]
+        assert run_lake_sql("select * from read_memrows('$empty_ibr', mode := 'arrow')", mut lake, pool, 2)?.len() == 0
+
+        // Lifecycle invariant: every open/scan job closed exactly once, zero double-closes.
+        let st: rowsource.MemStats = rowsource.memory_source_stats(src.id)
+        assert st.opens > 0 && st.scans > 0
+        assert st.closes == st.opens + st.scans
+        assert st.double_closes == 0
+    }
+}
+
+test "EXPLAIN shows row source name, projected columns, pushed filters, exactness, and pushed limit" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+
+        let ibr_path: str = "$d/exp.ibr1"
+        pool.put(ibr_path, rowsource.encode_ibr1(row_source_test_rows(50)))?
+
+        let lake: Lake = Lake.folder(d)
+        let src: rowsource.SourceInfo = rowsource.register_memory_source("memexp")
+        defer rowsource.unregister_memory_source(src.id)
+        lake.register_row_source(src)?
+
+        // Unknown row-source function name fails cleanly.
+        assert (try explain_lake_sql("select name from read_memrows_nope('$ibr_path')", mut lake, pool)) is .Err(_)
+
+        let p_exact: str = explain_lake_sql("select name from read_memexp('$ibr_path') where id >= 10 limit 5", mut lake, pool)?
+        assert p_exact.contains("scan read_memexp")
+        assert p_exact.contains("pushed=[")
+        assert p_exact.contains("(exact)")
+        assert p_exact.contains("limit=5")
+        assert !p_exact.contains(" where ")
+
+        // never_exact -> MayKeepMore: residual `where` stays and limit is NOT pushed to scan.
+        let p_may: str = explain_lake_sql("select name from read_memexp('$ibr_path', never_exact := 'true') where id >= 10 limit 5", mut lake, pool)?
+        assert p_may.contains("scan read_memexp")
+        assert p_may.contains("(may_keep_more)")
+        assert p_may.contains(" where ")
+        assert !p_may.contains("limit=5")
+
+        // Float filter: offered to source, NEVER dropped from residual `where` even if source reports Exact.
+        let p_float: str = explain_lake_sql("select id from read_memexp('$ibr_path') where val = 0.0", mut lake, pool)?
+        assert p_float.contains("scan read_memexp")
+        assert p_float.contains(" where ")
+
+        // Misbehaviour through full SQL fails cleanly and closes all jobs once.
+        rowsource.reset_memory_source_stats(src.id)
+        for bad_opt in ["fail_midway := 'true'", "bad_len := 'true'", "bad_type := 'true'", "bad_offsets := 'true', mode := 'flat'", "bad_dict := 'true', mode := 'flat'", "lie_exact_on_run := 'true'"] {
+            let res: Result<Vec<str>, Error> = try run_lake_sql("select id, val, name, tag from read_memexp('$ibr_path', batch_rows := '8', $bad_opt) where id >= 0", mut lake, pool, 2)
+            assert res is .Err(_)
+        }
+        let st: rowsource.MemStats = rowsource.memory_source_stats(src.id)
+        assert st.closes == st.opens + st.scans && st.double_closes == 0
+    }
+}

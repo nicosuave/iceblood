@@ -1,0 +1,1129 @@
+/// Pure-Blood in-process mock row-producing source for testing `pkg/scan` and `pkg/engine`.
+///
+/// Implements a compact binary file format (`IBR1` with a 20-byte `1RBI` footer) read strictly
+/// through `next_read` / `read_done` (`Size`, `Suffix`, `Range`, and `Whole`), covering all 7 test
+/// column types (`Int64`, `Float64`, `Utf8`, `Dictionary<UInt32, Utf8>`, `Date32`,
+/// `Decimal128(12, 2)`, `List<Int64>`), Arrow and flat batch modes, multi-worker batch partitioning,
+/// filter/limit negotiation, lifecycle counters, and fault-injection options.
+namespace rowsource
+
+/// One logical row in the `IBR1` mock dataset covering all 7 test types.
+pub struct MemRow {
+    pub id: Option<i64> = .None,
+    pub val: Option<f64> = .None,
+    pub name: Option<str> = .None,
+    pub tag: Option<str> = .None,
+    pub day: Option<i32> = .None,
+    /// Decimal128(12, 2) stored as two's-complement `(hi, lo)`.
+    pub price: Option<(i64, u64)> = .None,
+    /// Nullable list of nullable `Int64`.
+    pub nums: Option<Vec<Option<i64>>> = .None,
+}
+
+/// Telemetry and lifecycle counters recorded per registered memory source.
+@derive(Eq, Show)
+pub struct MemStats {
+    pub opens: u64 = 0,
+    pub describes: u64 = 0,
+    pub scans: u64 = 0,
+    pub cancels: u64 = 0,
+    pub closes: u64 = 0,
+    pub double_closes: u64 = 0,
+    pub reads_requested: u64 = 0,
+    pub reads_completed: u64 = 0,
+    pub steps: u64 = 0,
+    pub batches_emitted: u64 = 0,
+    pub rows_emitted: u64 = 0,
+    /// Bitmask of `worker` IDs (`1 << (worker & 63)`) observed in `step_scan`.
+    pub workers_mask: u64 = 0,
+}
+
+/// Returns the 7-column Arrow schema for `IBR1` files.
+pub fn mem_schema() -> Vec<arrow.Field> {
+    let tag_dt: arrow.DataType = .Dictionary {
+        key_type: .UInt32,
+        value_type: Box.new(arrow.DataType.Utf8),
+        ordered: false,
+    }
+    let item_field = arrow.Field { name: "item", data_type: .Int64, nullable: true }
+    let nums_dt: arrow.DataType = .List { item: Box.new(move item_field) }
+    [
+        arrow.Field { name: "id", data_type: .Int64, nullable: true },
+        arrow.Field { name: "val", data_type: .Float64, nullable: true },
+        arrow.Field { name: "name", data_type: .Utf8, nullable: true },
+        arrow.Field { name: "tag", data_type: move tag_dt, nullable: true },
+        arrow.Field { name: "day", data_type: .Date32, nullable: true },
+        arrow.Field { name: "price", data_type: .Decimal128 { precision: 12, scale: 2 }, nullable: true },
+        arrow.Field { name: "nums", data_type: move nums_dt, nullable: true },
+    ]
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8 { out.push(((v >> (i * 8)) & 255).to_u8()) }
+}
+
+/// Encodes `rows` into the `IBR1` binary format (12-byte header + rows + 20-byte `1RBI` footer).
+pub fn encode_ibr1(rows: [MemRow]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push('I')
+    out.push('B')
+    out.push('R')
+    out.push('1')
+    push_u64_le(mut out, rows.len())
+    for r in rows {
+        let flags: u8 = 0
+        if r.id is .Some(_) { flags = flags | 1 }
+        if r.val is .Some(_) { flags = flags | 2 }
+        if r.name is .Some(_) { flags = flags | 4 }
+        if r.tag is .Some(_) { flags = flags | 8 }
+        if r.day is .Some(_) { flags = flags | 16 }
+        if r.price is .Some(_) { flags = flags | 32 }
+        if r.nums is .Some(_) { flags = flags | 64 }
+        out.push(flags)
+        push_u64_le(mut out, (r.id ?? 0i64).to_u64())
+        push_u64_le(mut out, (r.val ?? 0.0).to_bits())
+        if r.name is .Some(s) {
+            let bs: [u8] = std.bytes.of_str(s)
+            push_u32_le(mut out, bs.len().to_u32())
+            for b in bs { out.push(b) }
+        }
+        if r.tag is .Some(s) {
+            let bs: [u8] = std.bytes.of_str(s)
+            push_u32_le(mut out, bs.len().to_u32())
+            for b in bs { out.push(b) }
+        }
+        push_u32_le(mut out, (r.day ?? 0i32).to_u32())
+        let (phi, plo): (i64, u64) = r.price ?? (0i64, 0u64)
+        push_u64_le(mut out, plo)
+        push_u64_le(mut out, phi.to_u64())
+        if r.nums is .Some(xs) {
+            push_u32_le(mut out, xs.len().to_u32())
+            for x in xs {
+                match x {
+                    .Some(v) => {
+                        out.push(1)
+                        push_u64_le(mut out, v.to_u64())
+                    }
+                    .None => {
+                        out.push(0)
+                        push_u64_le(mut out, 0)
+                    }
+                }
+            }
+        }
+    }
+    // 20-byte footer: rows_offset (8), row_count (8), magic "1RBI" (4).
+    push_u64_le(mut out, 12u64)
+    push_u64_le(mut out, rows.len())
+    out.push('1')
+    out.push('R')
+    out.push('B')
+    out.push('I')
+    move out
+}
+
+/// Decodes an entire `IBR1` byte buffer into `Vec<MemRow>`.
+pub fn decode_ibr1_rows(data: [u8]) -> Vec<MemRow> fails { Error } {
+    if data.len() < 32 { fail .InvalidData { what: "IBR1 file too short (${data.len()} bytes)" } }
+    if data[0] != 'I' || data[1] != 'B' || data[2] != 'R' || data[3] != '1' {
+        fail .InvalidData { what: "IBR1 header magic mismatch" }
+    }
+    let n_rows: u64 = std.bytes.load_u64_le(data, 4)
+    let end: u64 = data.len() - 20
+    if data[end + 16] != '1' || data[end + 17] != 'R' || data[end + 18] != 'B' || data[end + 19] != 'I' {
+        fail .InvalidData { what: "IBR1 footer magic mismatch" }
+    }
+    let pos: u64 = 12
+    let out: Vec<MemRow> = []
+    for _ in 0..n_rows {
+        if pos + 17 > end { fail .InvalidData { what: "IBR1 truncated row header" } }
+        let flags: u8 = data[pos]
+        pos += 1
+        let id_raw: i64 = std.bytes.load_i64_le(data, pos)
+        pos += 8
+        let val_bits: u64 = std.bytes.load_u64_le(data, pos)
+        pos += 8
+        let name: Option<str> = if (flags & 4) != 0 {
+            if pos + 4 > end { fail .InvalidData { what: "IBR1 truncated name length" } }
+            let nlen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4
+            if pos + nlen > end { fail .InvalidData { what: "IBR1 truncated name bytes" } }
+            let s: str = std.text.from_utf8_lossy(data[pos..pos + nlen])
+            pos += nlen
+            .Some(move s)
+        } else { .None }
+        let tag: Option<str> = if (flags & 8) != 0 {
+            if pos + 4 > end { fail .InvalidData { what: "IBR1 truncated tag length" } }
+            let tlen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4
+            if pos + tlen > end { fail .InvalidData { what: "IBR1 truncated tag bytes" } }
+            let s: str = std.text.from_utf8_lossy(data[pos..pos + tlen])
+            pos += tlen
+            .Some(move s)
+        } else { .None }
+        if pos + 20 > end { fail .InvalidData { what: "IBR1 truncated day/price" } }
+        let day_raw: i32 = std.bytes.load_i32_le(data, pos)
+        pos += 4
+        let plo: u64 = std.bytes.load_u64_le(data, pos)
+        pos += 8
+        let phi: i64 = std.bytes.load_i64_le(data, pos)
+        pos += 8
+        let nums: Option<Vec<Option<i64>>> = if (flags & 64) != 0 {
+            if pos + 4 > end { fail .InvalidData { what: "IBR1 truncated list length" } }
+            let llen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+            pos += 4
+            let xs: Vec<Option<i64>> = []
+            for _ in 0..llen {
+                if pos + 9 > end { fail .InvalidData { what: "IBR1 truncated list item" } }
+                let v: u8 = data[pos]
+                let x: i64 = std.bytes.load_i64_le(data, pos + 1)
+                pos += 9
+                xs.push(if v != 0 { .Some(x) } else { .None })
+            }
+            .Some(move xs)
+        } else { .None }
+        out.push(MemRow {
+            id: if (flags & 1) != 0 { .Some(id_raw) } else { .None },
+            val: if (flags & 2) != 0 { .Some(std.f64.from_bits(val_bits)) } else { .None },
+            name: move name,
+            tag: move tag,
+            day: if (flags & 16) != 0 { .Some(day_raw) } else { .None },
+            price: if (flags & 32) != 0 { .Some((phi, plo)) } else { .None },
+            nums: move nums,
+        })
+    }
+    move out
+}
+
+// ---- Internal mock provider and job state ----
+
+priv struct MemOptions {
+    priv mode: str = "arrow",
+    priv batch_rows: u64 = 0,
+    priv chunk_bytes: u64 = 256,
+    priv use_whole: bool = false,
+    priv never_exact: bool = false,
+    priv refuse_filters: bool = false,
+    priv lie_may_keep: bool = false,
+    priv ignore_limit: bool = false,
+    priv bad_limit: bool = false,
+    priv lie_exact_on_run: bool = false,
+    priv wait_often: bool = false,
+    priv fail_midway: bool = false,
+    priv bad_len: bool = false,
+    priv bad_offsets: bool = false,
+    priv bad_dict: bool = false,
+    priv bad_type: bool = false,
+    priv redirect_url: str = "",
+}
+
+priv fn parse_mem_u64(s: str, def: u64) -> u64 {
+    let bs: [u8] = std.bytes.of_str(s)
+    if bs.len() == 0 { return def }
+    let acc: u64 = 0
+    for b in bs {
+        if b < '0' || b > '9' { return def }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    acc
+}
+
+priv fn parse_mem_options(options: [(str, str)]) -> MemOptions {
+    let o = MemOptions {}
+    for (k, v) in options {
+        let low_v: str = std.text.lower(v)
+        let flag: bool = low_v is "true" | "1" | "yes"
+        match k {
+            "mode" => { o.mode = low_v }
+            "batch_rows" => { o.batch_rows = parse_mem_u64(v, 0) }
+            "chunk_bytes" => { o.chunk_bytes = std.num.max(parse_mem_u64(v, 256), 16) }
+            "use_whole" => { o.use_whole = flag }
+            "never_exact" => { o.never_exact = flag }
+            "refuse_filters" => { o.refuse_filters = flag }
+            "lie_may_keep" => { o.lie_may_keep = flag }
+            "ignore_limit" => { o.ignore_limit = flag }
+            "bad_limit" => { o.bad_limit = flag }
+            "lie_exact_on_run" => { o.lie_exact_on_run = flag }
+            "wait_often" => { o.wait_often = flag }
+            "fail_midway" => { o.fail_midway = flag }
+            "bad_len" => { o.bad_len = flag }
+            "bad_offsets" => { o.bad_offsets = flag }
+            "bad_dict" => { o.bad_dict = flag }
+            "bad_type" => { o.bad_type = flag }
+            "redirect_url" => { o.redirect_url = v.clone() }
+            _ => {}
+        }
+    }
+    move o
+}
+
+priv struct OpenJob {
+    priv id: u64,
+    priv urls: Vec<str>,
+    priv opts: MemOptions,
+    priv sizes: Vec<u64> = [],
+    priv row_counts: Vec<u64> = [],
+    /// 0 = queue Size, 1 = waiting Size, 2 = queue Suffix, 3 = waiting Suffix, 4 = done.
+    priv stage: u8 = 0,
+    priv file_idx: u64 = 0,
+    priv pending_req: Option<ReadReq> = .None,
+    priv inflight_id: u64 = 0,
+    priv io_error: Option<str> = .None,
+    priv scan_count: u64 = 0,
+    priv cancelled: bool = false,
+    priv closed: bool = false,
+}
+
+priv struct ScanJob {
+    priv id: u64,
+    priv urls: Vec<str>,
+    priv file_sizes: Vec<u64>,
+    priv opts: MemOptions,
+    priv req: ScanRequest,
+    priv active_filters: Vec<FilterSpec>,
+    priv apply_limit: Option<u64>,
+    /// File-loading state (runs before rows are partitioned across workers).
+    priv load_done: bool = false,
+    priv load_file: u64 = 0,
+    priv load_off: u64 = 0,
+    priv cur_file_buf: Vec<u8> = [],
+    priv rows: Vec<MemRow> = [],
+    priv pending_req: Option<ReadReq> = .None,
+    priv inflight_id: u64 = 0,
+    priv io_error: Option<str> = .None,
+    /// Emission cursor across workers.
+    priv next_row: u64 = 0,
+    priv emitted_rows: u64 = 0,
+    priv batches_out: u64 = 0,
+    priv wait_ticks: u64 = 0,
+    priv cancelled: bool = false,
+    priv closed: bool = false,
+}
+
+priv struct MemProvider {
+    priv abilities: u64,
+    priv next_job_id: u64 = 1,
+    priv next_req_id: u64 = 1,
+    priv lie_scan_count: u64 = 0,
+    priv opens: Vec<OpenJob> = [],
+    priv scans: Vec<ScanJob> = [],
+    priv stats: MemStats = MemStats {},
+}
+
+priv fn lease_mem_provider(handle: u64) -> Option<(std.hot.BoxLease<MemProvider>, MemProvider)> {
+    if handle == 0 { return .None }
+    let key: std.hot.BoxKey<MemProvider> = std.hot.box_key<MemProvider>()
+    loop {
+        match move (std.hot.try_box_lease<MemProvider>(handle, key)) {
+            .Claimed { value: held } => return .Some(move held),
+            .Busy => {}
+            .Invalid => return .None,
+        }
+    }
+}
+
+/// Default full capability bitmask for `register_memory_source`.
+pub const ABILITY_ALL: u64 = 15
+
+/// Registers a pure-Blood in-process mock row source backed by `std.hot` and returns its `SourceInfo`.
+pub fn register_memory_source(
+    name: str,
+    abilities: u64 = ABILITY_ALL,
+) -> SourceInfo {
+    let h: u64 = match std.hot.try_box_new_shared<MemProvider>(MemProvider { abilities: abilities }) {
+        .Ok(id) => id,
+        .Err(_) => 0,
+    }
+    SourceInfo { name: name.clone(), id: SourceId { handle: h, abilities: abilities } }
+}
+
+/// Returns a snapshot of the lifecycle and execution counters for `source`.
+pub fn memory_source_stats(source: SourceId) -> MemStats {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return MemStats {} }
+    let out: MemStats = p.stats.clone()
+    std.hot.box_restore(move lease, move p)
+    move out
+}
+
+/// Resets the counters for `source`.
+pub fn reset_memory_source_stats(source: SourceId) {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return }
+    p.stats = MemStats {}
+    std.hot.box_restore(move lease, move p)
+}
+
+/// Retires the `std.hot` slot owned by `source`.
+pub fn unregister_memory_source(source: SourceId) {
+    let .Some((lease, _p)) = move lease_mem_provider(source.handle) else { return }
+    std.hot.box_retire(move lease)
+}
+
+// ---- Filter evaluation for mock rows ----
+
+priv fn filter_supported(f: FilterSpec) -> bool {
+    if f.column > 5 { return false }
+    match f.op {
+        .IsNull | .IsNotNull => true,
+        .Prefix | .Substring => f.column == 2 || f.column == 3,
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .In => f.values.len() > 0,
+    }
+}
+
+priv fn cmp_i128(ahi: i64, alo: u64, bhi: i64, blo: u64) -> i32 {
+    if ahi < bhi { return -1 }
+    if ahi > bhi { return 1 }
+    if alo < blo { return -1 }
+    if alo > blo { return 1 }
+    0
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+priv fn cmp_f64_order(a: f64, b: f64) -> i32 {
+    let an: bool = a != a
+    let bn: bool = b != b
+    if an && bn { return 0 }
+    if an { return 1 }
+    if bn { return -1 }
+    if a < b { return -1 }
+    if a > b { return 1 }
+    0
+}
+
+priv fn bytes_starts_with(hay: [u8], pat: [u8]) -> bool {
+    if pat.len() > hay.len() { return false }
+    for i in 0..pat.len() {
+        if hay[i] != pat[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_contains(hay: [u8], pat: [u8]) -> bool {
+    if pat.len() == 0 { return true }
+    if pat.len() > hay.len() { return false }
+    let lim: u64 = hay.len() - pat.len() + 1
+    for i in 0..lim {
+        let ok: bool = for j in 0..pat.len() {
+            if hay[i + j] != pat[j] { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn row_col_is_null(row: MemRow, col: u32) -> bool {
+    match col {
+        0 => row.id is .None,
+        1 => row.val is .None,
+        2 => row.name is .None,
+        3 => row.tag is .None,
+        4 => row.day is .None,
+        5 => row.price is .None,
+        6 => row.nums is .None,
+        _ => true,
+    }
+}
+
+priv fn cmp_row_with_val(row: MemRow, col: u32, fv: FilterValue) -> Option<i32> {
+    match (col, fv) {
+        (0, .Int64(v)) => match row.id {
+            .None => .None,
+            .Some(x) => .Some(if x < v { -1 } else if x > v { 1 } else { 0 }),
+        },
+        (1, .Double(v)) => match row.val {
+            .None => .None,
+            .Some(x) => .Some(cmp_f64_order(x, v)),
+        },
+        (2, .Bytes(bs)) => match row.name {
+            .None => .None,
+            .Some(s) => .Some(cmp_bytes(std.bytes.of_str(s), bs)),
+        },
+        (3, .Bytes(bs)) => match row.tag {
+            .None => .None,
+            .Some(s) => .Some(cmp_bytes(std.bytes.of_str(s), bs)),
+        },
+        (4, .Date32(v)) => match row.day {
+            .None => .None,
+            .Some(x) => {
+                let x64: i64 = x.to_i64()
+                .Some(if x64 < v { -1 } else if x64 > v { 1 } else { 0 })
+            }
+        },
+        (5, .Decimal128 { hi, lo, .. }) => match row.price {
+            .None => .None,
+            .Some((rhi, rlo)) => .Some(cmp_i128(rhi, rlo, hi, lo)),
+        },
+        _ => .None,
+    }
+}
+
+priv fn row_matches_filter(row: MemRow, f: FilterSpec) -> bool {
+    match f.op {
+        .IsNull => return row_col_is_null(row, f.column),
+        .IsNotNull => return !row_col_is_null(row, f.column),
+        .Prefix => {
+            if f.values.len() == 0 { return false }
+            let .Bytes(pat) = f.values[0] else { return false }
+            let s_opt: Option<str> = if f.column == 2 { row.name } else if f.column == 3 { row.tag } else { .None }
+            let .Some(s) = s_opt else { return false }
+            return bytes_starts_with(std.bytes.of_str(s), pat)
+        }
+        .Substring => {
+            if f.values.len() == 0 { return false }
+            let .Bytes(pat) = f.values[0] else { return false }
+            let s_opt: Option<str> = if f.column == 2 { row.name } else if f.column == 3 { row.tag } else { .None }
+            let .Some(s) = s_opt else { return false }
+            return bytes_contains(std.bytes.of_str(s), pat)
+        }
+        .In => {
+            for v in f.values {
+                if cmp_row_with_val(row, f.column, v) == .Some(0) { return true }
+            }
+            return false
+        }
+        _ => {}
+    }
+    if f.values.len() == 0 { return false }
+    let .Some(c) = cmp_row_with_val(row, f.column, f.values[0]) else { return false }
+    match f.op {
+        .Eq => c == 0,
+        .Ne => c != 0,
+        .Lt => c < 0,
+        .Le => c <= 0,
+        .Gt => c > 0,
+        .Ge => c >= 0,
+        _ => true,
+    }
+}
+
+priv fn row_matches_all(row: MemRow, filters: [FilterSpec]) -> bool {
+    for f in filters {
+        if !row_matches_filter(row, f) { return false }
+    }
+    true
+}
+
+// ---- Batch construction (Arrow and flat) ----
+
+priv fn set_valid_bit(mut bm: Vec<u8>, row: u64) {
+    bm[row / 8] = bm[row / 8] | (1u8 << (row % 8).to_u8())
+}
+
+priv fn build_arrow_col(col_idx: u32, rows: [MemRow]) -> arrow.Array fails { Error } {
+    let n: u64 = rows.len()
+    match col_idx {
+        0 => {
+            let b: arrow.Int64Builder = arrow.Int64Builder.with_capacity(n)
+            for r in rows { b.append_option(r.id) }
+            b.finish()
+        }
+        1 => {
+            let b: arrow.Float64Builder = arrow.Float64Builder.with_capacity(n)
+            for r in rows { b.append_option(r.val) }
+            b.finish()
+        }
+        2 => {
+            let b: arrow.StringBuilder = arrow.StringBuilder.with_capacity(n, n * 8)
+            for r in rows {
+                b.append_option(r.name) catch { _ => fail .InvalidData { what: "string builder overflow" } }
+            }
+            b.finish()
+        }
+        3 => {
+            // Dictionary<UInt32, Utf8>
+            let dict: Vec<str> = []
+            let keys_b: arrow.UInt32Builder = arrow.UInt32Builder.with_capacity(n)
+            for r in rows {
+                match r.tag {
+                    .None => keys_b.append_null(),
+                    .Some(s) => {
+                        let found: Option<u32> = .None
+                        for i in 0..dict.len() {
+                            if dict[i] == s {
+                                found = .Some(i.to_u32())
+                                break
+                            }
+                        }
+                        let code: u32 = match found {
+                            .Some(c) => c,
+                            .None => {
+                                let c: u32 = dict.len().to_u32()
+                                dict.push(s.clone())
+                                c
+                            }
+                        }
+                        keys_b.append(code)
+                    }
+                }
+            }
+            let keys_arr: arrow.Array = keys_b.finish()
+            let .Primitive(keys_pa) = move keys_arr else { fail .InvalidData { what: "expected primitive dict keys" } }
+            let vals_b: arrow.StringBuilder = arrow.StringBuilder.with_capacity(dict.len(), dict.len() * 8)
+            for s in dict {
+                vals_b.append(s) catch { _ => fail .InvalidData { what: "dict string builder overflow" } }
+            }
+            let da: arrow.DictionaryArray = arrow.DictionaryArray.from_parts(.UInt32, false, move keys_pa, vals_b.finish()) catch {
+                _ => fail .InvalidData { what: "failed to construct DictionaryArray" }
+            }
+            arrow.Array.Dictionary(move da)
+        }
+        4 => {
+            let b: arrow.Int32Builder = arrow.Int32Builder.with_capacity(n)
+            for r in rows { b.append_option(r.day) }
+            b.finish_as(.Date32) catch { _ => fail .InvalidData { what: "failed to construct Date32 array" } }
+        }
+        5 => {
+            let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 16)
+            let nulls: arrow.NullBuilder = arrow.NullBuilder.with_capacity(n)
+            for r in rows {
+                match r.price {
+                    .Some((hi, lo)) => {
+                        vals.push_u64_le(lo)
+                        vals.push_u64_le(hi.to_u64())
+                        nulls.append_valid()
+                    }
+                    .None => {
+                        vals.push_u64_le(0)
+                        vals.push_u64_le(0)
+                        nulls.append_null()
+                    }
+                }
+            }
+            let pa: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(
+                .Decimal128 { precision: 12, scale: 2 },
+                arrow.Buffer.from_bytes(move vals),
+                nulls.finish(),
+                0,
+                n,
+            ) catch { _ => fail .InvalidData { what: "failed to construct Decimal128 array" } }
+            arrow.Array.Primitive(move pa)
+        }
+        6 => {
+            let offs: std.bytes.Bytes = std.bytes.Bytes.with_capacity((n + 1) * 4)
+            offs.push_u32_le(0)
+            let nulls: arrow.NullBuilder = arrow.NullBuilder.with_capacity(n)
+            let items_b: arrow.Int64Builder = arrow.Int64Builder.with_capacity(n * 2)
+            let cur: u32 = 0
+            for r in rows {
+                match r.nums {
+                    .None => {
+                        offs.push_u32_le(cur)
+                        nulls.append_null()
+                    }
+                    .Some(xs) => {
+                        for x in xs { items_b.append_option(x) }
+                        cur += xs.len().to_u32()
+                        offs.push_u32_le(cur)
+                        nulls.append_valid()
+                    }
+                }
+            }
+            let item_field = arrow.Field { name: "item", data_type: .Int64, nullable: true }
+            let la: arrow.ListArray = arrow.ListArray.from_parts(
+                move item_field,
+                false,
+                arrow.Buffer.from_bytes(move offs),
+                items_b.finish(),
+                nulls.finish(),
+                0,
+                n,
+            ) catch { _ => fail .InvalidData { what: "failed to construct ListArray" } }
+            arrow.Array.List(move la)
+        }
+        _ => fail .InvalidData { what: "unknown mock column index $col_idx" },
+    }
+}
+
+priv fn build_decoded_batch(
+    cols_req: [u32],
+    rows: [MemRow],
+    use_flat: bool,
+    opts: MemOptions,
+) -> DecodedBatch fails { Error } {
+    let n: u64 = rows.len()
+    let bm_len: u64 = (n + 7) / 8
+    let cols: Vec<DecodedCol> = []
+    let bytes: u64 = n * 16
+    for i in 0..cols_req.len() {
+        let col_idx: u32 = cols_req[i]
+        if i == 0 && opts.bad_type {
+            let bb: arrow.BooleanBuilder = arrow.BooleanBuilder.with_capacity(n)
+            for _ in 0..n { bb.append(true) }
+            cols.push(.Arrow(bb.finish()))
+            continue
+        }
+        if i == 0 && opts.bad_len && n > 0 {
+            let short_b: arrow.Int64Builder = arrow.Int64Builder.with_capacity(n - 1)
+            for k in 0..n - 1 { short_b.append(k.to_i64()) }
+            cols.push(.Arrow(short_b.finish()))
+            continue
+        }
+        if use_flat && col_idx == 0 {
+            let vals: Vec<i64> = Vec.filled<i64>(n, 0)
+            let bm: Vec<u8> = Vec.filled<u8>(bm_len, 0)
+            let any_null: bool = false
+            for r in 0..n {
+                match rows[r].id {
+                    .Some(v) => {
+                        vals[r] = v
+                        set_valid_bit(mut bm, r)
+                    }
+                    .None => { any_null = true }
+                }
+            }
+            bytes += n * 8
+            cols.push(.Int64 { values: move vals, valid: if any_null { .Some(move bm) } else { .None } })
+        } else if use_flat && col_idx == 1 {
+            let vals: Vec<i64> = Vec.filled<i64>(n, 0)
+            let bm: Vec<u8> = Vec.filled<u8>(bm_len, 0)
+            let any_null: bool = false
+            for r in 0..n {
+                match rows[r].val {
+                    .Some(v) => {
+                        vals[r] = v.to_bits().to_i64()
+                        set_valid_bit(mut bm, r)
+                    }
+                    .None => { any_null = true }
+                }
+            }
+            bytes += n * 8
+            cols.push(.Double { values: move vals, valid: if any_null { .Some(move bm) } else { .None } })
+        } else if use_flat && col_idx == 2 {
+            let offs: Vec<u32> = [0]
+            let bs: Vec<u8> = []
+            let bm: Vec<u8> = Vec.filled<u8>(bm_len, 0)
+            let any_null: bool = false
+            for r in 0..n {
+                match rows[r].name {
+                    .Some(s) => {
+                        for b in std.bytes.of_str(s) { bs.push(b) }
+                        set_valid_bit(mut bm, r)
+                    }
+                    .None => { any_null = true }
+                }
+                offs.push(bs.len().to_u32())
+            }
+            if opts.bad_offsets && n >= 2 {
+                offs[1] = 10
+                offs[2] = 2
+            }
+            bytes += bs.len() + offs.len() * 4
+            cols.push(.String { offsets: move offs, bytes: move bs, valid: if any_null { .Some(move bm) } else { .None } })
+        } else if use_flat && col_idx == 3 {
+            // Fixed stable dictionary ordering across batches so `dict_id = 42` exercises dict caching.
+            let dict: Vec<str> = ["alpha", "beta", "gamma", "delta"]
+            let codes: Vec<u32> = Vec.filled<u32>(n, 0)
+            let bm: Vec<u8> = Vec.filled<u8>(bm_len, 0)
+            let any_null: bool = false
+            let stable: bool = true
+            for r in 0..n {
+                match rows[r].tag {
+                    .None => { any_null = true }
+                    .Some(s) => {
+                        let found: Option<u32> = .None
+                        for d in 0..dict.len() {
+                            if dict[d] == s {
+                                found = .Some(d.to_u32())
+                                break
+                            }
+                        }
+                        let code: u32 = match found {
+                            .Some(c) => c,
+                            .None => {
+                                stable = false
+                                let c: u32 = dict.len().to_u32()
+                                dict.push(s.clone())
+                                c
+                            }
+                        }
+                        codes[r] = code
+                        set_valid_bit(mut bm, r)
+                    }
+                }
+            }
+            let doffs: Vec<u32> = [0]
+            let dbs: Vec<u8> = []
+            for s in dict {
+                for b in std.bytes.of_str(s) { dbs.push(b) }
+                doffs.push(dbs.len().to_u32())
+            }
+            if opts.bad_dict && n > 0 {
+                codes[0] = 9999
+                set_valid_bit(mut bm, 0)
+            }
+            bytes += n * 4 + dbs.len()
+            cols.push(.DictString {
+                codes: move codes,
+                dict_offsets: move doffs,
+                dict_bytes: move dbs,
+                valid: if any_null { .Some(move bm) } else { .None },
+                dict_id: if stable { 42 } else { 0 },
+            })
+        } else {
+            let arr: arrow.Array = build_arrow_col(col_idx, rows)?
+            bytes += n * 16
+            cols.push(.Arrow(move arr))
+        }
+    }
+    DecodedBatch { n_rows: n, cols: move cols, bytes: bytes }
+}
+
+// ---- Runtime dispatch for `NoRuntime` when handle refers to a registered `MemProvider` ----
+
+priv fn find_open_idx(p: MemProvider, job: u64) -> Option<u64> {
+    for i in 0..p.opens.len() { if p.opens[i].id == job { return .Some(i) } }
+    .None
+}
+
+priv fn find_scan_idx(p: MemProvider, job: u64) -> Option<u64> {
+    for i in 0..p.scans.len() { if p.scans[i].id == job { return .Some(i) } }
+    .None
+}
+
+pub fn mem_open(source: SourceId, _host: HostSpec, urls: Vec<str>, options: Vec<(str, str)>) -> Option<Result<u64, Error>> {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return .None }
+    let res: Result<u64, Error> = if urls.len() == 0 {
+        .Err(.Source { what: "memory row source requires at least one URL" })
+    } else {
+        let jid: u64 = p.next_job_id
+        p.next_job_id += 1
+        p.stats.opens += 1
+        let opts: MemOptions = parse_mem_options(options)
+        p.opens.push(OpenJob { id: jid, urls: urls.clone(), opts: move opts })
+        .Ok(jid)
+    }
+    std.hot.box_restore(move lease, move p)
+    .Some(move res)
+}
+
+pub fn mem_describe(source: SourceId, job: u64) -> Option<Result<(Vec<arrow.Field>, Estimate), Error>> {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return .None }
+    let res: Result<(Vec<arrow.Field>, Estimate), Error> = match find_open_idx(p, job) {
+        .None => .Err(.Source { what: "unknown open job $job" }),
+        .Some(idx) => {
+            p.stats.describes += 1
+            let total_rows: u64 = 0
+            let total_bytes: u64 = 0
+            for c in p.opens[idx].row_counts { total_rows += c }
+            for s in p.opens[idx].sizes { total_bytes += s }
+            .Ok((mem_schema(), Estimate { has_rows: true, estimated_rows: total_rows, estimated_bytes: total_bytes }))
+        }
+    }
+    std.hot.box_restore(move lease, move p)
+    .Some(move res)
+}
+
+pub fn mem_scan(source: SourceId, table_job: u64, req: ScanRequest) -> Option<Result<(u64, ScanReply), Error>> {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return .None }
+    let res: Result<(u64, ScanReply), Error> = match find_open_idx(p, table_job) {
+        .None => .Err(.Source { what: "unknown table job $table_job" }),
+        .Some(idx) => {
+            let opts: MemOptions = p.opens[idx].opts.clone()
+            let lie_now: bool = if opts.lie_exact_on_run {
+                let c: u64 = p.lie_scan_count
+                p.lie_scan_count += 1
+                (c % 2) == 1
+            } else { false }
+            let urls: Vec<str> = p.opens[idx].urls.clone()
+            let sizes: Vec<u64> = p.opens[idx].sizes.clone()
+            let can_filter: bool = (p.abilities & ABILITY_FILTERS) != 0
+            let can_limit: bool = (p.abilities & ABILITY_LIMIT) != 0
+
+            let statuses: Vec<FilterStatus> = []
+            let active: Vec<FilterSpec> = []
+            let all_exact: bool = true
+            for f in req.filters {
+                if !can_filter || opts.refuse_filters || !filter_supported(f) {
+                    statuses.push(.Refused)
+                    all_exact = false
+                } else if lie_now {
+                    statuses.push(.MayKeepMore)
+                    all_exact = false
+                    active.push(f.clone())
+                } else if opts.never_exact || opts.lie_may_keep {
+                    statuses.push(.MayKeepMore)
+                    all_exact = false
+                    if !opts.lie_may_keep { active.push(f.clone()) }
+                } else {
+                    statuses.push(.Exact)
+                    active.push(f.clone())
+                }
+            }
+            let limit_applied: bool = if opts.bad_limit {
+                true
+            } else if opts.ignore_limit || !can_limit {
+                false
+            } else {
+                req.limit is .Some(_) && all_exact
+            }
+            let apply_limit: Option<u64> = if limit_applied { req.limit } else { .None }
+            let jid: u64 = p.next_job_id
+            p.next_job_id += 1
+            p.stats.scans += 1
+            p.scans.push(ScanJob {
+                id: jid,
+                urls: move urls,
+                file_sizes: move sizes,
+                opts: move opts,
+                req: req.clone(),
+                active_filters: move active,
+                apply_limit: apply_limit,
+            })
+            .Ok((jid, ScanReply { limit_applied: limit_applied, filter_status: move statuses }))
+        }
+    }
+    std.hot.box_restore(move lease, move p)
+    .Some(move res)
+}
+
+pub fn mem_step_open(source: SourceId, job: u64) -> Option<Result<OpenStep, Error>> {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return .None }
+    let res: Result<OpenStep, Error> = match find_open_idx(p, job) {
+        .None => .Err(.Source { what: "unknown open job $job" }),
+        .Some(idx) => {
+            p.stats.steps += 1
+            if p.opens[idx].io_error is .Some(msg) {
+                .Err(.Source { what: msg.clone() })
+            } else if p.opens[idx].cancelled {
+                .Err(.Source { what: "cancelled" })
+            } else if p.opens[idx].stage == 4 {
+                .Ok(.Done)
+            } else if p.opens[idx].pending_req is .Some(_) || p.opens[idx].inflight_id != 0 {
+                .Ok(.Wait)
+            } else if p.opens[idx].file_idx >= p.opens[idx].urls.len() {
+                p.opens[idx].stage = 4
+                .Ok(.Done)
+            } else {
+                let target_url: str = if p.opens[idx].opts.redirect_url.len() > 0 {
+                    p.opens[idx].opts.redirect_url.clone()
+                } else {
+                    p.opens[idx].urls[p.opens[idx].file_idx].clone()
+                }
+                let rid: u64 = p.next_req_id
+                p.next_req_id += 1
+                if p.opens[idx].stage == 0 {
+                    p.opens[idx].pending_req = .Some(ReadReq { id: rid, kind: .Size, url: move target_url, offset: 0, length: 0 })
+                    p.opens[idx].stage = 1
+                } else {
+                    p.opens[idx].pending_req = .Some(ReadReq { id: rid, kind: .Suffix, url: move target_url, offset: 0, length: 20 })
+                    p.opens[idx].stage = 3
+                }
+                .Ok(.Wait)
+            }
+        }
+    }
+    std.hot.box_restore(move lease, move p)
+    .Some(move res)
+}
+
+pub fn mem_step_scan(source: SourceId, job: u64, worker: u32, _expected: [arrow.Field], allow_flat: bool) -> Option<Result<ScanStep, Error>> {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return .None }
+    let slice_work: Option<(Vec<u32>, Vec<MemRow>, bool, MemOptions)> = .None
+    let immediate: Result<ScanStep, Error> = match find_scan_idx(p, job) {
+        .None => .Err(.Source { what: "unknown scan job $job" }),
+        .Some(idx) => {
+            p.stats.steps += 1
+            p.stats.workers_mask = p.stats.workers_mask | (1u64 << (worker & 63).to_u64())
+            if p.scans[idx].io_error is .Some(msg) {
+                .Err(.Source { what: msg.clone() })
+            } else if p.scans[idx].cancelled {
+                .Ok(.Done)
+            } else if !p.scans[idx].load_done {
+                if p.scans[idx].pending_req is .Some(_) || p.scans[idx].inflight_id != 0 {
+                    .Ok(.Wait)
+                } else if p.scans[idx].load_file >= p.scans[idx].urls.len() {
+                    p.scans[idx].load_done = true
+                    .Ok(.More)
+                } else {
+                    let fidx: u64 = p.scans[idx].load_file
+                    let fsize: u64 = p.scans[idx].file_sizes[fidx]
+                    let off: u64 = p.scans[idx].load_off
+                    let url: str = p.scans[idx].urls[fidx].clone()
+                    let rid: u64 = p.next_req_id
+                    p.next_req_id += 1
+                    if p.scans[idx].opts.use_whole {
+                        p.scans[idx].pending_req = .Some(ReadReq { id: rid, kind: .Whole, url: move url, offset: 0, length: fsize })
+                    } else {
+                        let want: u64 = std.num.min(p.scans[idx].opts.chunk_bytes, fsize - off)
+                        p.scans[idx].pending_req = .Some(ReadReq { id: rid, kind: .Range, url: move url, offset: off, length: want })
+                    }
+                    .Ok(.Wait)
+                }
+            } else if p.scans[idx].opts.fail_midway && p.scans[idx].batches_out >= 1 {
+                .Err(.Source { what: "injected midway failure" })
+            } else if p.scans[idx].opts.wait_often && (p.scans[idx].wait_ticks % 3 == 0) {
+                p.scans[idx].wait_ticks += 1
+                .Ok(.More)
+            } else if p.scans[idx].opts.wait_often && (p.scans[idx].wait_ticks % 3 == 1) {
+                p.scans[idx].wait_ticks += 1
+                .Ok(.Wait)
+            } else {
+                p.scans[idx].wait_ticks += 1
+                let bsize: u64 = if p.scans[idx].opts.batch_rows > 0 { p.scans[idx].opts.batch_rows } else { std.num.max(p.scans[idx].req.batch_rows, 1) }
+                let rem_limit: u64 = match p.scans[idx].apply_limit {
+                    .Some(lim) => if p.scans[idx].emitted_rows >= lim { 0 } else { lim - p.scans[idx].emitted_rows },
+                    .None => std.u64.MAX,
+                }
+                let total: u64 = p.scans[idx].rows.len()
+                if rem_limit == 0 || p.scans[idx].next_row >= total {
+                    .Ok(.Done)
+                } else {
+                    let chosen: Vec<MemRow> = []
+                    let want_rows: u64 = std.num.min(bsize, rem_limit)
+                    while p.scans[idx].next_row < total && chosen.len() < want_rows {
+                        let r: MemRow = p.scans[idx].rows[p.scans[idx].next_row].clone()
+                        p.scans[idx].next_row += 1
+                        if row_matches_all(r, p.scans[idx].active_filters) {
+                            chosen.push(move r)
+                        }
+                    }
+                    if chosen.len() == 0 {
+                        if p.scans[idx].next_row >= total { .Ok(.Done) } else { .Ok(.More) }
+                    } else {
+                        let bnum: u64 = p.scans[idx].batches_out
+                        p.scans[idx].batches_out += 1
+                        p.scans[idx].emitted_rows += chosen.len()
+                        p.stats.batches_emitted += 1
+                        p.stats.rows_emitted += chosen.len()
+                        let use_flat: bool = allow_flat && (p.scans[idx].opts.mode == "flat" || (p.scans[idx].opts.mode == "mixed" && bnum % 2 == 1))
+                        slice_work = .Some((p.scans[idx].req.columns.clone(), move chosen, use_flat, p.scans[idx].opts.clone()))
+                        .Ok(.More)
+                    }
+                }
+            }
+        }
+    }
+    std.hot.box_restore(move lease, move p)
+    match move slice_work {
+        .None => .Some(move immediate),
+        .Some((cols_req, chosen, use_flat, opts)) => {
+            let built: Result<DecodedBatch, Error> = try build_decoded_batch(cols_req, chosen, use_flat, opts)
+            match move built {
+                .Ok(b) => .Some(.Ok(.Rows(move b))),
+                .Err(e) => .Some(.Err(move e)),
+            }
+        }
+    }
+}
+
+pub fn mem_next_read(source: SourceId, job: u64) -> Option<Result<Option<ReadReq>, Error>> {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return .None }
+    let out: Option<ReadReq> = match find_open_idx(p, job) {
+        .Some(idx) => {
+            let r: Option<ReadReq> = std.mem.replace<Option<ReadReq>>(mut p.opens[idx].pending_req, .None)
+            if r is .Some(req) {
+                p.opens[idx].inflight_id = req.id
+                p.stats.reads_requested += 1
+                .Some(move req)
+            } else { .None }
+        }
+        .None => match find_scan_idx(p, job) {
+            .Some(idx) => {
+                let r: Option<ReadReq> = std.mem.replace<Option<ReadReq>>(mut p.scans[idx].pending_req, .None)
+                if r is .Some(req) {
+                    p.scans[idx].inflight_id = req.id
+                    p.stats.reads_requested += 1
+                    .Some(move req)
+                } else { .None }
+            }
+            .None => .None,
+        },
+    }
+    std.hot.box_restore(move lease, move p)
+    .Some(.Ok(move out))
+}
+
+pub fn mem_read_done(source: SourceId, job: u64, id: u64, data: [u8], status: i32) -> bool {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return false }
+    p.stats.reads_completed += 1
+    if find_open_idx(p, job) is .Some(idx) {
+        if p.opens[idx].inflight_id == id { p.opens[idx].inflight_id = 0 }
+        if status != IO_OK {
+            p.opens[idx].io_error = .Some("read failed during open (status $status)")
+        } else if p.opens[idx].stage == 1 {
+            if data.len() != 8 {
+                p.opens[idx].io_error = .Some("expected 8-byte size response, got ${data.len()}")
+            } else {
+                p.opens[idx].sizes.push(std.bytes.load_u64_le(data, 0))
+                p.opens[idx].stage = 2
+            }
+        } else if p.opens[idx].stage == 3 {
+            if data.len() < 20 || data[data.len() - 4] != '1' || data[data.len() - 3] != 'R' || data[data.len() - 2] != 'B' || data[data.len() - 1] != 'I' {
+                p.opens[idx].io_error = .Some("invalid IBR1 footer magic")
+            } else {
+                let rows_here: u64 = std.bytes.load_u64_le(data, data.len() - 12)
+                p.opens[idx].row_counts.push(rows_here)
+                p.opens[idx].file_idx += 1
+                p.opens[idx].stage = if p.opens[idx].file_idx >= p.opens[idx].urls.len() { 4 } else { 0 }
+            }
+        }
+    } else if find_scan_idx(p, job) is .Some(idx) {
+        if p.scans[idx].inflight_id == id { p.scans[idx].inflight_id = 0 }
+        if status != IO_OK {
+            p.scans[idx].io_error = .Some("read failed during scan (status $status)")
+        } else {
+            for b in data { p.scans[idx].cur_file_buf.push(b) }
+            p.scans[idx].load_off += data.len()
+            let fsize: u64 = p.scans[idx].file_sizes[p.scans[idx].load_file]
+            if p.scans[idx].opts.use_whole || p.scans[idx].load_off >= fsize {
+                let decoded: Result<Vec<MemRow>, Error> = try decode_ibr1_rows(p.scans[idx].cur_file_buf)
+                match move decoded {
+                    .Ok(rs) => {
+                        for r in move rs { p.scans[idx].rows.push(move r) }
+                        p.scans[idx].cur_file_buf.clear()
+                        p.scans[idx].load_file += 1
+                        p.scans[idx].load_off = 0
+                        if p.scans[idx].load_file >= p.scans[idx].urls.len() {
+                            p.scans[idx].load_done = true
+                        }
+                    }
+                    .Err(e) => { p.scans[idx].io_error = .Some("$e") }
+                }
+            }
+        }
+    }
+    std.hot.box_restore(move lease, move p)
+    true
+}
+
+pub fn mem_cancel(source: SourceId, job: u64) -> bool {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return false }
+    p.stats.cancels += 1
+    if find_open_idx(p, job) is .Some(idx) { p.opens[idx].cancelled = true }
+    else if find_scan_idx(p, job) is .Some(idx) { p.scans[idx].cancelled = true }
+    std.hot.box_restore(move lease, move p)
+    true
+}
+
+pub fn mem_close(source: SourceId, job: u64) -> bool {
+    let .Some((lease, p)) = move lease_mem_provider(source.handle) else { return false }
+    if find_open_idx(p, job) is .Some(idx) {
+        if p.opens[idx].closed { p.stats.double_closes += 1 } else {
+            p.opens[idx].closed = true
+            p.stats.closes += 1
+        }
+    } else if find_scan_idx(p, job) is .Some(idx) {
+        if p.scans[idx].closed { p.stats.double_closes += 1 } else {
+            p.scans[idx].closed = true
+            p.stats.closes += 1
+        }
+    }
+    std.hot.box_restore(move lease, move p)
+    true
+}
