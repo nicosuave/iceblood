@@ -205,6 +205,7 @@ COPY sales.archive FROM 'incoming/orders.parquet';
 - **`ORDER BY`** in an `INSERT` is preserved within each partition and lets later queries [skip row groups and pages](performance.md#sorting). The files declare it, as `sorting_columns` in the Parquet footer and, if it covers the table's own order, as `sort_order_id`, so that an `ORDER BY` by the same columns can do [without a sort](performance.md#optimizations-for---without). `COPY` writes `sorting_columns` too.
 - **Batch size**: One `INSERT` of a million rows writes one file per partition; a thousand of 1,000 rows write a thousand files per partition, commit a thousand times, and need [compaction](maintenance.md#compaction).
 - **Existing Parquet files** can be added without copying them, with [`add_files`](maintenance.md#importing-and-moving-tables).
+- **Write options**: Attach custom entries to the snapshot summary or commit empty snapshots with [`WITH (...)`](#write-options).
 
 ### Order of rows
 
@@ -252,7 +253,7 @@ TRUNCATE sales.regions;
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). A new deletion vector replaces the earlier deletes of its data file. A new position delete file does so while they have at most 65,536 rows, and otherwise once there are 16 of them, so that the cost of a scan doesn't grow with the number of `DELETE`s. Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Column chunk reuse**: When an `UPDATE` has no `FROM`, `RETURNING`, trigger transition tables, or volatile functions (`random()`, UUIDs, sequences), leaves partition columns unchanged, and every row of a delete-free row group is proven to match `WHERE` by footer statistics (or there is no `WHERE`), eligible flat unchanged columns are copied as raw compressed Parquet chunks with rebased footer, page-index, and Bloom-filter offsets rather than decoded and re-encoded. Columns with changed types, codecs, encoding/dictionary options, missing exact bounds or NaN counts, nested/variant/geometry types, or row groups outside the target size limits fall back to ordinary encoding beside reused chunks; `EXPLAIN ANALYZE` reports the count of reused chunks.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
-- **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions, whose `rowid` it can return too; `MERGE` exposes `merge_action`).
+- **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs, [per-statement write options](#write-options) right after the target table name (before any alias), and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions, whose `rowid` it can return too; `MERGE` exposes `merge_action`).
 - **Changes inside `WITH`**: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and `COPY` can stand in the `WITH` clause that a statement begins with, and what follows reads the rows of their `RETURNING`, or else one row with a `Count`:
 
   <!-- not run: changes two tables, which needs a catalog -->
@@ -333,19 +334,46 @@ SET iceberg_partition_overwrite_mode = 'dynamic';
 INSERT OVERWRITE TABLE sales.orders BY NAME SELECT * FROM staging.orders_february;
 ```
 
-- **Syntax**: `INSERT OVERWRITE [INTO | TABLE] name [(columns)] [BY NAME | BY POSITION] query [RETURNING ...]`, with optional leading `WITH`, in prepared statements, on branches (`t.branch_dev`), and in `EXPLAIN`. `OVERWRITE` is not a reserved keyword. `ON CONFLICT`, `OR REPLACE`, `OR IGNORE`, `DEFAULT VALUES`, and `PARTITION (...)` clauses are refused.
+- **Syntax**: `INSERT OVERWRITE [INTO | TABLE] name [WITH (...)] [(columns)] [BY NAME | BY POSITION] query [RETURNING ...]`, with optional leading `WITH`, [write options](#write-options), in prepared statements, on branches (`t.branch_dev`), and in `EXPLAIN`. `OVERWRITE` is not a reserved keyword. `ON CONFLICT`, `OR REPLACE`, `OR IGNORE`, `DEFAULT VALUES`, and `PARTITION (...)` clauses are refused.
 - **Overwrite mode (`iceberg_partition_overwrite_mode`)**:
   - `static` (default) replaces every live data and delete file in the table. An empty query leaves an empty table.
   - `dynamic` replaces only the partitions of the current default spec that receive at least one row (an unpartitioned table is treated as one partition), dropping delete files that only apply to the replaced files. An empty query changes nothing. If live data files of an older partition spec remain, or a manifest leaves out partition values, the statement fails until `CALL rewrite_data_files(...)` with `rewrite-all` moves the rows to files of the current spec.
 - **Self-reads and concurrency**: A query reading the target table sees the snapshot before the overwrite; old files remain in storage. Commits are pinned to the snapshot read and retry from the new snapshot on conflict.
 - **Constraints and triggers**: `NOT NULL`, `CHECK`, defaults, and generated columns work as in `INSERT`; `PRIMARY KEY` and `UNIQUE` are checked among new rows and surviving rows. `INSERT` triggers fire; tables with `DELETE` triggers are refused.
 
+### Write options
+
+`INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, and `MERGE` accept `WITH ('key' = value, ...)` immediately after the target table name and before any target alias:
+
+```sql
+INSERT INTO sales.orders WITH ('snapshot-property.run-id' = '2026-03-01', 'commit-empty' = true)
+SELECT * FROM sales.orders WHERE false;
+
+UPDATE sales.orders WITH ('snapshot-property.source' = 'backfill', 'commit-empty' = true) o
+SET region = 'uk' WHERE o.id = -1;
+
+SELECT operation, summary['run-id'] AS run_id, summary['source'] AS source
+FROM sales.orders.snapshots
+WHERE summary['run-id'] IS NOT NULL OR summary['source'] IS NOT NULL
+ORDER BY committed_at;
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `snapshot-property.<name>` | | Adds `<name>` (case preserved after the prefix) to the committed snapshot's `summary` map. Non-string values are cast to text; `NULL`, empty `<name>`, and reserved summary keys fail |
+| `commit-empty` | `false` | When `true`, commits a snapshot with the parent's manifests (or an empty manifest list when the table has no snapshot yet) and `0` affected rows even when no rows are written or matched (`operation = 'append'`, or `'overwrite'` for `INSERT OVERWRITE`), without writing empty data files |
+
+- **Evaluation and validation**: Option values are scalar expressions evaluated once before the statement reads or writes (literals, bound parameters, `PREPARE`/`EXECUTE` arguments, session variables, and deterministic scalar functions). Subqueries, column references, aggregates, window functions, sequences, and volatile functions (`random()`, `uuid()`) are refused, as are unknown or duplicate option names. `EXPLAIN` validates options without committing.
+- **Reserved summary keys**: Keys owned by Iceberg or iceblood (`operation`, `engine-name`, `added-*`, `deleted-*`, `removed-*`, `total-*`, `manifests-*`, `entries-processed`, `replace-partitions`, `source-snapshot-id`, `wap.id`, `published-wap-id`, `refresh-state`, and `iceblood.refresh-*`) are refused, case-insensitively.
+- **Scope**: Supported on Iceberg tables (including branches, `ON CONFLICT`, and writes inside `WITH`); refused on `TRUNCATE`, `COPY`, `CREATE TABLE AS`, DuckLake mounts, external file tables, and upload-routed remote writes. Properties apply only to the statement's own snapshot — not to triggers, search-index updates, or other steps in a `WITH` clause — and are preserved across commit retries and transaction rebases at `COMMIT`.
+- **Empty snapshots**: An empty `UPDATE`, `DELETE`, or `MERGE` with `commit-empty = true` still validates against concurrent writers as described in [Concurrent writers](#concurrent-writers). Empty snapshots count as no change for `table_changes`, incremental materialized view refreshes, search indexes, and `expire_snapshots`.
+
 ## Concurrent writers
 
 Any number of sessions and engines can write to a table at once. A commit succeeds only if the table hasn't changed since the statement read it; otherwise iceblood checks what changed:
 
 - `INSERT` commits on top of the other change.
-- `DELETE`, `UPDATE`, and `MERGE` check the new snapshots as Iceberg's `RowDelta` validation does. Without a conflict only the manifests are rewritten, otherwise the statement runs again on the new snapshot, at least 30 times and for up to 2 minutes.
+- `DELETE`, `UPDATE`, and `MERGE` check the new snapshots as Iceberg's `RowDelta` validation does — including zero-row commits requested with [`commit-empty = true`](#write-options). Without a conflict only the manifests are rewritten, otherwise the statement runs again on the new snapshot, at least 30 times and for up to 2 minutes.
 
 | Concurrent change | Conflicts with `DELETE`, `UPDATE`, `MERGE` |
 |---|---|

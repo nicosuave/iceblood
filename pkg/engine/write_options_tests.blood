@@ -1,0 +1,384 @@
+/// Tests for per-statement write options: snapshot summary properties and `commit-empty`.
+namespace engine
+
+priv fn wo_dir() -> str needs { std.sys.Random, std.sys.Env } { new_dir() }
+
+/// Runs statements in one session on `dir` and returns the last statement's rows.
+priv fn wo_session(dir: str, stmts: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(dir)
+    let out: Vec<str> = []
+    for s in stmts {
+        let a: Answer = execute(s, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+        out = [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+        a.close()
+    }
+    out
+}
+
+priv fn wo_fmt_err(e: Error) -> str {
+    match e {
+        .Query { line, column, what } => "Query($line:$column): $what",
+        .Unsupported { what } => "Unsupported: $what",
+        .Value { what } => "Value: $what",
+        .Overflow { what } => "Overflow: $what",
+        .Ledger { error } => "Ledger: ${error.text()}",
+        .Catalog { error } => "Catalog: $error",
+        _ => "Other",
+    }
+}
+
+priv fn wo_run_one(s: str, values: Vec<Value>, dir: str, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, std.sys.Stdio } fails { Error } {
+    execute(s, values, mut lake, pool, Limits { dir: dir.clone() }) catch { e => {
+        let msg: str = wo_fmt_err(e)
+        std.sys.Stdio.eprintln("FAIL [$s]: $msg")
+        fail e
+    } }
+}
+
+/// Runs `stmts` and expects the last statement to fail, returning `(line, col, message)`.
+priv fn wo_err_loc(dir: str, stmts: Vec<str>) -> (u64, u64, str) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(dir)
+    for i in 0..stmts.len() {
+        let got: Result<Answer, Error> = try execute(stmts[i], [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })
+        match move got {
+            .Ok(a) => { a.close() }
+            .Err(e) => {
+                if i + 1 < stmts.len() { fail e }
+                return match e {
+                    .Query { line, column, what } => (line, column, what.clone()),
+                    .Unsupported { what } => (0, 0, what.clone()),
+                    .Value { what } => (0, 0, what.clone()),
+                    .Overflow { what } => (0, 0, what.clone()),
+                    .Ledger { error } => (0, 0, error.text()),
+                    .Catalog { error } => (0, 0, "$error"),
+                    _ => (0, 0, "other"),
+                }
+            }
+        }
+    }
+    (0, 0, "ok")
+}
+
+priv fn wo_err(dir: str, stmts: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    wo_err_loc(dir, stmts)?.2
+}
+
+test "every DML statement kind writes snapshot summary properties and preserves property case" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = wo_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let out: Vec<str> = wo_session(d, [
+            "CREATE TABLE t (id BIGINT, v VARCHAR)",
+            "INSERT INTO t WITH ('snapshot-property.RunId' = 42, 'SNAPSHOT-PROPERTY.flag' = true, 'snapshot-property.tag' = 'ins-' || CAST(1 AS VARCHAR)) VALUES (1, 'a'), (2, 'b')",
+            "UPDATE t WITH ('snapshot-property.RunId' = 'u1') SET v = 'bb' WHERE id = 2",
+            "DELETE FROM t WITH ('snapshot-property.RunId' = 'd1') WHERE id = 1",
+            "MERGE INTO t WITH ('snapshot-property.RunId' = 'm1') AS dst USING (VALUES (2, 'b2'), (3, 'c3')) AS src(id, v) ON dst.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)",
+            "INSERT OVERWRITE t WITH ('snapshot-property.RunId' = 'ow1') VALUES (10, 'x')",
+            "SELECT operation, summary['RunId'], summary['flag'], summary['tag'] FROM t.snapshots ORDER BY committed_at",
+        ])?
+        assert out == [
+            "append|42|true|ins-1",
+            "overwrite|u1|NULL|NULL",
+            "delete|d1|NULL|NULL",
+            "overwrite|m1|NULL|NULL",
+            "overwrite|ow1|NULL|NULL",
+        ]
+        assert wo_session(d, ["SELECT id, v FROM t ORDER BY id"])? == ["10|x"]
+    }
+}
+
+test "commit-empty commits on zero-row writes for every DML statement kind without creating data files" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = wo_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        // Table without a snapshot gets its first snapshot with an empty manifest list on unfiltered DELETE.
+        assert wo_session(d, [
+            "CREATE TABLE e0 (id BIGINT)",
+            "DELETE FROM e0 WITH ('commit-empty' = true, 'snapshot-property.step' = 'del-nosnap')",
+        ])? == ["0"]
+        assert wo_session(d, ["SELECT operation, summary['step'], summary['total-data-files'] FROM e0.snapshots"])? == ["append|del-nosnap|0"]
+        assert wo_session(d, ["SELECT count(*) FROM e0"])? == ["0"]
+        assert wo_session(d, ["SELECT count(*) FROM e0.files"])? == ["0"]
+
+        // Without commit-empty, zero-row writes commit nothing at all.
+        let before_n: Vec<str> = wo_session(d, [
+            "CREATE TABLE t (id BIGINT, p VARCHAR) PARTITIONED BY (p)",
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+            "INSERT INTO t SELECT 3, 'c' WHERE false",
+            "UPDATE t SET p = 'z' WHERE id = 99",
+            "DELETE FROM t WHERE id = 99",
+            "MERGE INTO t USING (VALUES (99, 'z')) s(id, p) ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "SET iceberg_partition_overwrite_mode = 'dynamic'",
+            "INSERT OVERWRITE t SELECT id, p FROM t WHERE false",
+            "SELECT count(*) FROM t.snapshots",
+        ])?
+        assert before_n == ["1"]
+
+        // With commit-empty = true, each commits a snapshot with 0 affected rows and no new data files.
+        assert wo_session(d, ["INSERT INTO t WITH ('commit-empty' = true, 'snapshot-property.k' = 'ins') SELECT 3, 'c' WHERE false"])? == ["0"]
+        assert wo_session(d, ["INSERT INTO t WITH ('commit-empty' = true, 'snapshot-property.k' = 'ins-ret') SELECT 3, 'c' WHERE false RETURNING *"])? == []
+        assert wo_session(d, ["UPDATE t WITH ('commit-empty' = true, 'snapshot-property.k' = 'upd') SET p = 'z' WHERE id = 99"])? == ["0"]
+        assert wo_session(d, ["DELETE FROM t WITH ('commit-empty' = true, 'snapshot-property.k' = 'del') WHERE id = 99"])? == ["0"]
+        assert wo_session(d, ["MERGE INTO t WITH ('commit-empty' = true, 'snapshot-property.k' = 'mrg') USING (VALUES (99, 'z')) s(id, p) ON t.id = s.id WHEN MATCHED THEN DELETE"])? == ["0"]
+        assert wo_session(d, [
+            "SET iceberg_partition_overwrite_mode = 'dynamic'",
+            "INSERT OVERWRITE t WITH ('commit-empty' = true, 'snapshot-property.k' = 'ow-dyn') SELECT id, p FROM t WHERE false",
+        ])? == ["0"]
+        // Existing rows and files are preserved after dynamic empty overwrite.
+        assert wo_session(d, ["SELECT id, p FROM t ORDER BY id"])? == ["1|a", "2|b"]
+        assert wo_session(d, ["SELECT count(*) FROM t.files"])? == ["2"]
+
+        // Static overwrite on an already-empty table with commit-empty commits an overwrite snapshot.
+        assert wo_session(d, [
+            "CREATE TABLE e1 (id BIGINT)",
+            "INSERT OVERWRITE e1 WITH ('commit-empty' = true, 'snapshot-property.k' = 'ow-static') SELECT 1 WHERE false",
+            "SELECT operation, summary['k'], summary['total-data-files'] FROM e1.snapshots",
+        ])? == ["overwrite|ow-static|0"]
+
+        let snaps: Vec<str> = wo_session(d, ["SELECT operation, summary['k'], summary['added-data-files'], summary['total-data-files'] FROM t.snapshots ORDER BY committed_at"])?
+        assert snaps == [
+            "append|NULL|2|2",
+            "append|ins|NULL|2",
+            "append|ins-ret|NULL|2",
+            "append|upd|NULL|2",
+            "append|del|NULL|2",
+            "append|mrg|NULL|2",
+            "overwrite|ow-dyn|NULL|2",
+        ]
+    }
+}
+
+test "reserved, unknown, repeated, empty and invalid write options fail with position before reading or writing" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = wo_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let _ = wo_session(d, ["CREATE TABLE t (id BIGINT)"])?
+
+        // Unknown option fails before referencing a missing source table.
+        let (l1, c1, m1) = wo_err_loc(d, ["INSERT INTO t WITH ('no-such-opt' = '1') SELECT * FROM missing_tbl"])?
+        assert l1 == 1 && c1 > 0 && m1.contains("no-such-opt")
+
+        // Repeated options (both commit-empty and snapshot-property, case-insensitive on option prefix).
+        assert wo_err(d, ["INSERT INTO t WITH ('commit-empty' = true, 'COMMIT-EMPTY' = false) VALUES (1)"])?.contains("commit-empty")
+        assert wo_err(d, ["INSERT INTO t WITH ('snapshot-property.a' = '1', 'SNAPSHOT-PROPERTY.a' = '2') VALUES (1)"])?.contains("a")
+        // Distinct case after snapshot-property. is allowed.
+        assert wo_session(d, ["INSERT INTO t WITH ('snapshot-property.Key' = '1', 'snapshot-property.key' = '2') VALUES (1)"])? == ["1"]
+        assert wo_session(d, ["SELECT summary['Key'], summary['key'] FROM t.snapshots ORDER BY committed_at DESC LIMIT 1"])? == ["1|2"]
+
+        // Empty name, NULL values, bad types, subqueries, columns.
+        assert wo_err(d, ["INSERT INTO t WITH ('snapshot-property.' = '1') VALUES (1)"])?.contains("empty")
+        assert wo_err(d, ["INSERT INTO t WITH ('snapshot-property.a' = NULL) VALUES (1)"])?.contains("NULL")
+        assert wo_err(d, ["INSERT INTO t WITH ('snapshot-property.a' = CAST(NULL AS VARCHAR)) VALUES (1)"])?.contains("NULL")
+        assert wo_err(d, ["INSERT INTO t WITH ('snapshot-property.a' = getvariable('unset_var')) VALUES (1)"])?.contains("NULL")
+        assert wo_err(d, ["INSERT INTO t WITH ('commit-empty' = NULL) VALUES (1)"])?.contains("NULL")
+        assert wo_err(d, ["INSERT INTO t WITH ('commit-empty' = 'yes') VALUES (1)"])?.contains("boolean")
+        assert wo_err(d, ["INSERT INTO t WITH ('snapshot-property.a' = (SELECT 'x')) VALUES (1)"])?.contains("subquery")
+        assert wo_err(d, ["INSERT INTO t WITH ('snapshot-property.a' = id) VALUES (1)"])?.contains("id")
+        assert wo_err(d, ["INSERT INTO t WITH ('snapshot-property.a' = CAST(random() AS VARCHAR)) VALUES (1)"])?.contains("random")
+
+        // Every reserved summary key (exact and prefix, case-insensitively) is refused.
+        for name in [
+            "operation", "OPERATION", "engine-name", "Engine-Version", "iceberg-version",
+            "added-data-files", "ADDED-custom", "deleted-records", "removed-files-size",
+            "total-records", "manifests-created", "partitions.p=1", "iceblood.refresh-context",
+            "changed-partition-count", "entries-processed", "partition-summaries-included",
+            "replace-partitions", "source-snapshot-id", "wap.id", "published-wap-id", "refresh-state",
+        ] {
+            let msg: str = wo_err(d, ["INSERT INTO t WITH ('snapshot-property.$name' = 'x') VALUES (1)"])?
+            assert msg.contains("reserved")
+        }
+        // Still only the one valid snapshot was committed.
+        assert wo_session(d, ["SELECT count(*) FROM t.snapshots"])? == ["1"]
+    }
+}
+
+test "write options work with parameters, variables, prepared statements, EXPLAIN, branches, ON CONFLICT, PRIMARY KEY, WITH writes and triggers" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let d: str = wo_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        // Direct bound parameters (?) in text order.
+        let _ = wo_run_one("CREATE TABLE t (id BIGINT PRIMARY KEY, v VARCHAR)", [], d, mut lake, pool)?
+        let a1: Answer = wo_run_one("INSERT INTO t WITH ('snapshot-property.run' = ?, 'commit-empty' = ?) VALUES (?, ?)", [.Text("p1"), .Bool(true), .Int(exec.Wide.of(1)), .Text("one")], d, mut lake, pool)?
+        a1.close()
+
+        // Variables and PREPARE / EXECUTE (positional and named).
+        for s in [
+            "SET VARIABLE env = 'prod'",
+            "PREPARE ins_p AS INSERT INTO t WITH ('snapshot-property.run' = getvariable('env') || '-' || $$1, 'commit-empty' = $$2) SELECT $$3, $$4 WHERE false",
+            "EXECUTE ins_p('r2', true, 2, 'two')",
+            "PREPARE upd_n AS UPDATE t WITH ('snapshot-property.run' = $$tag, 'commit-empty' = true) SET v = $$val WHERE id = $$id",
+            "EXECUTE upd_n(id => 999, val => 'x', tag => 'named-empty')",
+        ] {
+            let a: Answer = wo_run_one(s, [], d, mut lake, pool)?
+            a.close()
+        }
+
+        // ON CONFLICT DO NOTHING (0 rows with commit-empty) and DO UPDATE (rewritten to MERGE).
+        for s in [
+            "INSERT INTO t WITH ('snapshot-property.run' = 'oc-none', 'commit-empty' = true) VALUES (1, 'dup') ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO t WITH ('snapshot-property.run' = 'oc-upd') VALUES (1, 'updated') ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+            "UPDATE t WITH ('snapshot-property.run' = 'pk-upd-empty', 'commit-empty' = true) SET id = 50 WHERE id = 999",
+        ] {
+            let a: Answer = wo_run_one(s, [], d, mut lake, pool)?
+            a.close()
+        }
+
+        // EXPLAIN validates options and never commits.
+        let before_ex: Answer = wo_run_one("SELECT count(*) FROM t.snapshots", [], d, mut lake, pool)?
+        let before_cnt: str = before_ex.show(0, 0)
+        before_ex.close()
+        let ex: Answer = wo_run_one("EXPLAIN INSERT INTO t WITH ('snapshot-property.run' = 'never', 'commit-empty' = true) SELECT 9, 'n' WHERE false", [], d, mut lake, pool)?
+        ex.close()
+        let after_ex: Answer = wo_run_one("SELECT count(*) FROM t.snapshots", [], d, mut lake, pool)?
+        assert after_ex.show(0, 0) == before_cnt
+        after_ex.close()
+        let bad_ex: Result<Answer, Error> = try execute("EXPLAIN INSERT INTO t WITH ('bogus' = '1') VALUES (9, 'n')", [], mut lake, pool, Limits {})
+        assert bad_ex is .Err(_)
+
+        // Branch write with options (on a table without keys, since keyed writes wrap in a transaction).
+        for s in [
+            "CREATE TABLE br (id BIGINT, v VARCHAR)",
+            "INSERT INTO br VALUES (1, 'a')",
+            "ALTER TABLE br CREATE BRANCH dev",
+            "INSERT INTO br.branch_dev WITH ('snapshot-property.run' = 'dev1', 'commit-empty' = true) SELECT 9, 'd' WHERE false",
+        ] {
+            let a: Answer = wo_run_one(s, [], d, mut lake, pool)?
+            a.close()
+        }
+        let dev_snap: Answer = wo_run_one("SELECT summary['run'] FROM br.snapshots WHERE snapshot_id = (SELECT snapshot_id FROM br.refs WHERE name = 'dev')", [], d, mut lake, pool)?
+        assert dev_snap.show(0, 0) == "dev1"
+        dev_snap.close()
+
+        // Writes inside WITH: each step gets only its own properties.
+        let w_res: Answer = wo_run_one(
+            "WITH moved AS (INSERT INTO t WITH ('snapshot-property.run' = 'step1') VALUES (2, 'two') RETURNING id) UPDATE t WITH ('snapshot-property.run' = 'step2') SET v = 'TWO' FROM moved WHERE t.id = moved.id",
+            [], d, mut lake, pool,
+        )?
+        w_res.close()
+
+        // Triggers: parent statement's properties do NOT leak to the trigger's target table.
+        for s in [
+            "CREATE TABLE log (id BIGINT)",
+            "CREATE TRIGGER tr AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT INSERT INTO log SELECT id FROM n",
+            "INSERT INTO t WITH ('snapshot-property.run' = 'with-trg') VALUES (3, 'three')",
+        ] {
+            let a: Answer = wo_run_one(s, [], d, mut lake, pool)?
+            a.close()
+        }
+        let log_snap: Answer = wo_run_one("SELECT summary['run'] FROM log.snapshots", [], d, mut lake, pool)?
+        assert log_snap.show(0, 0) == "NULL"
+        log_snap.close()
+
+        // Dynamic IDENTIFIER target with write options.
+        let dyn_res: Answer = wo_run_one("INSERT INTO IDENTIFIER('t') WITH ('snapshot-property.run' = 'dyn1', 'commit-empty' = true) SELECT 9, 'x' WHERE false", [], d, mut lake, pool)?
+        dyn_res.close()
+
+        let runs: Answer = wo_run_one("SELECT summary['run'] FROM t.snapshots ORDER BY committed_at", [], d, mut lake, pool)?
+        let got: Vec<str> = [runs.show(r, 0) for r in 0..runs.rows()]
+        runs.close()
+        assert got == ["p1", "prod-r2", "named-empty", "oc-none", "oc-upd", "pk-upd-empty", "step1", "step2", "with-trg", "dyn1"]
+
+        // External file tables refuse write options.
+        let _ = wo_run_one("COPY (SELECT 1 AS id) TO '$d/ext.parquet'", [], d, mut lake, pool)?
+        let _ = wo_run_one("CREATE TABLE ext (id BIGINT) WITH (format = 'parquet', location = '$d/ext.parquet')", [], d, mut lake, pool)?
+        let ext_err: Result<Answer, Error> = try execute("INSERT INTO ext WITH ('snapshot-property.run' = '1') VALUES (2)", [], mut lake, pool, Limits {})
+        assert ext_err is .Err(_)
+    }
+}
+
+test "a transaction rebased at COMMIT keeps its snapshot properties" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = wo_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let l1: Lake = Lake.folder(d)
+        let l2: Lake = Lake.folder(d)
+
+        let _ = execute("CREATE TABLE t (id BIGINT, v BIGINT)", [], mut l1, pool, Limits {})?
+        let _ = execute("INSERT INTO t VALUES (1, 10)", [], mut l1, pool, Limits {})?
+
+        // Session 1 starts a transaction and writes two statements with distinct properties.
+        let _ = execute("BEGIN", [], mut l1, pool, Limits {})?
+        let _ = execute("INSERT INTO t WITH ('snapshot-property.tx' = 's1') VALUES (2, 20)", [], mut l1, pool, Limits {})?
+        let _ = execute("UPDATE t WITH ('snapshot-property.tx' = 's2', 'commit-empty' = true) SET v = 99 WHERE id = 999", [], mut l1, pool, Limits {})?
+
+        // Session 2 commits concurrently on a non-conflicting key (id = 3).
+        let _ = execute("INSERT INTO t WITH ('snapshot-property.tx' = 'concurrent') VALUES (3, 30)", [], mut l2, pool, Limits {})?
+
+        // Session 1 commits and rebases both statements on top of Session 2's snapshot.
+        let _ = execute("COMMIT", [], mut l1, pool, Limits {})?
+
+        assert wo_session(d, ["SELECT id, v FROM t ORDER BY id"])? == ["1|10", "2|20", "3|30"]
+        assert wo_session(d, ["SELECT summary['tx'] FROM t.snapshots ORDER BY committed_at"])? == ["NULL", "concurrent", "s1", "s2"]
+    }
+}
+
+test "expire_snapshots, table_changes, incremental matviews and search indexes handle empty snapshots as no change" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = wo_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+
+        // 1. table_changes across an empty snapshot (both on an empty table and after a data snapshot).
+        let _ = wo_session(d, [
+            "CREATE TABLE t (id BIGINT, body VARCHAR)",
+            "INSERT INTO t WITH ('commit-empty' = true, 'snapshot-property.tag' = 'e0') SELECT 1, 'x' WHERE false",
+        ])?
+        assert wo_session(d, ["SELECT count(*) FROM table_changes('t')"])? == ["0"]
+        let _ = wo_session(d, ["INSERT INTO t VALUES (1, 'hello world'), (2, 'iceberg engine')"])?
+        let s_data: str = wo_session(d, ["SELECT snapshot_id FROM t.snapshots ORDER BY committed_at DESC LIMIT 1"])?[0]
+        let _ = wo_session(d, ["UPDATE t WITH ('commit-empty' = true, 'snapshot-property.tag' = 'e1') SET body = 'none' WHERE id = 99"])?
+        assert wo_session(d, ["SELECT count(*) FROM table_changes('t', start_snapshot_id => $s_data)"])? == ["0"]
+
+        // 2. Materialized view incremental refresh takes the empty snapshot for no change.
+        let _ = wo_session(d, [
+            "CREATE MATERIALIZED VIEW mv AS SELECT id, count(*) AS n FROM t GROUP BY id",
+            "INSERT INTO t WITH ('commit-empty' = true, 'snapshot-property.tag' = 'e2') SELECT 3, 'z' WHERE false",
+        ])?
+        let ref_out: Vec<str> = wo_session(d, ["REFRESH MATERIALIZED VIEW mv INCREMENTAL"])?
+        assert ref_out.len() == 1 && ref_out[0].starts_with("incremental|") && ref_out[0].ends_with("|0|0")
+        assert wo_session(d, ["SELECT id, n FROM mv ORDER BY id"])? == ["1|1", "2|1"]
+
+        // 3. Search index + REINDEX + text search after an empty snapshot; write properties don't leak to index commits.
+        let _ = wo_session(d, [
+            "CREATE INDEX body_idx ON t USING text (body)",
+            "DELETE FROM t WITH ('commit-empty' = true, 'snapshot-property.tag' = 'e3') WHERE id = 999",
+            "REINDEX TABLE t",
+        ])?
+        assert wo_session(d, ["SELECT id FROM t WHERE bm25(body, 'iceberg') > 0"])? == ["2"]
+
+        // 4. expire_snapshots keeps data and search index intact when expiring older snapshots up to an empty snapshot.
+        let _ = wo_session(d, ["CALL system.expire_snapshots(table => 't', older_than => TIMESTAMP '2100-01-01 00:00:00', retain_last => 1)"])?
+        assert wo_session(d, ["SELECT id, body FROM t ORDER BY id"])? == ["1|hello world", "2|iceberg engine"]
+        assert wo_session(d, ["SELECT id FROM t WHERE bm25(body, 'iceberg') > 0"])? == ["2"]
+        assert wo_session(d, ["SELECT summary['tag'] FROM t.snapshots"])? == ["e3"]
+    }
+}
+
+test "write options are passed through on remote server routes and refused on upload routes" {
+    provide { std.sys.SystemStdio } {
+        let l: Lake = Lake.folder(".")
+        l.mounts.push(Mount { name: "prod", typ: "iceblood", target: .Server(ServerMount { config: client.Config { url: "http://127.0.0.1:1" }, allow_http: true }), space: [] })
+        check_route_case(l, RouteCase {
+            sql: "INSERT INTO prod.t WITH ('snapshot-property.run' = '1', 'commit-empty' = true) VALUES (1)",
+            part: "prod!:INSERT INTO t WITH ('snapshot-property.run' = '1', 'commit-empty' = true) VALUES (1)",
+            whole: "prod!:INSERT INTO t WITH ('snapshot-property.run' = '1', 'commit-empty' = true) VALUES (1)",
+        })?
+        // Local table source forces upload route, which refuses write options.
+        check_route_case(l, RouteCase {
+            sql: "INSERT INTO prod.t WITH ('snapshot-property.run' = '1') SELECT * FROM local_t",
+            part: "ERR",
+            whole: "ERR",
+        })?
+        // Local variable dependency forces upload route in partial mode, which refuses write options.
+        check_route_one(l, "INSERT INTO prod.t WITH ('snapshot-property.run' = getvariable('x')) VALUES (1)", "ERR", false)?
+    }
+}

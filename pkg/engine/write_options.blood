@@ -1,0 +1,185 @@
+/// Per-statement write options: `WITH ('snapshot-property.<name>' = expr, 'commit-empty' = bool)` on
+/// `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, and `MERGE`.
+namespace engine
+
+/// Evaluated write options for a single DML statement.
+pub struct WriteOptions {
+    /// Custom snapshot summary entries from `'snapshot-property.<name>' = value`.
+    pub properties: Vec<(str, str)> = [],
+    /// Whether to commit a snapshot even when no row is affected (`'commit-empty' = true`).
+    pub commit_empty: bool = false,
+}
+
+priv const SNAPSHOT_PROP_PREFIX: str = "snapshot-property."
+
+/// Returns the raw write options attached to `s`, unwrapping `Change` if needed.
+priv fn write_options_of(s: sql.Statement) -> Vec<sql.WriteOption> {
+    match s {
+        .Change { of, .. } => write_options_of(of),
+        .Insert { options, .. } | .Delete { options, .. } | .Update { options, .. } => options.clone(),
+        .Merge { merge } => merge.options.clone(),
+        _ => [],
+    }
+}
+
+/// Summary keys that Iceberg or iceblood gives meaning to, matched case-insensitively.
+priv const RESERVED_SUMMARY_EXACT: [str; 12] = [
+    "operation",
+    "engine-name",
+    "engine-version",
+    "iceberg-version",
+    "changed-partition-count",
+    "entries-processed",
+    "partition-summaries-included",
+    "replace-partitions",
+    "source-snapshot-id",
+    "wap.id",
+    "published-wap-id",
+    "refresh-state",
+]
+
+priv const RESERVED_SUMMARY_PREFIXES: [str; 7] = [
+    "added-",
+    "deleted-",
+    "removed-",
+    "total-",
+    "manifests-",
+    "partitions.",
+    "iceblood.",
+]
+
+/// Whether `name` is a reserved snapshot summary key (case-insensitive).
+priv fn is_reserved_snapshot_property(name: str) -> bool {
+    let low: str = std.text.lower(name)
+    for k in RESERVED_SUMMARY_EXACT { if low == k { return true } }
+    for p in RESERVED_SUMMARY_PREFIXES { if low.starts_with(p) { return true } }
+    false
+}
+
+/// Evaluates and validates `opts` before anything is read or written.
+priv fn eval_write_options(
+    j: Job,
+    opts: Vec<sql.WriteOption>,
+    lake: Lake,
+    pool: objstore.Pool,
+) -> WriteOptions needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out = WriteOptions {}
+    if opts.len() == 0 { return out }
+    let seen_commit_empty: bool = false
+    for opt in opts {
+        let low: str = std.text.lower(opt.key)
+        if low == "commit-empty" {
+            if seen_commit_empty {
+                fail located(j.text, at_error(opt.at, "write option 'commit-empty' is given more than once"))
+            }
+            seen_commit_empty = true
+            out.commit_empty = eval_write_option_bool(j, opt, lake, pool)?
+        } else if low.starts_with(SNAPSHOT_PROP_PREFIX) {
+            let prop_name: str = opt.key[SNAPSHOT_PROP_PREFIX.len()..].clone()
+            if prop_name.len() == 0 {
+                fail located(j.text, at_error(opt.at, "snapshot property name can't be empty"))
+            }
+            if is_reserved_snapshot_property(prop_name) {
+                fail located(j.text, at_error(opt.at, "snapshot property '$prop_name' is reserved"))
+            }
+            if out.properties.any(|p: (str, str)| -> bool { p.0 == prop_name }) {
+                fail located(j.text, at_error(opt.at, "snapshot property '$prop_name' is given more than once"))
+            }
+            let val: str = eval_write_option_text(j, opt, prop_name, lake, pool)?
+            out.properties.push((move prop_name, move val))
+        } else {
+            fail located(j.text, at_error(opt.at, "unknown write option '${opt.key}'"))
+        }
+    }
+    out
+}
+
+/// Binds a constant expression for write option `opt` against no tables, rejecting subqueries,
+/// aggregates, windows, columns, and volatile random/sequence functions.
+priv fn bind_write_option_expr(j: Job, opt: sql.WriteOption, lake: Lake) -> (Binder, exec.Ex) needs { std.sys.Clock } fails { Error } {
+    if has_query(opt.value) {
+        fail located(j.text, at_error(opt.at, "write option '${opt.key}' can't contain a subquery"))
+    }
+    let b: Binder = new_binder([], j.known, lake.now(), exec.Luck.seeded(0), [], lake.extensions)
+    b.caller = lake.caller.clone()
+    b.zone = j.zone.clone()
+    b.arrows = j.arrows
+    b.dress = dress_of(j.collation) catch { e => fail located_at(j.text, opt.at, e) }
+    b.pl_vars = lake.pl_bindings()
+    b.pl_params = lake.pl_params.clone()
+    b.pg_wire = lake.pg_wire
+    b.calls.push(new_calls("write option"))
+    let x: exec.Ex = bind_expr(mut b, opt.value) catch { e => fail located_at(j.text, opt.at, e) }
+    if b.params.len() > 0 || b.pending.len() > 0 {
+        fail located(j.text, at_error(opt.at, "write option '${opt.key}' can't contain a subquery"))
+    }
+    if x.draws() || b.sown {
+        fail located(j.text, at_error(opt.at, "write option '${opt.key}' can't use random or sequence functions"))
+    }
+    (move b, move x)
+}
+
+/// Evaluates `x` bound in `b` on a single empty row without opening any tables.
+priv fn run_write_option_expr(j: Job, at: u64, mut b: Binder, x: exec.Ex, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let id: u64 = new_column(mut b, "v", x.typ)
+    let plan: Plan = compute_over(.One, [(id, x.clone())], b.columns)
+    let s: Statement = finished(mut b, move plan, [Output { id: id, name: "v" }]) catch { e => fail located_at(j.text, at, e) }
+    let p = Prepared { statement: optimize(s), tables: [] }
+    p.run(pool, scan.ScanOptions { workers: 1 }) catch { e => fail with_option_at(j.text, at, e) }
+}
+
+priv fn eval_write_option_bool(j: Job, opt: sql.WriteOption, lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    match opt.value {
+        .Bool(v) => return v,
+        .Null => fail located(j.text, at_error(opt.at, "write option 'commit-empty' can't be NULL")),
+        _ => {}
+    }
+    let (b, x): (Binder, exec.Ex) = bind_write_option_expr(j, opt, lake)?
+    if x.op == .Null || x.typ == .Null {
+        fail located(j.text, at_error(opt.at, "write option 'commit-empty' can't be NULL"))
+    }
+    if x.typ != .Bool {
+        fail located(j.text, at_error(opt.at, "write option 'commit-empty' takes a boolean, not ${x.typ.name()}"))
+    }
+    let a: Answer = run_write_option_expr(j, opt.at, mut b, x, pool)?
+    defer a.close()
+    if a.rows() != 1 || !a.column(0).has(0) {
+        fail located(j.text, at_error(opt.at, "write option 'commit-empty' can't be NULL"))
+    }
+    a.column(0).vals[0] != 0
+}
+
+priv fn eval_write_option_text(j: Job, opt: sql.WriteOption, prop_name: str, lake: Lake, pool: objstore.Pool) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    match opt.value {
+        .Text { value } => return value.clone(),
+        .Bool(v) => return "$v",
+        .Null => fail located(j.text, at_error(opt.at, "snapshot property '$prop_name' can't be NULL")),
+        _ => {}
+    }
+    let (b, x): (Binder, exec.Ex) = bind_write_option_expr(j, opt, lake)?
+    if x.op == .Null || x.typ == .Null {
+        fail located(j.text, at_error(opt.at, "snapshot property '$prop_name' can't be NULL"))
+    }
+    let as_str: exec.Ex = if is_collated(x.typ) { uncollated(x) } else if x.typ == .Text { move x } else {
+        as_type(mut b, x, sql.TypeName { name: "varchar", params: [] }) catch { e => fail located_at(j.text, opt.at, e) }
+    }
+    let a: Answer = run_write_option_expr(j, opt.at, mut b, as_str, pool)?
+    defer a.close()
+    if a.rows() != 1 || !a.column(0).has(0) {
+        fail located(j.text, at_error(opt.at, "snapshot property '$prop_name' can't be NULL"))
+    }
+    a.show(0, 0)
+}
+
+/// Like `located`, falling back to byte offset `at` when `e` carries no position of its own.
+priv fn located_at(text: str, at: u64, e: exec.Error) -> Error {
+    let err: Error = located(text, e)
+    with_option_at(text, at, err)
+}
+
+priv fn with_option_at(text: str, at: u64, e: Error) -> Error {
+    if e is .Query { line: 0, column: 0, what } {
+        return located(text, at_error(at, what))
+    }
+    e.clone()
+}

@@ -119,6 +119,10 @@
   (identity, day, bucket, truncate; nulls in partitions; format v2 and v3; position and equality deletes), through `rest_catalog.py`
   and in `--folder`, compared with a Python model and PyIceberg (including time travel to the snapshot before), plus self-reads,
   concurrent writer races, rollback, empty queries, and refusals.
+- `write_options.py ICEBLOOD`: per-statement write options (`snapshot-property.*` and `commit-empty`) across `INSERT`, `INSERT OVERWRITE`
+  (static and dynamic), `UPDATE`, `DELETE`, and `MERGE` through `rest_catalog.py` and in `--folder`, including empty-only tables,
+  branches, `WITH` writes, `ON CONFLICT`, rebased transactions, `table_changes`, `expire_snapshots`, incremental materialized views,
+  search indexes, non-Iceberg refusals, and read-back by PyIceberg and DuckDB's Iceberg extension.
 - `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.
 
 Two deliberate differences from DuckDB: a row that several source rows match counts once, and a `MERGE` that would
