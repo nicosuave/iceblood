@@ -5,7 +5,7 @@ sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); import ref,index
 B,seed,n=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); D=os.path.join(tempfile.gettempdir(),'fts'); R=random.Random(seed); how=sys.argv[4] if len(sys.argv)>4 else 'scan'; lake=D+'/lake'
 if how!='scan': lake,drop=index.over(B,D,how)
 rows=pq.read_table(D+'/docs.parquet').to_pylist(); rows=[r for r in rows if how!='holes' or r['id']%5!=1]; V=json.load(open(D+'/vocab.json')); csv.field_size_limit(10**9)
-DS={by:{r['id']:Counter(ref.stems(r['s'],by)) for r in rows if r['s'] is not None} for by in (None,'english')}; docs=DS[None]; G={r['id']:r['g'] for r in rows}
+DS={by:{r['id']:Counter(ref.stems(r['s'],by)) for r in rows if r['s'] is not None} for by in (None,'english')}; docs=DS[None]; G={r['id']:r['g'] for r in rows}; TEXT={r['id']:r['s'] for r in rows}
 size={i:sum(c.values()) for i,c in docs.items()}; N=len(docs); avg=sum(size.values())/N; DF={by:Counter(w for c in d.values() for w in c) for by,d in DS.items()}; df=DF[None]
 def score(i,q):
     s=0.0; norm=1.2*(0.25+0.75*size[i]/avg)
@@ -30,9 +30,14 @@ bad=0; found=0; served=0; quick=0; short=0; told=0; chose=0
 for _ in range(n):
     # Of words, or of stems.
     by_=R.choice([None,None,'english']); docs,df=DS[by_],DF[by_]; more='' if by_ is None else f", '{by_}'"
-    text=words(); q=ref.stems(text,by_); k=R.choice([1,10,100,3000]); skip=R.choice([0,0,0,1,7,2500]); form=R.choice(['top','top','g','any','all']); by=1 if form=='all' else R.choice([1,1,1,2.5])
-    f=f"bm25(s, '{text}'{more})"; where={'top':R.choice(['s is not null','true']),'g':'g = 3 and s is not null','any':f"hasAnyTokens(s, '{text}'{more})",'all':f'{f} > 0'}[form]
-    ids=[i for i in docs if form=='top' or (form=='g' and G[i]==3) or (form in('any','all') and any(docs[i][w] for w in q))]
+    text=words(); q=ref.stems(text,by_); k=R.choice([1,10,100,3000]); skip=R.choice([0,0,0,1,7,2500]); form=R.choice(['top','top','g','one','any','all','need','phrase','like','rare']); by=1 if form=='all' else R.choice([1,1,1,2.5])
+    # Words that a row has to have, some of them of the score, in its order for a phrase.
+    if form=='phrase' and R.random()<.7:
+        x=re.findall('[A-Za-z0-9]+',TEXT[R.choice(list(docs))])[:6]; text=' '.join(x[:R.randrange(1,4)]) or text; q=ref.stems(text,by_)
+    ask=' '.join(R.sample(text.split(),R.randrange(1,min(3,len(text.split()))+1))+R.sample(V[:40],R.choice([0,0,1]))) if form=='need' and text.split() else text; aq=ref.stems(ask,by_); bit=R.choice(V[:300])[:R.choice([1,2,4,5])]
+    run_=lambda i: (lambda w: any(w[j:j+len(aq)]==aq for j in range(len(w))))(ref.stems(TEXT[i],by_)) if aq else False
+    f=f"bm25(s, '{text}'{more})"; where={'one':f'id % 7 < 3 and g < 8','need':f"hasAllTokens(s, '{ask}'{more})",'phrase':f"hasPhrase(s, '{ask}'{more})",'like':f"s like '%{bit}%'",'rare':'id between 5000 and 5300 and s is not null','top':R.choice(['s is not null','true']),'g':'g = 3 and s is not null','any':f"hasAnyTokens(s, '{text}'{more})",'all':f'{f} > 0'}[form]
+    ids=[i for i in docs if form=='top' or (form=='g' and G[i]==3) or (form in('any','all') and any(docs[i][w] for w in q)) or (form=='one' and i%7<3 and G[i]<8) or (form=='need' and aq and all(docs[i][w] for w in aq)) or (form=='phrase' and run_(i)) or (form=='like' and bit in TEXT[i]) or (form=='rare' and 5000<=i<=5300)]
     # Rows without a text have no score and come last, after more rows than any of these asks for.
     want=sorted(((-by*score(i,q),i) for i in ids)); want=want if form=='all' else want[skip:skip+k]
     if by!=1: f=f'{by} * {f}'
