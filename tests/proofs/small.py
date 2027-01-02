@@ -1082,6 +1082,7 @@ def eager(n):
         '../engine/region': {'MATCHED': 0.0 if n == 1 else 1.0, 'ALIKE_ROWS': MANY if n == 1 else 0.0, 'LARGE_SIEVE': MANY if n == 1 else 0.0}, '../engine/sketched_groups': {'SKETCHED_GROUPS': 0.0 if n == 1 else MANY, 'SKETCHED_VALUES': MANY if n == 1 else 0.0},
         '../engine/streamed_left': {'UNPACKED': MANY if n == 1 else 0.0}, '../engine/together': {'FEW_GROUPS': MANY if n == 1 else 0.0, 'TRIPS': MANY if n == 1 else 0.0},
         '../scan/exec': {'SCREEN_KEEPS': 0 if n == 1 else 1_000_000}, '../scan/members': {'MAX_SPREAD': 1_000_000 if n == 1 else 0}, '../scan/rivals': {'MOST_RIVALS': n - 1},
+        '../engine/useful_rows': {'MOST_TO_KEEP': 0.0 if n == 1 else 2.0}, '../scan/unit': {'MOST_KEPT': 0 if n == 1 else 2_000_000},
     }.items():
         out[file] = {**out.get(file, {}), **values}
     return out
