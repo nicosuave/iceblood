@@ -311,6 +311,8 @@ pub struct Prog {
     /// The register that numbers the source's rows.
     priv rows: u32,
     priv sink: Sinkhole,
+    /// One worker discards OFFSET and stops the cursors as soon as LIMIT is reached.
+    priv cursor_slice: bool = false,
     /// The columns to collect, or the group keys.
     priv outs: Vec<u32>,
     /// Those that are gathered by their parts.
@@ -451,7 +453,7 @@ pub fn Prog.drops_repeats(p: Prog) -> bool {
     for ins in p.ins {
         match ins.op {
             .Draw(_) | .Count { .. } | .Touch(_) | .Note(_) | .Spread(_) | .Each(_) | .Slot { .. } => { return false }
-            .Text(t) => { if p.calls[t].op is .Plain(.Call(.Draw(_))) { return false } }
+            .Text(t) => { if p.calls[t].op is .Plain(.Call(.Draw(_) | .Extension { .. })) { return false } }
             _ => {}
         }
     }
@@ -485,6 +487,9 @@ pub struct Compiler {
     priv binds: Vec<Bind>,
     /// Instructions whose results may be used again.
     priv known: Vec<u64>,
+    /// The rows that reach a sequence or a scalar callback, or all rows. See extensions.blood.
+    priv active: Option<u32> = .None,
+    priv row_errors: bool = false,
     /// See [[compile_as]].
     priv alone: bool,
     /// Whether to gather lists and structs by their parts, see [[Keep]].
@@ -736,8 +741,35 @@ priv fn path_at(f: JsonOp, args: [TextArg]) -> Option<json.Path> fails { Error }
 /// What a value of type `t` is made of, if it is nested.
 pub fn Compiler.shape(c: Compiler, t: Type) -> Vec<tabular.Part> { if t is .Nested(k) && k.to_u64() < c.shapes.len() { c.shapes[k.to_u64()].clone() } else { [] } }
 
+/// BETWEEN, IN and a simple CASE compare the same expression several times. An earlier
+/// occurrence with the same seed and arguments can supply a later one on a subset of its rows.
+/// Each nested branch intersects its parent's mask on the left, see [[select_scalar]].
+priv fn Compiler.covered_call(c: Compiler, earlier: Vec<u32>, now: Vec<u32>, mask: u64) -> bool {
+    if earlier.len() != now.len() { return false }
+    for i in 0..now.len() { if i != mask && earlier[i] != now[i] { return false } }
+    let outer: u32 = earlier[mask]
+    let inner: u32 = now[mask]
+    if outer == inner || c.fixed_bool(outer) is .Some(.Some(true)) { return true }
+    for k in 0..c.known.len() {
+        let x: view Ins = c.p.ins[c.known[c.known.len() - 1 - k]]
+        if x.dst != inner { continue }
+        if x.op != .And { return false }
+        inner = x.args[0]
+        if outer == inner { return true }
+    }
+    false
+}
+
 pub fn Compiler.add_call(mut c: Compiler, move call: TextCall, regs: Vec<u32>) -> u32 {
     let k: TextCall = move call
+    if k.op is .Plain(.Call(.Extension { flags, .. })) && flags & 2 != 0 {
+        for i in c.known {
+            let x: view Ins = c.p.ins[i]
+            let .Text(t) = x.op else { continue }
+            let old: view TextCall = c.p.calls[t]
+            if old.op == k.op && old.v == k.v && old.typ == k.typ && c.covered_call(x.args, regs, k.args.len()) { return x.dst }
+        }
+    }
     let own: bool = k.typ.is_bytes() && !(k.op is .Copy | .Find(_))
     if own {
         // The same call again may share its dictionary.
@@ -1053,9 +1085,11 @@ priv fn Compiler.letters(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } 
 }
 
 pub fn Compiler.call(mut c: Compiler, f: Func, e: Ex) -> u32 fails { Error } {
+    if f is .Extension { .. } { return compile_scalar(mut c, e)? }
     if c.shortcut(f, e)? is .Some(r) { return r }
     let rs: Vec<u32> = []
     for a in e.args { rs.push(c.expr(a)?) }
+    if f is .Draw(.Next | .Last | .Jump) && c.active is .Some(active) { rs[2] = active }
     c.call_in(f, e, rs)?
 }
 
@@ -1075,7 +1109,14 @@ priv fn Compiler.call_in(mut c: Compiler, f: Func, e: Ex, rs: Vec<u32>) -> u32 f
         .Moment(m) => { return c.emit(.Moment { f: m, days: from == .Date }, rs, t, .None) }
         .Maths(m) => { return c.emit(.Maths(m), rs, t, .None) }
         .Spans(m) => { return c.emit(.Spans(m), rs, t, .None) }
-        .Draw(what) if what is .Next | .Last | .Jump => { return c.emit(.Count { k: e.args[0].v.to_u64(), what: what }, rs, .Int, .None) }
+        .Draw(what) if what is .Next | .Last | .Jump => {
+            let op: Do = .Count { k: e.args[0].v.to_u64(), what: what }
+            for i in c.known {
+                let x: view Ins = c.p.ins[i]
+                if x.op == op && c.covered_call(x.args, rs, 2) { return x.dst }
+            }
+            return c.emit(op, rs, .Int, .None)
+        }
         .Draw(.Real) => { return c.emit(.Draw(e.args[0].v), [rs[0]], t, .None) }
         .Abs => {
             if from == .Double { return c.emit(.Conv(.Real(.Abs)), rs, .Double, .None) }
@@ -1148,7 +1189,15 @@ priv fn Compiler.other(mut c: Compiler, e: Ex) -> u32 fails { Error } {
         }
         .Null => c.fixed(e.typ, .None, .None),
         .Param => { fail wrong("the value of a scalar subquery isn't known yet") }
-        .And | .Or => c.all_or_any(e)?,
+        .And | .Or => {
+            let before: bool = c.row_errors
+            c.row_errors = true
+            let active: Option<u32> = c.active
+            let r: u32 = c.all_or_any(e)?
+            c.active = active
+            c.row_errors = before
+            r
+        }
         .Not => {
             let r: u32 = c.truth(e.args[0])?
             c.emit(.Not, [r], .Bool, .None)
@@ -1196,22 +1245,32 @@ priv fn Compiler.all_or_any(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     let rs: Vec<u32> = []
     let seen: Vec<u32> = []
     let chunks: Vec<u32> = []
+    let guard: bool = has_scalar(e)
     for a in e.args {
         let r: u32 = c.truth(a)?
         if c.fixed_bool(r) is .Some(.Some(b)) {
             if b == is_or { return c.fixed(.Bool, .Some(if is_or { 1 } else { 0 }), .None) }
             continue
         }
-        if seen.contains(r) { continue }
-        if chunks.len() == 0 && rs.len() == WIDE_LIMIT {
-            chunks.push(c.emit(op, rs[0..WIDE_CHUNK].to_vec(), .Bool, .None))
-            chunks.push(c.emit(op, rs[WIDE_CHUNK..WIDE_LIMIT].to_vec(), .Bool, .None))
-            rs.clear()
+        if !seen.contains(r) {
+            if chunks.len() == 0 && rs.len() == WIDE_LIMIT {
+                chunks.push(c.emit(op, rs[0..WIDE_CHUNK].to_vec(), .Bool, .None))
+                chunks.push(c.emit(op, rs[WIDE_CHUNK..WIDE_LIMIT].to_vec(), .Bool, .None))
+                rs.clear()
+            }
+            seen.push(r)
+            rs.push(r)
+            if chunks.len() > 0 && rs.len() == WIDE_CHUNK {
+                chunks.push(c.emit(op, std.mem.take<Vec<u32>>(mut rs), .Bool, .None))
+            }
         }
-        seen.push(r)
-        rs.push(r)
-        if chunks.len() > 0 && rs.len() == WIDE_CHUNK {
-            chunks.push(c.emit(op, std.mem.take<Vec<u32>>(mut rs), .Bool, .None))
+        if guard {
+            // Unknown still needs the other side. Only a true OR or a false AND decides the row.
+            let tested: u32 = c.emit(.Try, [r], .Bool, .None)
+            let deciding: u32 = if is_or { tested } else { c.emit(.Not, [tested], .Bool, .None) }
+            let done: u32 = c.emit(.Truth, [deciding], .Bool, .None)
+            let left: u32 = c.emit(.Not, [done], .Bool, .None)
+            select_scalar(mut c, left)
         }
     }
     if chunks.len() == 0 {
@@ -1264,11 +1323,15 @@ priv fn Compiler.joined_text(mut c: Compiler, e: Ex) -> u32 fails { Error } {
 
 @inline(never)
 priv fn Compiler.case_of(mut c: Compiler, e: Ex) -> u32 fails { Error } {
-    if e.args.len() == 2 || e.args.len() == 3 {
-        if c.within(e.args[0], e.args[1], if e.args.len() == 3 { .Some(e.args[2].clone()) } else { .None }, e.typ)? is .Some(r) { return r }
-    }
-    if !e.typ.is_bytes() && e.args.len() / 2 > WIDE_LIMIT {
-        if c.wide_case(e)? is .Some(r) { return r }
+    let outer: Option<u32> = c.active
+    let guard: bool = has_scalar(e) || e.counts()
+    if !guard {
+        if e.args.len() == 2 || e.args.len() == 3 {
+            if c.within(e.args[0], e.args[1], if e.args.len() == 3 { .Some(e.args[2].clone()) } else { .None }, e.typ)? is .Some(r) { return r }
+        }
+        if !e.typ.is_bytes() && e.args.len() / 2 > WIDE_LIMIT {
+            if c.wide_case(e)? is .Some(r) { return r }
+        }
     }
     let conds: Vec<u32> = []
     let vals: Vec<u32> = []
@@ -1283,11 +1346,20 @@ priv fn Compiler.case_of(mut c: Compiler, e: Ex) -> u32 fails { Error } {
             }
             .None => {
                 conds.push(cond)
+                let left: Option<u32> = c.active
+                if guard { select_scalar(mut c, cond) }
                 vals.push(c.expr(e.args[i * 2 + 1])?)
+                if guard {
+                    c.active = left
+                    let yes: u32 = c.emit(.Truth, [cond], .Bool, .None)
+                    let other: u32 = c.emit(.Not, [yes], .Bool, .None)
+                    select_scalar(mut c, other)
+                }
             }
         }
     }
     let else_val: u32 = if fallback is .Some(r) { r } else if e.args.len() % 2 == 1 { c.expr(e.args[e.args.len() - 1])? } else { c.fixed(e.typ, .None, .None) }
+    c.active = outer
     if conds.len() == 0 { return c.convert(else_val, e.typ)? }
     if conds.len() == 1 && c.is_fixed_null(else_val) {
         let v: u32 = c.convert(vals[0], e.typ)?
@@ -1357,6 +1429,8 @@ priv fn Compiler.wide_case(mut c: Compiler, e: Ex) -> Option<u32> fails { Error 
 
 @inline(never)
 priv fn Compiler.first_known(mut c: Compiler, e: Ex) -> u32 fails { Error } {
+    let outer: Option<u32> = c.active
+    let guard: bool = has_scalar(e) || e.counts()
     let rs: Vec<u32> = []
     for a in e.args {
         if a.op == .Null { continue }
@@ -1364,7 +1438,12 @@ priv fn Compiler.first_known(mut c: Compiler, e: Ex) -> u32 fails { Error } {
         if c.is_fixed_null(r) { continue }
         if !rs.contains(r) { rs.push(r) }
         if c.is_fixed_non_null(r) { break }
+        if guard {
+            let missing: u32 = c.emit(.IsNull, [r], .Bool, .None)
+            select_scalar(mut c, missing)
+        }
     }
+    c.active = outer
     if rs.len() == 0 { return c.fixed(e.typ, .None, .None) }
     if rs.len() == 1 { return c.convert(rs[0], e.typ)? }
     let u: Vec<u32> = c.unify(rs, e.typ)?
@@ -1400,7 +1479,10 @@ priv fn Compiler.like_of(mut c: Compiler, e: Ex) -> u32 fails { Error } {
 @inline(never)
 priv fn Compiler.tried(mut c: Compiler, e: Ex) -> u32 fails { Error } {
     let rs: Vec<u32> = []
+    let before: bool = c.row_errors
+    if e.args.len() == 1 { c.row_errors = true }
     for a in e.args { rs.push(c.expr(a)?) }
+    c.row_errors = before
     if c.fixed_of(rs[0]) is .Some(_) { return rs[0] }
     c.emit(.Try, rs, c.typ(rs[0]), c.p.meta[rs[0].to_u64()].names)
 }
@@ -1791,11 +1873,22 @@ priv fn ranges_within(tested: [tabular.TextRange], want: [tabular.TextRange]) ->
 /// Compiles what a pair must satisfy, for as long as `binds` and `known` stay as they are.
 pub fn Compiler.conditions(mut c: Compiler, all: Vec<Ex>, move first: Vec<u32>) -> u32 fails { Error } {
     let rs: Vec<u32> = move first
+    let before: bool = c.row_errors
+    let active: Option<u32> = c.active
+    let guard: bool = all.any(has_scalar)
+    if all.len() + rs.len() > 1 { c.row_errors = true }
     for i in 0..all.len() {
         let r: u32 = c.truth(all[i])?
         // A null leaves a pair out as well as false does, so that no later condition may fail there.
         rs.push(if all[i + 1..].any(|e: Ex| -> bool { e.risky() }) { c.emit(.Truth, [r], .Bool, .None) } else { r })
+        if guard && all[i + 1..].any(has_scalar) {
+            let tested: u32 = c.emit(.Try, [r], .Bool, .None)
+            let keep: u32 = c.emit(.Truth, [tested], .Bool, .None)
+            select_scalar(mut c, keep)
+        }
     }
+    c.active = active
+    c.row_errors = before
     if rs.len() == 1 { return rs[0] }
     rs.sort()
     let uniq: Vec<u32> = []
@@ -2189,6 +2282,7 @@ priv fn Compiler.find_plain(mut c: Compiler) {
         if bad { may_fail[x.dst.to_u64()] = true }
     }
     for r in c.p.outs { exact[r.to_u64()] = true }
+    for s in c.p.spreads { if s.cursor is .Some(t) { for r in t.args { exact[r.to_u64()] = true } } }
     for r in c.p.by { exact[r.to_u64()] = true }
     for s in c.p.states {
         exact[s.arg.to_u64()] = true
@@ -2560,7 +2654,7 @@ pub fn Compiler.group(mut c: Compiler, mut cx: Context, keys: Vec<u64>, given: V
     for k in 0..aggs.len() {
         let a: Agg = aggs[k].clone()
         if leads[k] == .Asked { c.p.out_ids.push(a.id) }
-        if a.arg.len() == 0 && a.filter.len() == 0 {
+        if a.kind == .Count && a.arg.len() == 0 && a.filter.len() == 0 {
             c.p.aggs.push(AggOut { id: a.id, kind: .Count, state: .None, arg: .Int, keep: a.keep })
             continue
         }
@@ -2570,6 +2664,7 @@ pub fn Compiler.group(mut c: Compiler, mut cx: Context, keys: Vec<u64>, given: V
             a.arg.clear()
         }
         let only: Option<u32> = if a.filter.len() == 0 { .None } else { .Some(c.conditions(a.filter, [])?) }
+        c.active = only
         let r: u32 = if a.arg.len() > 0 { c.expr(a.arg[0])? } else { c.fixed(.Int, .Some(1), .None) }
         let t: Type = c.typ(r)
         if t == .Null {
@@ -2605,6 +2700,7 @@ pub fn Compiler.group(mut c: Compiler, mut cx: Context, keys: Vec<u64>, given: V
             .LeastBy | .FirstBy(_) => .LeastBy,
             .MostBy | .LastBy(_) => .MostBy,
             .Quantile(_) => .Kept,
+            .Extension(_) => fail unsupported("an extension aggregate outside grouped execution"),
         }
         // Repeats don't change these.
         let distinct: bool = a.distinct && a.kind.minds_repeats() || kind == .Kept
@@ -2649,6 +2745,7 @@ pub fn Compiler.group(mut c: Compiler, mut cx: Context, keys: Vec<u64>, given: V
                 rest.push(Decider { reg: if only is .Some(f) { c.emit(.Mask, [x, f], m.typ, m.names) } else { x }, names: m.names, text: m.typ.is_bytes(), real: m.typ == .Double, down: down, nulls_first: first, state: 0 })
             }
         }
+        c.active = .None
         // As for `lasting`, the same text goes to one dictionary, whichever aggregates want it.
         if late is .Some(_) {
             names = .Own(c.p.owns)
@@ -3134,6 +3231,12 @@ priv fn compile_as(mut cx: Context, p: Pipeline, first: u64, stop: u64, alone: b
                 })
             }
         }
+        .Extension(x) => {
+            for i in 0..x.columns.len() {
+                let (id, _, t) = x.columns[i]
+                c.binds.push(Bind { id: id, typ: t, names: if t.is_bytes() { .Scan(i) } else { .None }, reg: .None, from: .Chunk, col: i, at: at, up: true, loose: false })
+            }
+        }
         .Table { table } if cx.on_disk(table) => {
             let ids: view Vec<u64> = cx.tables[table].ids
             for i in 0..ids.len() {
@@ -3206,6 +3309,7 @@ priv fn compile_as(mut cx: Context, p: Pipeline, first: u64, stop: u64, alone: b
                 if branch && first == 0 && items.len() > 0 && (i == 0 || i == 1 && p.steps[0] is .Filter { .. }) { c.p.handed = Handed { from: begun, to: c.p.ins.len() } }
             }
             .Join { join } => { c.join(mut cx, join)? }
+            .Apply { scan, on, keep } => { c.apply_table(scan, on, keep)? }
             .Unnest { lists, ids, types, place, keep } => { c.unnest(lists, ids, types, place, keep)? }
         }
         if !cx.measure { continue }
@@ -3361,6 +3465,7 @@ priv fn is_weak(e: Ex) -> bool { e.op == .NotEq || e.op == .Not && !(e.args[0].o
 priv fn screened_columns(p: Pipeline) -> Vec<u64> {
     if p.steps.len() == 0 { return [] }
     let .Filter { all } = p.steps[0] else { return [] }
+    if all.any(has_scalar) { return [] }
     columns_of(p, all)
 }
 
@@ -3392,6 +3497,7 @@ priv fn Compiler.join_screen(c: Compiler, p: Pipeline, at: u64) -> Vec<u64> {
     let cols: Vec<u64> = []
     for x in c.p.ins {
         if x.op is .Pairs(_) | .Spread(_) | .Each(_) | .Touch(_) | .Note(_) | .Slot { .. } | .Pack { .. } | .Draw(_) | .Count { .. } { return [] }
+        if x.op is .Text(t) && c.p.calls[t].op is .Plain(.Call(.Extension { .. })) { return [] }
         if x.op is .Fetch { from: .Batch, col, .. } { if !cols.contains(col) { cols.push(col) } }
     }
     if spec.place is .Some(k) && cols.contains(k) { return [] }

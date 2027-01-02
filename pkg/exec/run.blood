@@ -212,6 +212,7 @@ priv fn run_stretches(mut cx: Context, mut p: Pipeline, cut: Option<Cut>, pool: 
 /// Whether a grouping key of `p` is a column that some rows have past 64 bits already, of its source or of a join's build side, or a join's key
 /// is one of the latter. Whoever knows that needn't start over once a row brings one.
 pub fn Context.has_large_key(cx: Context, p: Pipeline) -> bool {
+    if can_widen(p) && calls_volatile(p) { return true }
     for s in p.steps { if s is .Join { join } && join.keys.built.any(|id: u64| -> bool { cx.is_large(join.build, id) }) { return true } }
     let .Aggregate { keys, .. } = p.finish else { return false }
     for k in keys {
@@ -255,6 +256,7 @@ pub fn Context.scan_words(mut cx: Context, mut p: Pipeline, stop: u64, cut: Opti
     if known { cx.words = true }
     let r: Result<(Vec<Worker>, scan.ScanStats), Error> = try cx.scan_once(mut p, stop, cut, pool, opt, outlet, group_outlet, mut held_maps, pour)
     if known { cx.words = false } else if !cx.words && met_large_key(r) {
+        if calls_volatile(p) { fail unsupported("wide keys would require repeating a volatile extension call") }
         r = .Err(wrong(""))
         let old: Vec<std.ReadMap> = std.mem.replace<Vec<std.ReadMap>>(mut held_maps, Vec.new_linear<std.ReadMap>())
         scan.close_maps(move old)
@@ -276,7 +278,19 @@ pub fn Context.scan_once(mut cx: Context, mut p: Pipeline, stop: u64, cut: Optio
     cx.share_told()
     cx.share_values()
     let sets: DistinctSets = DistinctSets.new(cx, [0])
-    let r: Result<(Vec<Worker>, scan.ScanStats), Error> = try cx.scan_into(mut p, pool, opt, outlet, group_outlet, sets, mut held_maps, pour)
+    let r: Result<(Vec<Worker>, scan.ScanStats), Error> = if needs_cursor_files(cx, outlet) {
+        let files = std.sync.Channel.new<Option<scan.Write>>(0)
+        defer files.release()
+        scope {
+            let task: std.tasks.Task<Option<Error>, std.tasks.NoError> = fork { write_cursor_files(files) }
+            let result: Result<(Vec<Worker>, scan.ScanStats), Error> = match (try start_cursor_files(mut cx, files)) {
+                .Ok(()) => try cx.scan_into(mut p, pool, opt, outlet, group_outlet, sets, mut held_maps, pour),
+                .Err(e) => .Err(move e),
+            }
+            stop_cursor_files(mut cx, files)
+            if task.join_ok() is .Some(e) { .Err(e.clone()) } else { move result }
+        }
+    } else { try cx.scan_into(mut p, pool, opt, outlet, group_outlet, sets, mut held_maps, pour) }
     sets.close()
     cx.told = []
     if r is .Err(_) { cx.clear_shared_buckets() }
@@ -301,6 +315,7 @@ pub fn Context.run_here(mut cx: Context, p: Pipeline, stop: u64, cut: Option<Cut
     if known { cx.words = true }
     let r: Result<Vec<Worker>, Error> = try cx.run_once(p, stop, cut, flags, outlet, pour)
     if known { cx.words = false } else if !cx.words && met_large_key(r) {
+        if calls_volatile(p) { fail unsupported("wide keys would require repeating a volatile extension call") }
         if p.source is .Table { table } { cx.join_pieces_up(table) }
         cx.words = true
         cx.reset_result_count()
@@ -318,7 +333,19 @@ pub fn Context.run_once(mut cx: Context, p: Pipeline, stop: u64, cut: Option<Cut
     cx.share_told()
     cx.share_values()
     let sets: DistinctSets = DistinctSets.new(cx, [0])
-    let r: Result<Vec<Worker>, Error> = try cx.run_into(p, flags, sets, outlet, pour)
+    let r: Result<Vec<Worker>, Error> = if needs_cursor_files(cx, outlet) {
+        let files = std.sync.Channel.new<Option<scan.Write>>(0)
+        defer files.release()
+        scope {
+            let task: std.tasks.Task<Option<Error>, std.tasks.NoError> = fork { write_cursor_files(files) }
+            let result: Result<Vec<Worker>, Error> = match (try start_cursor_files(mut cx, files)) {
+                .Ok(()) => try cx.run_into(p, flags, sets, outlet, pour),
+                .Err(e) => .Err(move e),
+            }
+            stop_cursor_files(mut cx, files)
+            if task.join_ok() is .Some(e) { .Err(e.clone()) } else { move result }
+        }
+    } else { try cx.run_into(p, flags, sets, outlet, pour) }
     sets.close()
     cx.told = []
     if r is .Err(_) { cx.clear_shared_buckets() }
@@ -330,6 +357,7 @@ priv fn Context.run_into(mut cx: Context, p: Pipeline, flags: Flags, sets: Disti
         .Table { table } if cx.on_disk(table) => cx.run_disk(table, 0, flags, sets, outlet, pour),
         .Table { table } if cx.has_pieces(table) => cx.run_pieces(table, flags, sets, outlet, pour),
         .Table { table } => cx.run_table(cx.rows(table), 0, [], flags, sets, outlet, std.mem.replace<Spare>(mut cx.spare, Spare {}), pour),
+        .Extension(x) => run_extension(cx, x, 0, flags, sets, outlet)?,
         .Missed { .. } => fail wrong("what a join missed is known only beside it"),
         _ => cx.run_table(1, 0, [], flags, sets, outlet, std.mem.replace<Spare>(mut cx.spare, Spare {}), pour),
     }
@@ -365,6 +393,12 @@ pub fn Context.begin(mut cx: Context, p: Pipeline, stop: u64, cut: Option<Cut>, 
     cx.unify_for(p)
     cx.index_wide(p, 0, stop, halt)?
     let made: Prog = compile(mut cx, p, 0, stop)?
+    // A cursor visits rows in order. Let its one worker discard the offset
+    // and spill the actual result instead of sorting the entire prefix.
+    if made.sink is .Top && made.order.len() == 0 && !(p.source is .Scan { .. }) && (p.source is .Extension(_) || made.spreads.any(|s: Spread| -> bool { s.cursor is .Some(_) })) {
+        made.sink = .Collect
+        made.cursor_slice = true
+    }
     made.dict_values = cx.dict_values
     made.dict_bytes = cx.dict_bytes
     made.number_rows(cx)
@@ -390,6 +424,11 @@ priv fn only_counted(p: Pipeline, id: u64) -> bool {
         let read: Vec<Ex> = match s {
             .Filter { all } => all.clone(),
             .Compute { items } => [e.clone() for (_, e) in items],
+            .Apply { scan, on, .. } => {
+                let es: Vec<Ex> = scan.args.clone()
+                es.append_cloned(on)
+                es
+            }
             .Unnest { lists, .. } => lists.clone(),
             .Join { join } => {
                 let es: Vec<Ex> = join.keys.probe.clone()
@@ -509,6 +548,7 @@ priv fn only_measured(p: Pipeline, id: u64, skip_col: Option<u64> = .None) -> Op
             }),
             .Compute { items } => items.all(|x: (u64, Ex)| -> bool { reads_length(x.1, id, mut asked) }),
             .Unnest { lists, .. } => lists.all(|e: Ex| -> bool { reads_length(e, id, mut asked) }),
+            .Apply { scan, on, .. } => scan.args.all(|e: Ex| -> bool { reads_length(e, id, mut asked) }) && on.all(|e: Ex| -> bool { reads_length(e, id, mut asked) }),
             .Join { join } => join.forks is .None
                 && join.keys.probe.all(|e: Ex| -> bool { reads_length(e, id, mut asked) })
                 && join.residual.all(|e: Ex| -> bool { reads_length(e, id, mut asked) })
@@ -937,7 +977,7 @@ priv fn Context.run_table_with(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8
     let workers: u64 = if std.num.max(n, items) <= FEW_ROWS || cx.progs[branch].in_order() { 1 } else { std.num.min(cx.workers, (n + some - 1) / some) }
     let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
     let passed: Passed = Passed.new((n + some - 1) / some, some, outlet, cx.progs[branch])
-    let whole: Option<(u64, u64)> = if cx.workers > 1 { .Some((0, std.u64.MAX)) } else { .None }
+    let whole: Option<(u64, u64)> = if cx.workers > 1 && !cx.progs[branch].cursor_slice { .Some((0, std.u64.MAX)) } else { .None }
     let cap: u64 = if cx.workers < 2 { 0 } else { std.num.min(YARD_BYTES, cx.disk.memory / 16) / std.num.max(workers, 1) }
     let use_goal: bool = cx.progs[branch].sink is .Top || cx.progs[branch].order.len() > 0
     if workers <= 1 {
@@ -1089,11 +1129,11 @@ priv fn Context.run_disk_with(cx: Context, table: u64, branch: u64, flags: Flags
         let w: Worker = Worker.new(cx, branch)
         w.aside_cap = cap
         let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
-        while w.error is .None {
+        while w.error is .None && w.take_rows > 0 {
             let first: u64 = next.fetch_add(passed.step, .Relaxed)
             if first >= chunks.len() { break }
             for i in first..std.num.min(first + passed.step, chunks.len()) {
-                if w.error is .Some(_) { break }
+                if w.error is .Some(_) || w.take_rows == 0 { break }
                 let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk(cx.disk, chunks[i], .Some(want))
                 match move got {
                     .Ok(both) => {
@@ -1126,7 +1166,7 @@ pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, 
     let stream_plain: bool = outlet is .Some(_) && p.sink is .Collect && p.order.len() == 0
     let may_share: bool = !stream_plain && w.aside_cap > 0 && ((p.loads.any(|l: Option<Load>| -> bool { l is .Some(_) }) && !(p.sink is .Top && p.order.len() == 0 && !w.lone)) || p.spread_loads.any(|l: Option<Load>| -> bool { l is .Some(_) }))
     let base: u64 = from
-    while base < to && w.error is .None {
+    while base < to && w.error is .None && w.take_rows > 0 {
         let all: u64 = std.num.min(ROWS_AT_ONCE, to - base)
         w.regs[at].reset()
         let out: [i64] = w.regs[at].vals.slice_mut(0, all)
