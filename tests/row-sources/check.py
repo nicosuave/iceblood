@@ -62,6 +62,10 @@ T_MAP_UTF8_I64 = 25
 T_LIST_U64 = 26
 T_TIME64_NS = 27
 T_TIMESTAMPTZ_NS = 28
+T_TIME32_S = 29
+T_TIME32_MS = 30
+T_TIMESTAMP_S = 31
+T_TIMESTAMP_MS = 32
 
 
 def pack_bitmap(valids):
@@ -102,9 +106,9 @@ def encode_col_chunk(tag, p1, p2, vals):
         return wrap_nulls(vals, b"".join(struct.pack("<b", 0 if v is None else v) for v in vals))
     if tag == T_INT16:
         return wrap_nulls(vals, b"".join(struct.pack("<h", 0 if v is None else v) for v in vals))
-    if tag in (T_INT32, T_DATE32):
+    if tag in (T_INT32, T_DATE32, T_TIME32_S, T_TIME32_MS):
         return wrap_nulls(vals, b"".join(struct.pack("<i", 0 if v is None else v) for v in vals))
-    if tag in (T_INT64, T_TIME64_US, T_TIME64_NS, T_TIMESTAMP_US, T_TIMESTAMPTZ_US, T_TIMESTAMP_NS, T_TIMESTAMPTZ_NS):
+    if tag in (T_INT64, T_TIME64_US, T_TIME64_NS, T_TIMESTAMP_S, T_TIMESTAMP_MS, T_TIMESTAMP_US, T_TIMESTAMPTZ_US, T_TIMESTAMP_NS, T_TIMESTAMPTZ_NS):
         return wrap_nulls(vals, b"".join(struct.pack("<q", 0 if v is None else v) for v in vals))
     if tag == T_UINT8:
         return wrap_nulls(vals, b"".join(struct.pack("<B", 0 if v is None else v) for v in vals))
@@ -267,8 +271,12 @@ ALL_TYPES_SCHEMA = [
     ("f32_col", T_FLOAT32, 0, 0, True),
     ("val", T_FLOAT64, 0, 0, True),
     ("day", T_DATE32, 0, 0, True),
+    ("tm_s", T_TIME32_S, 0, 0, True),
+    ("tm_ms", T_TIME32_MS, 0, 0, True),
     ("tm_us", T_TIME64_US, 0, 0, True),
     ("tm_ns", T_TIME64_NS, 0, 0, True),
+    ("ts_s", T_TIMESTAMP_S, 0, 0, True),
+    ("ts_ms", T_TIMESTAMP_MS, 0, 0, True),
     ("ts_us", T_TIMESTAMP_US, 0, 0, True),
     ("tstz_us", T_TIMESTAMPTZ_US, 0, 0, True),
     ("ts_ns", T_TIMESTAMP_NS, 0, 0, True),
@@ -356,34 +364,39 @@ def make_all_types_groups(n_rows=320, group_size=40):
             cols[10].append(f64v)
             # day, times, timestamps
             cols[11].append(None if i % 15 == 0 else 19500 + (i % 90))
-            cols[12].append(None if i % 15 == 1 else (i * 1_000_000) % 86_400_000_000)
-            cols[13].append(None if i % 15 == 2 else (i * 1_000_000_123) % 86_400_000_000_000)
-            base_us = 1_700_000_000_000_000 + i * 3_600_000_000
-            cols[14].append(None if i % 15 == 3 else base_us)
-            cols[15].append(None if i % 15 == 4 else base_us + 500)
-            cols[16].append(None if i % 15 == 5 else base_us * 1000 + (i % 1000))
-            cols[17].append(None if i % 15 == 6 else base_us * 1000 + 777)
-            cols[18].append(None if i % 13 == 1 else (i * 125 - 5000))
-            # name (UTF-8)
+            cols[12].append(None if i % 15 == 7 else (i * 13) % 86_400)
+            cols[13].append(None if i % 15 == 8 else (i * 1_250) % 86_400_000)
+            cols[14].append(None if i % 15 == 1 else (i * 1_000_000) % 86_400_000_000)
+            cols[15].append(None if i % 15 == 2 else (i * 1_000_000_123) % 86_400_000_000_000)
+            base_s = 1_700_000_000 + i * 3_600
+            base_us = base_s * 1_000_000
+            cols[16].append(None if i % 15 == 9 else base_s)
+            cols[17].append(None if i % 15 == 10 else base_s * 1_000 + (i % 1000))
+            cols[18].append(None if i % 15 == 3 else base_us)
+            cols[19].append(None if i % 15 == 4 else base_us + 500)
+            cols[20].append(None if i % 15 == 5 else base_us * 1000 + (i % 1000))
+            cols[21].append(None if i % 15 == 6 else base_us * 1000 + 777)
+            cols[22].append(None if i % 13 == 1 else (i * 125 - 5000))
+            # name (UTF-8: mix of empty, inline <= 12 bytes, and out-of-line > 12 bytes for string views)
             if i % 17 == 5:
                 nm = None
             elif i % 10 == 0:
-                nm = f"pre_{i}_mid_end"
+                nm = f"pre_{i}_mid_end_long_view_payload"
             elif i % 10 == 1:
                 nm = f"row_{i}_sub"
             elif i % 10 == 2:
                 nm = ""
             else:
                 nm = f"row_{i}"
-            cols[19].append(nm)
-            cols[20].append(None if i % 19 == 2 else bytes([i % 251, (i * 7) % 251, 0, 255]))
-            cols[21].append(None if i % 19 == 3 else struct.pack("<I", i))
-            cols[22].append(None if i % 11 == 2 else tags[i % 4])
-            cols[23].append(None if i % 13 == 3 else ([] if i % 5 == 0 else [i, None if i % 4 == 0 else i * 2]))
-            cols[24].append(None if i % 13 == 4 else ([] if i % 5 == 1 else [0, (1 << 63) + i]))
-            cols[25].append(None if i % 13 == 5 else (i, f"s_{i % 7}"))
-            cols[26].append(None if i % 13 == 6 else (i % 12, i % 28, (i % 60) * 1_000_000_000))
-            cols[27].append(None if i % 13 == 7 else ([] if i % 4 == 0 else [("k1", i), (f"k{i % 3 + 2}", None if i % 2 == 0 else i * 3)]))
+            cols[23].append(nm)
+            cols[24].append(None if i % 19 == 2 else bytes([i % 251, (i * 7) % 251, 0, 255]))
+            cols[25].append(None if i % 19 == 3 else struct.pack("<I", i))
+            cols[26].append(None if i % 11 == 2 else tags[i % 4])
+            cols[27].append(None if i % 13 == 3 else ([] if i % 5 == 0 else [i, None if i % 4 == 0 else i * 2]))
+            cols[28].append(None if i % 13 == 4 else ([] if i % 5 == 1 else [0, (1 << 63) + i]))
+            cols[29].append(None if i % 13 == 5 else (i, f"s_{i % 7}"))
+            cols[30].append(None if i % 13 == 6 else (i % 12, i % 28, (i % 60) * 1_000_000_000))
+            cols[31].append(None if i % 13 == 7 else ([] if i % 4 == 0 else [("k1", i), (f"k{i % 3 + 2}", None if i % 2 == 0 else i * 3)]))
         groups.append(cols)
     return groups
 
@@ -437,6 +450,8 @@ class RangeHandler(BaseHTTPRequestHandler):
                     lo = int(a)
                     hi = min(int(b), total - 1) if b else total - 1
                 chunk = body[lo : hi + 1] if lo <= hi and lo < total else b""
+                if self.path.startswith("/slow_") and len(chunk) > 100:
+                    time.sleep(0.025)
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {lo}-{hi}/{total}")
                 self.send_header("Content-Length", str(len(chunk)))
@@ -521,8 +536,14 @@ def find_asan_preload(cc_bin: str) -> str:
     return ""
 
 
+READS_RE = re.compile(
+    r"reads\(pulled=(\d+) done=(\d+) live_bufs=(\d+) bad_into=(\d+) overflow=(\d+) cancelled=(\d+)\)"
+)
+
+
 def run_cli(binary, sql, extensions=(), workers=4, memory=None, mode="csv", extra_args=(),
-            valgrind=False, env_extra=None, check_lifecycle=True, expect_error=None, timeout=60):
+            valgrind=False, env_extra=None, check_lifecycle=True, expect_error=None,
+            min_cancelled_reads=0, timeout=60):
     cmd = []
     if valgrind:
         cmd.extend(["valgrind", "--error-exitcode=99", "--quiet", "--leak-check=no"])
@@ -548,6 +569,19 @@ def run_cli(binary, sql, extensions=(), workers=4, memory=None, mode="csv", extr
     if check_lifecycle and extensions:
         if "rsf close: 0 live jobs, 0 live schemas, 0 live arrays, 0 live batches, 0 double_closes" not in p.stderr:
             raise AssertionError(f"lifecycle leak or missing close\n{detail}")
+        m = READS_RE.search(p.stderr)
+        if not m:
+            raise AssertionError(f"missing reads(...) lifecycle summary\n{detail}")
+        pulled, done, live_bufs, bad_into, overflow, cancelled = (int(x) for x in m.groups())
+        if pulled != done or live_bufs != 0 or bad_into != 0 or overflow != 0:
+            raise AssertionError(
+                f"read lifecycle invariant violated: pulled={pulled} done={done} "
+                f"live_bufs={live_bufs} bad_into={bad_into} overflow={overflow}\n{detail}"
+            )
+        if cancelled < min_cancelled_reads:
+            raise AssertionError(
+                f"expected at least {min_cancelled_reads} cancelled reads, got {cancelled}\n{detail}"
+            )
     return p
 
 
@@ -677,7 +711,7 @@ def gen_random_query(rng: random.Random, rs_expr: str, pq_expr: str):
         else:
             tpl = f"select count(*) from (select id from __S__ where ({p0}) limit {lim1})"
     elif kind == 7:
-        tpl = f"select id, b_col, i8_col, i16_col, i32_col, u8_col, u16_col, u32_col, u64_col, f32_col, val, day, tm_us, ts_us, price, name, tag, len(nums), len(u64_list), pair.a from __S__ where ({p0}) order by id nulls last, name nulls last, u64_col nulls last limit {lim1} offset {off1}"
+        tpl = f"select id, b_col, i8_col, i16_col, i32_col, u8_col, u16_col, u32_col, u64_col, f32_col, val, day, tm_s, tm_ms, tm_us, ts_s, ts_ms, ts_us, price, name, tag, len(nums), len(u64_list), pair.a from __S__ where ({p0}) order by id nulls last, name nulls last, u64_col nulls last limit {lim1} offset {off1}"
     elif kind == 8:
         return (
             f"select a.id, b.tag, a.u64_col from ({rs_expr}) a left join ({pq_expr}) b on a.id = b.id and ({p2}) where ({p1}) order by a.id nulls last, b.tag nulls last, a.u64_col nulls last limit {lim1}",
@@ -726,6 +760,7 @@ def main():
     ap.add_argument("--queries", type=int, default=2400, help="Total random comparison queries")
     ap.add_argument("--seeds", type=str, default="20270201,20270202,20270203", help="Comma-separated PRNG seeds")
     ap.add_argument("--asan", action="store_true", help="Compile reader.c with -fsanitize=address,undefined")
+    ap.add_argument("--ubsan", action="store_true", help="Compile reader.c with -fsanitize=undefined -fsanitize-trap=undefined")
     ap.add_argument("--valgrind", action="store_true", help="Run reader queries under valgrind")
     args = ap.parse_args()
 
@@ -735,7 +770,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="iceblood-rsf-") as td:
         tmp = Path(td)
         so_path = tmp / "librsf.so"
-        cc_bin = build_reader(so_path, asan=args.asan, ubsan_trap=args.valgrind)
+        cc_bin = build_reader(so_path, asan=args.asan, ubsan_trap=(args.ubsan or args.valgrind))
         env_extra = {}
         if args.asan:
             preload = find_asan_preload(cc_bin)
@@ -759,9 +794,11 @@ def main():
             valgrind=args.valgrind,
         )
 
-        # Start loopback HTTP range server for the exact same RSF1 file
-        srv, port = start_http_server({"/all_types.rsf1": rsf_path.read_bytes()})
+        # Start loopback HTTP range server for the exact same RSF1 file (+ delayed route for cancel-inflight)
+        rsf_bytes = rsf_path.read_bytes()
+        srv, port = start_http_server({"/all_types.rsf1": rsf_bytes, "/slow_all_types.rsf1": rsf_bytes})
         http_url = f"http://127.0.0.1:{port}/all_types.rsf1"
+        slow_http_url = f"http://127.0.0.1:{port}/slow_all_types.rsf1"
 
         try:
             # 2. Startup / safety / conflict / parallel / serial checks
@@ -803,61 +840,91 @@ def main():
             )
             assert "320," in p_par.stdout or "320\n" in p_par.stdout
 
-            # Ground-truth check on all 28 Arrow types (including NaN, -0.0, u64 max, struct, map, interval, binary)
-            p_all_rs = run_cli(
+            # Ground-truth check on all 32 Arrow types across arrow, flat, views, and per-col random mixed + sliced dict reuse
+            all_cols_sel = (
+                "select count(*), count(b_col), count(i8_col), count(i16_col), count(i32_col), count(u8_col), "
+                "count(u16_col), max(u32_col), min(u64_col), max(u64_col), count(f32_col), count(val), "
+                "count(day), count(tm_s), count(tm_ms), count(tm_us), count(tm_ns), count(ts_s), count(ts_ms), "
+                "count(ts_us), count(tstz_us), count(ts_ns), count(tstz_ns), sum(price), count(name), "
+                "count(raw_bin), count(fix4), count(distinct tag), count(nums), count(u64_list), count(pair), "
+                "count(iv), count(kv)"
+            )
+            p_all_pq = run_cli(binary, f"{all_cols_sel} from read_parquet('{pq_path}')", workers=2)
+            for mode_opt in (
+                "mode := 'arrow'",
+                "mode := 'flat', batch_rows := '17'",
+                "mode := 'views', batch_rows := '17'",
+                "mode := 'mixed', batch_rows := '17', seed := '99'",
+                "mode := 'flat', read_into := 'null'",
+            ):
+                p_all_rs = run_cli(
+                    binary,
+                    f"{all_cols_sel} from read_rsf('{rsf_path}', {mode_opt})",
+                    extensions=(str(so_path),),
+                    workers=4,
+                    env_extra=env_extra,
+                    valgrind=args.valgrind,
+                )
+                assert p_all_rs.stdout == p_all_pq.stdout, (
+                    f"all-types mismatch ({mode_opt}):\nRS={p_all_rs.stdout}\nPQ={p_all_pq.stdout}"
+                )
+
+            # EXPLAIN ANALYZE propagates estimated_rows (320, never 0) without replacing COUNT(*)
+            p_exp = run_cli(
                 binary,
-                f"select count(*), count(b_col), count(i8_col), count(i16_col), count(i32_col), count(u8_col), "
-                f"count(u16_col), max(u32_col), min(u64_col), max(u64_col), count(f32_col), count(val), "
-                f"count(day), count(tm_us), count(tm_ns), count(ts_us), count(tstz_us), count(ts_ns), "
-                f"count(tstz_ns), sum(price), count(name), count(raw_bin), count(fix4), count(distinct tag), "
-                f"count(nums), count(u64_list), count(pair), count(iv), count(kv) from read_rsf('{rsf_path}', mode := 'arrow')",
+                f"explain analyze select count(*) from read_rsf('{rsf_path}', mode := 'flat')",
                 extensions=(str(so_path),),
                 workers=4,
                 env_extra=env_extra,
                 valgrind=args.valgrind,
             )
-            p_all_pq = run_cli(
-                binary,
-                f"select count(*), count(b_col), count(i8_col), count(i16_col), count(i32_col), count(u8_col), "
-                f"count(u16_col), max(u32_col), min(u64_col), max(u64_col), count(f32_col), count(val), "
-                f"count(day), count(tm_us), count(tm_ns), count(ts_us), count(tstz_us), count(ts_ns), "
-                f"count(tstz_ns), sum(price), count(name), count(raw_bin), count(fix4), count(distinct tag), "
-                f"count(nums), count(u64_list), count(pair), count(iv), count(kv) from read_parquet('{pq_path}')",
-                workers=2,
+            assert re.search(r"scan files\s+320\s+320\b", p_exp.stdout), (
+                f"expected 'scan files  320  320' in EXPLAIN ANALYZE:\n{p_exp.stdout}"
             )
-            assert p_all_rs.stdout == p_all_pq.stdout, f"all-types mismatch:\nRS={p_all_rs.stdout}\nPQ={p_all_pq.stdout}"
 
-            # 3. Misbehaviour switches (EVERY one must fail cleanly AND release all schemas/arrays/batches/jobs!)
+            # 3. Misbehaviour switches (EVERY one must fail cleanly AND satisfy all release + read invariants!)
             misbehaviours = [
-                ("id", "arrow", "wrong_count", "length"),
-                ("id", "arrow", "wrong_null_count", "null_count"),
-                ("name", "flat", "bad_offsets_flat", "non-monotonic offsets"),
-                ("name", "arrow", "bad_offsets_arrow", "non-monotonic offsets"),
-                ("tag", "flat", "bad_dict_code_flat", "dict_len"),
-                ("tag", "arrow", "bad_dict_code_arrow", "DictIndexOutOfBounds"),
-                ("id", "arrow", "no_buffers", "buffers"),
-                ("id", "arrow", "wait_open", "Wait with no pending reads"),
-                ("id", "arrow", "wait_scan", "Wait"),
-                ("id", "arrow", "err_open", "injected open error"),
-                ("id", "arrow", "err_describe", "injected describe error"),
-                ("id", "arrow", "err_scan", "injected scan error"),
-                ("id", "arrow", "err_step_open", "injected step_open error"),
-                ("id", "arrow", "err_step_scan", "injected step_scan error"),
-                ("id", "arrow", "err_next_read", "injected next_read error"),
-                ("id", "arrow", "bad_limit", "limit_applied"),
+                ("id", "arrow", "wrong_count", "length", None, None),
+                ("id", "arrow", "wrong_null_count", "null_count", None, None),
+                ("name", "flat", "bad_offsets_flat", "non-monotonic offsets", None, None),
+                ("name", "arrow", "bad_offsets_arrow", "non-monotonic offsets", None, None),
+                ("tag", "flat", "bad_dict_code_flat", "dict_len", None, None),
+                ("tag", "arrow", "bad_dict_code_arrow", "DictIndexOutOfBounds", None, None),
+                ("id", "arrow", "no_buffers", "buffers", None, None),
+                ("id", "arrow", "wait_open", "Wait with no pending reads", None, None),
+                ("id", "arrow", "wait_scan", "Wait", None, None),
+                ("id", "arrow", "err_open", "injected open error", None, None),
+                ("id", "arrow", "err_describe", "injected describe error", None, None),
+                ("id", "arrow", "err_scan", "injected scan error", None, None),
+                ("id", "arrow", "err_step_open", "injected step_open error", None, None),
+                ("id", "arrow", "err_step_scan", "injected step_scan error", None, None),
+                ("id", "arrow", "err_next_read", "injected next_read error", None, None),
+                ("id", "arrow", "bad_limit", "limit_applied", None, None),
+                ("name", "views", "bad_view_index", "buffer_index", None, None),
+                ("name", "views", "bad_view_offset", "exceeds buffer", None, None),
+                ("name", "views", "bad_view_neg_len", "negative length", None, None),
+                ("tag", "flat", "unknown_dict_ref", "unknown dict_id", None, None),
+                ("id", "flat", "small_into", "read failed", str(rsf_path), None),
+                ("id", "flat", "small_into", "read failed", http_url, None),
+                ("id", "flat", "short_read", "short read delivered 8 bytes", str(rsf_path), None),
+                ("id", "flat", "short_read", "read failed", http_url, None),
+                ("id", "flat", "cancel_inflight", "injected error while reads in flight", slow_http_url, 1),
             ]
-            for col, mode_s, bad_s, err_sub in misbehaviours:
+            for col, mode_s, bad_s, err_sub, url_override, min_canc in misbehaviours:
+                u = url_override if url_override is not None else str(rsf_path)
                 extra_where = " where id >= 10 limit 5" if bad_s == "bad_limit" else ""
-                sql = f"select {col} from read_rsf('{rsf_path}', mode := '{mode_s}', bad := '{bad_s}'){extra_where}"
+                sql = f"select {col} from read_rsf('{u}', mode := '{mode_s}', bad := '{bad_s}'){extra_where}"
+                w = 1 if bad_s == "wait_scan" else (4 if bad_s == "cancel_inflight" else 2)
                 run_cli(
                     binary,
                     sql,
                     extensions=(str(so_path),),
-                    workers=1 if bad_s == "wait_scan" else 2,
+                    workers=w,
                     env_extra=env_extra,
                     valgrind=args.valgrind,
                     check_lifecycle=True,
                     expect_error=err_sub,
+                    min_cancelled_reads=(min_canc or 0),
                     timeout=30,
                 )
 
@@ -886,9 +953,16 @@ def main():
                     pairs = []
                     for _ in range(take):
                         src_url = http_url if rng.randrange(3) == 0 else str(rsf_path)
-                        mode_s = rng.choice(["arrow", "flat", "mixed"])
+                        mode_s = rng.choice(["arrow", "flat", "views", "mixed"])
                         fmode_s = rng.choice(["exact", "may_keep", "refuse"])
-                        rs_expr = f"select * from read_rsf('{src_url}', mode := '{mode_s}', filter_mode := '{fmode_s}')"
+                        into_s = "null" if rng.randrange(4) == 0 else "into"
+                        br = rng.choice([None, "17", "64"])
+                        opts = [f"mode := '{mode_s}'", f"filter_mode := '{fmode_s}'", f"read_into := '{into_s}'"]
+                        if br is not None:
+                            opts.append(f"batch_rows := '{br}'")
+                        if mode_s == "mixed":
+                            opts.append(f"seed := '{rng.randrange(1 << 32)}'")
+                        rs_expr = f"select * from read_rsf('{src_url}', {', '.join(opts)})"
                         pairs.append(gen_random_query(rng, rs_expr, pq_expr))
                     run_batch_compare(binary, so_path, pairs, workers, mem, args.valgrind, env_extra)
                     seed_done += take
@@ -899,7 +973,7 @@ def main():
             elapsed = time.monotonic() - t0
             print(
                 f"ALL PASSED: queries={executed} seeds={seeds} mismatches=0 "
-                f"misbehaviours={len(misbehaviours)} asan={args.asan} valgrind={args.valgrind} elapsed={elapsed:.1f}s",
+                f"misbehaviours={len(misbehaviours)} asan={args.asan} ubsan={args.ubsan} valgrind={args.valgrind} elapsed={elapsed:.1f}s",
                 flush=True,
             )
         finally:

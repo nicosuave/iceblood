@@ -221,6 +221,7 @@ typedef struct {
     int bad;
     int use_into; /* 1 = supply req_out->into/into_size (default), 0 = NULL */
     uint32_t batch_rows;
+    uint64_t mix_seed;
 
     /* Open state machine */
     uint64_t cur_file;
@@ -1619,6 +1620,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
     int bad = BAD_NONE;
     int use_into = 1;
     uint32_t batch_rows = 0; /* 0 = whole row group; > 0 slices each row group into batch_rows chunks */
+    uint64_t mix_seed = 0x517cc1b727220a95ULL;
 
     for (uint64_t i = 0; i < opt_count; i++) {
         if (opt_eq(options[i].key, "mode")) {
@@ -1668,6 +1670,11 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
             free(tmp);
             if (v == 0) { set_err(error, "rsf: invalid batch_rows"); return 0; }
             batch_rows = (uint32_t)v;
+        } else if (opt_eq(options[i].key, "seed")) {
+            char *tmp = dup_str(options[i].value.data, (size_t)options[i].value.size);
+            unsigned long long v = tmp ? strtoull(tmp, NULL, 10) : 0;
+            free(tmp);
+            mix_seed = (uint64_t)v;
         } else {
             set_err(error, "rsf: unknown option");
             return 0;
@@ -1694,6 +1701,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
     j->bad = bad;
     j->use_into = use_into;
     j->batch_rows = batch_rows;
+    j->mix_seed = mix_seed;
     j->next_req_id = 1;
     atomic_fetch_add(&ext->live_jobs, 1);
     *job_out = j;
@@ -2130,6 +2138,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
 
     uint32_t *temp_sel = NULL;
     if (!sel && (parent->mode == MODE_ARROW || parent->mode == MODE_MIXED || !allow_flat || !all_rows ||
+                 (slice_start % 8u != 0) ||
                  parent->bad == BAD_OFFSETS_FLAT || parent->bad == BAD_DICT_CODE_FLAT)) {
         temp_sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
         for (uint32_t i = 0; i < n_sel; i++) temp_sel[i] = slice_start + i;
@@ -2137,21 +2146,11 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
     }
 
     uint64_t bnum = atomic_fetch_add(&s->batches_out, 1);
-    int want_flat = 0;
-    int want_views = 0;
-    if (parent->bad == BAD_FLAT_DISALLOWED || parent->bad == BAD_VIEW_INDEX ||
-        parent->bad == BAD_VIEW_OFFSET || parent->bad == BAD_VIEW_NEG_LEN ||
-        parent->bad == BAD_UNKNOWN_DICT_REF) {
-        want_flat = 1;
-    } else if (allow_flat) {
-        if (parent->mode == MODE_FLAT || parent->mode == MODE_AUTO) want_flat = 1;
-        else if (parent->mode == MODE_VIEWS) { want_flat = 1; want_views = 1; }
-        else if (parent->mode == MODE_MIXED) {
-            uint64_t rem = bnum % 3u;
-            want_flat = (rem != 0);
-            want_views = (rem == 2);
-        }
-    }
+    int force_flat = (parent->bad == BAD_FLAT_DISALLOWED || parent->bad == BAD_VIEW_INDEX ||
+                      parent->bad == BAD_VIEW_OFFSET || parent->bad == BAD_VIEW_NEG_LEN ||
+                      parent->bad == BAD_UNKNOWN_DICT_REF);
+    int force_views = (parent->bad == BAD_VIEW_INDEX || parent->bad == BAD_VIEW_OFFSET ||
+                       parent->bad == BAD_VIEW_NEG_LEN);
 
     if (!IB_HAS(batch, ib_rs_batch, owner) || !IB_ELEM_HAS(batch->col_size, ib_rs_batch_col, arrow)) {
         free(temp_sel);
@@ -2183,7 +2182,36 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
             return IB_RS_STEP_ERROR;
         }
         int col_bad = (i == 0) ? parent->bad : BAD_NONE;
-        if (want_flat && tag_supports_flat(cd->tag) &&
+        int col_flat = 0;
+        int col_views = 0;
+        if (force_flat) {
+            col_flat = 1;
+            col_views = force_views;
+        } else if (allow_flat) {
+            if (parent->mode == MODE_FLAT || parent->mode == MODE_AUTO) {
+                col_flat = 1;
+            } else if (parent->mode == MODE_VIEWS) {
+                col_flat = 1;
+                col_views = 1;
+            } else if (parent->mode == MODE_MIXED) {
+                /* Per-column, per-batch deterministic random selection across Arrow / Flat / StringView. */
+                uint64_t h = parent->mix_seed ^ (claimed_g * 0x9e3779b97f4a7c15ULL) ^
+                             (bnum * 0xbf58476d1ce4e5b9ULL) ^ (i * 0x94d049bb133111ebULL);
+                h ^= h >> 30;
+                h *= 0xbf58476d1ce4e5b9ULL;
+                h ^= h >> 27;
+                h *= 0x94d049bb133111ebULL;
+                h ^= h >> 31;
+                if (cd->tag == T_UTF8 || cd->tag == T_BINARY) {
+                    uint64_t pick = h % 3u;
+                    col_flat = (pick != 0);
+                    col_views = (pick == 2);
+                } else {
+                    col_flat = ((h & 1u) != 0);
+                }
+            }
+        }
+        if (col_flat && tag_supports_flat(cd->tag) &&
             col_bad != BAD_WRONG_COUNT && col_bad != BAD_WRONG_NULL_COUNT &&
             col_bad != BAD_OFFSETS_ARROW && col_bad != BAD_DICT_CODE_ARROW && col_bad != BAD_NO_BUFFERS) {
             uint64_t dict_id = 0;
@@ -2195,10 +2223,6 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
                 } else if (wc->last_dict_id) {
                     wc->last_dict_id[i] = dict_id;
                 }
-            }
-            int col_views = want_views;
-            if (parent->mode == MODE_MIXED && (cd->tag == T_UTF8 || cd->tag == T_BINARY)) {
-                col_views = ((bnum + i) % 2u == 1u);
             }
             if (!sel && !col_views && (cd->tag == T_UTF8 || cd->tag == T_BINARY) && (slice_start != 0 || n_sel != n_rows)) {
                 temp_sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
