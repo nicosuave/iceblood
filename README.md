@@ -78,8 +78,6 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 ## Benchmarks
 
-The TPC workloads are derived from TPC-H and TPC-DS, so not comparable to published TPC results.
-
 ### Local Parquet: TPC-H SF100
 
 Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.2, 2026-12-30; lower is better):

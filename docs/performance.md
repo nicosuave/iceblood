@@ -270,7 +270,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | Flag | Default | Description |
 |---|---|---|
 | `--workers N` | available cores, at most 64 | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at four workers per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
-| `--cache-memory MB` | 25% of RAM or of `--memory`, whichever is less | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory`. `0` keeps no data between statements |
+| `--cache-memory MB` | 25% of RAM or of `--memory`, whichever is less | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory`. `0` keeps no data between statements, join tables included |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
 | `--memory MB` | `80% RAM` | Memory limit of the process, cache included. On macOS, large joins and groupings can be [up to 10% slower](#memory) below 4000 |
@@ -306,7 +306,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `heavy-keys` | `GROUP BY a, b ORDER BY count(*) DESC LIMIT n` counts the most frequent values of one key first and groups only their rows by all keys |
 | `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits, and joins on columns that no other condition reads, of type `UUID`, UUIDs stored as text or texts of up to 15 bytes after a common prefix, compare numbers of 128 bits that the scan decodes. So does a `GROUP BY` such texts and other keys, if a `LIMIT` in the order of an aggregate leaves few of the groups or nothing reads the texts |
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
-| `join-cache` | Immutable hash join build tables and their equijoin indexes are reused across queries over the same Iceberg snapshot and deterministic build subplan |
+| `join-cache` | Immutable hash join build tables and their equijoin indexes are reused across queries over the same Iceberg snapshot and deterministic build subplan, in up to 64 MB and no more than `--cache-memory` |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |
 | `kept-values` | Medians, other quantiles, also several at once, `approx_quantile`, `max(x, n)` and `min(x, n)` by group take their values from the hash aggregation, which keeps them in memory, instead of from the sorted rows |
