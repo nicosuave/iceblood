@@ -421,7 +421,7 @@ flowchart LR
 
 ## Current limitations
 
-- **Single node**: A query runs in one process. There is no distributed execution or shuffle.
+- **Single node by default**: A query runs in one process. [Distributed execution](distributed.md) is experimental and off unless workers are named.
 - **No code generation**: Expressions and pipelines are interpreted over vectors.
 - **No result cache**: Repeated queries reuse metadata, blocks, and pages, not results.
 - **HTTP/1.1 for object stores and the HTTP API**: Concurrency comes from connections, not multiplexing. Only the [Flight SQL](flight.md) port speaks HTTP/2.

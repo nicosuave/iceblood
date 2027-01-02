@@ -1,0 +1,132 @@
+namespace engine
+
+test "a shared read resumes on virtual owners and replays without remapping a completed result" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let w = WorkerPool { urls: ["a", "b", "c", "d"], token: "", worker_writes: true,
+            exchange_dir: objstore.slashed(tmp.path()), durable_id: "11111111111111111111111111111111" }
+        let held = w.claim_query()?
+        defer std.sys.Fs.close_quiet(move held)
+        let text = "select * from '/t/v1.metadata.json'"
+        let start = Start { bare: true, folder: "/tables", space: "main" }
+        let root = w.checkpoint_root()
+        let pending = w.begin_query(text, start, pool)?
+        let original = load_record(root, "request")?
+        assert pending.len() > 0 && original is .Some(_)
+        w.urls = ["d", "a", "e"]
+        assert (try w.begin_query("$text limit 1", start, pool)).is_err()
+        assert w.urls == ["d", "a", "e"]
+        let resumed = w.begin_query(text, start, pool)?
+        assert resumed != pending && resumed.len() > 0
+        assert w.urls == ["d", "a", "e", "d"] && load_record(root, "request")? == original
+        assert w.physical_urls == ["d", "a", "e"]
+        let generation = w.generation.clone()
+        std.sys.Fs.write(resumed, std.bytes.of_str("k\n1\n"))?
+        let done = QueryResult { generation: generation.clone(), query: w.durable_id.clone(), bytes: 4, digest: file_sum(resumed, 4)? }
+        install_record(root, JournalEntry { name: "result", attempt: generation.clone() }, std.json.encode(done))?
+        w.urls = ["d", "a"]
+        assert w.begin_query(text, start, pool)? == ""
+        assert w.urls == ["d", "a"]
+        assert load_record(root, "request")? == original
+        assert (try w.begin_query("$text limit 1", start, pool)).is_err()
+        assert (try w.begin_query(text, Start { folder: "/other", ..start.clone() }, pool)).is_err()
+        assert (try w.begin_query(text, Start { space: "other", ..start.clone() }, pool)).is_err()
+        install_record(root, JournalEntry { name: "write-decision", attempt: generation.clone() }, "decision")?
+        assert (try w.begin_query(text, start, pool)).is_err()
+        std.sys.Fs.remove("$root/request")?
+        assert (try w.begin_query(text, start, pool)).is_err()
+        assert load_record(root, "request")? is .None
+    }
+}
+
+test "a sealed read head preserves the original width and legacy bindings across takeover and cancellation" {
+    let w = WorkerPool { urls: ["b", "a"], token: "", durable_id: "11111111111111111111111111111111" }
+    let text = "select * from '/t/v1.metadata.json'"
+    let start = Start { bare: true }
+    let legacy = "v1/${version.NUMBER}/$EXCHANGE_CODEC/8/${w.durable_id}/${journal_hash(text)}"
+    let empty = journal_hash("")
+    let context = journal_hash("$empty/$empty/${start.bare}/${start.safe}/$empty")
+    let current = "v2/read/${version.NUMBER}/${w.durable_id}/${journal_hash(text)}/$context/csv/$EXCHANGE_CODEC/8"
+    for identity in [legacy.clone(), move current] {
+        let h = JournalHead { identity: identity.clone(), generation: "22222222222222222222222222222222",
+            revision: 4, lease_ms: 1000 }
+        assert check_read_head(w, text, start, h)? == 8
+        let cancelled = cancellation_head(h, "44444444444444444444444444444444")?
+        assert (try check_read_head(w, text, start, cancelled)) is .Err(.Query { what: "durable query cancelled", .. })
+        assert (try check_read_head(w, "$text ", start, cancelled)) is .Err(.Query { what: "durable query request mismatch", .. })
+        h.records.push(JournalRef { name: "result", digest: journal_hash("result") })
+        let completed = parse_head(head_bytes(h.clone())?)?
+        assert check_read_head(w, text, start, completed)? == 8
+        assert (try check_read_head(w, "$text ", start, completed)).is_err()
+        let other = WorkerPool { durable_id: "33333333333333333333333333333333", ..w.clone() }
+        assert (try check_read_head(other, text, start, completed)).is_err()
+        let expired = result_tombstone(completed, "44444444444444444444444444444444")?
+        assert (try check_read_head(w, text, start, expired)).is_err()
+        for name in ["write-base", "write-decision", "create-target"] {
+            let write = h.clone()
+            write.records = [JournalRef { name: name.clone(), digest: journal_hash("write") }, h.records[0].clone()]
+            assert (try check_read_head(w, text, start, write)).is_err()
+        }
+    }
+    let old = "v1/${version.NUMBER}/$EXCHANGE_CODEC/2/${w.durable_id}/${journal_hash(text)}"
+    assert check_query_identity(w, text, start, old)? == 2
+    for bad in ["$legacy/write/x/y", "$legacy/", "v1/${version.NUMBER}/$EXCHANGE_CODEC/08/${w.durable_id}/${journal_hash(text)}",
+        "v1/${version.NUMBER}/999/8/${w.durable_id}/${journal_hash(text)}", query_identity(w, text, start, 33)] {
+        assert (try check_query_identity(w, text, start, bad)).is_err()
+    }
+}
+
+test "durable writes keep the original width and target even after publication" {
+    let w = WorkerPool { urls: ["a", "b"], token: "", distributed_writes: true, durable_id: "11111111111111111111111111111111" }
+    let text = "insert into t select * from '/t/v1.metadata.json'"
+    let start = Start { folder: "/lake", space: "main", bare: true }
+    let old = "v1/${version.NUMBER}/$EXCHANGE_CODEC/2/${w.durable_id}/${journal_hash(text)}/write/${journal_hash(start.folder)}/${journal_hash(start.space)}"
+    assert check_query_identity(w, text, start, old)? == 2
+    assert (try check_query_identity(w, text, Start { folder: "/other", ..start.clone() }, old)).is_err()
+    assert (try check_query_identity(w, text, start, query_identity(w, text, start, 8))).is_err()
+    w.distributed_writes = false
+    assert (try check_query_identity(w, text, start, old)).is_err()
+    w.distributed_writes = true
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        w.exchange_dir = objstore.slashed(tmp.path())
+        w.generation = "22222222222222222222222222222222"
+        let held = w.claim_query()?
+        defer std.sys.Fs.close_quiet(move held)
+        let root = w.checkpoint_root()
+        let _ = begin_shared_query(w, text, start)?
+        w.urls = ["d", "a", "e"]
+        assert (try begin_shared_query(w, text, start)).is_err()
+        install_record(root, JournalEntry { name: "result", attempt: w.generation.clone() }, "published")?
+        assert (try begin_shared_query(w, text, start)).is_err()
+    }
+}
+
+test "durable input pins preserve each occurrence and the original snapshot encoding" {
+    let t = tabular.Table { location: "/t", uuid: "first", schema_id: 9, fields: [], past: [], specs: [], aliases: [], version: 2,
+        snapshot: .Some(tabular.Snapshot { id: 7, seq: 3, list: "/list", manifests: [] }) }
+    let a = TableInfo { path: ["/t/v1.metadata.json"], table: move t }
+    let b = a.clone()
+    b.read_ref = .Some("other")
+    let old = "${journal_hash(a.path[0])}/7/3/${journal_hash("/list")}"
+    assert checkpoint_pins([a.clone(), b.clone()], true)? == "$old\n$old"
+    let pins = checkpoint_pins([a.clone(), b.clone()], false)?
+    assert pins != checkpoint_pins([b.clone(), a.clone()], false)?
+    assert pins != checkpoint_pins([a.clone()], false)?
+    b.table.uuid = "second"
+    assert pins != checkpoint_pins([a.clone(), b.clone()], false)?
+    b.table.uuid = "first"
+    b.table.schema_id = 10
+    assert pins != checkpoint_pins([a.clone(), b.clone()], false)?
+    b.table.schema_id = 9
+    b.table.snapshot = .Some(tabular.Snapshot { id: 8, seq: 3, list: "/list", manifests: [] })
+    assert pins != checkpoint_pins([a.clone(), b.clone()], false)?
+    b.table.snapshot = .None
+    assert (try checkpoint_pins([move a, move b], false)).is_err()
+}

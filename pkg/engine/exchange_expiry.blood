@@ -1,0 +1,209 @@
+/// Expiration and takeover race on exactly the same head. Index entries
+/// discover work but confer no authority to discard a checkpoint.
+namespace engine
+
+pub const DEFAULT_ABANDON_MS: u64 = 604_800_000
+
+@derive(std.Json)
+priv struct QueryExpiry {
+    pub root: str,
+    pub after_ms: u64,
+}
+
+priv fn recovery_base(w: WorkerPool) -> str fails { exec.Error } {
+    let suffix = "/iceblood-exchange-${w.durable_id}"
+    if !partition_id(w.durable_id) || !w.object_root.ends_with(suffix) { fail wrong("invalid query recovery root") }
+    let base = w.object_root[0..w.object_root.len() - suffix.len()].clone()
+    if !recovery_prefix(base) { fail wrong("invalid query recovery prefix") }
+    move base
+}
+
+/// Register before the initial CAS. An index entry without a head can
+/// never authorize collection, even if a creator has been paused for days.
+priv fn register_query(w: WorkerPool, pool: objstore.Pool) -> QueryExpiry
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if (w.abandon_after_ms > 0 && w.abandon_after_ms < 1000) ||
+        (w.result_retention_ms > 0 && w.result_retention_ms < 1000) { fail wrong("invalid query recovery window") }
+    let key = "${recovery_base(w)?}/active/${w.durable_id}"
+    let ok = pool.put_new(key, std.bytes.of_str(w.durable_id)) catch { e => fail store_error(e) }
+    if !ok { fail wrong("invalid query cleanup marker") }
+    QueryExpiry { root: journal_hash(w.object_root), after_ms: w.abandon_after_ms }
+}
+
+priv fn expired_head(h: JournalHead) -> bool { h.identity.starts_with("expired/") }
+
+priv fn pinned_head(h: JournalHead) -> bool {
+    record_digest(h, "result") is .Some(_) || record_digest(h, "write-decision") is .Some(_)
+}
+
+/// Keep the target and write-base evidence needed to recognize delayed worker
+/// uploads. Rotating both generation and identity fences earlier binaries too.
+priv fn tombstone(h: JournalHead, generation: str) -> JournalHead fails { exec.Error } {
+    if expired_head(h) || pinned_head(h) || !partition_id(generation) || generation == h.generation {
+        fail wrong("cannot expire this query")
+    }
+    let next = h.clone()
+    advance_head(mut next)?
+    next.identity = "expired/${journal_hash(h.identity)}"
+    next.generation = generation.clone()
+    next.records.retain(|r: JournalRef| -> bool { r.name is "write-base" | "create-target" })
+    move next
+}
+
+priv fn expire_query(w: WorkerPool, pool: objstore.Pool, marker: str, budget: Option<QuerySweepBudget>)
+    -> bool needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let .Some(head) = observe_head(w, pool) catch { e => fail located("", e) } else { return false }
+    if head.state.result_policy is .Some(_) {
+        let limit = result_limit(w, head.state) catch { e => fail located("", e) }
+        if result_expired(head.state) || record_digest(head.state, "result") is .Some(_) {
+            let age = if limit == 0 && !result_expired(head.state) { 0u64 } else {
+                pool.object_age_ms("${w.object_root}/head", head.tag) catch { e => fail said(objstore.error_text(e)) }
+            }
+            return collect_result(w, head, pool, marker, age, budget)?
+        }
+        // A decision may yet acquire a result. Its marker must survive
+        // even when abandonment is disabled or the leader has disappeared.
+        if pinned_head(head.state) || head.state.expiry is .None { return false }
+    }
+    let h = move head.state
+    if result_expired(h) { fail said("missing result retirement policy") }
+    if pinned_head(h) || h.expiry is .None {
+        pool.retire_cleanup_marker(marker, w.durable_id) catch { e => fail said(objstore.error_text(e)) }
+        return false
+    }
+    let .Some(policy) = h.expiry else { return false }
+    if policy.root != journal_hash(w.object_root) || policy.after_ms < 1000 { fail said("invalid query expiry policy") }
+    let already = expired_head(h)
+    let age = pool.object_age_ms("${w.object_root}/head", head.tag) catch { e => fail said(objstore.error_text(e)) }
+    if !already {
+        if age < std.num.max(policy.after_ms, h.lease_ms) { return false }
+        check_sweep_budget(pool, budget)?
+        probe_conditions(w, pool) catch { e => fail located("", e) }
+        let next = tombstone(h, w.generation) catch { e => fail located("", e) }
+        let won = replace_head(w, pool, head.tag, next.clone()) catch { e => fail located("", e) }
+        if !won { return false }
+        h = move next
+    }
+    // Both operations are idempotent. Failure on one path must not block
+    // the other or discard the evidence needed to retry.
+    let files = if budget is .Some(b) { try foreground_files(w, h, pool, b) } else { try reclaim_exchange(w, h, pool) }
+    check_sweep_budget(pool, budget)?
+    if record_digest(h, "write-base") is .Some(_) { reclaim_abandoned_write(w, h, pool, budget)? }
+    if files is .Err(e) { fail e.clone() }
+    if already && age >= 86_400_000 { archive_query(w, marker, pool)? }
+    !already
+}
+
+/// A delayed PUT can outlive a successful listing and deletion. After a day
+/// move the marker to a cold shard, still sampled by subsequent queries.
+priv fn archive_query(w: WorkerPool, marker: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let base = recovery_base(w) catch { e => fail located("", e) }
+    let key = "$base/expired/${w.durable_id[0..2]}/${w.durable_id}"
+    if marker == key { return }
+    let ok = pool.put_new(key, std.bytes.of_str(w.durable_id)) catch { e => fail said(objstore.error_text(e)) }
+    if !ok { fail said("invalid expired query marker") }
+    pool.retire_cleanup_marker(marker, w.durable_id) catch { e => fail said(objstore.error_text(e)) }
+}
+
+priv struct QuerySweep {
+    priv base: str,
+    priv generation: str,
+    priv current: str = "",
+    priv budget: Option<QuerySweepBudget> = .None,
+    priv examined: u64 = 0,
+    priv expired: u64 = 0,
+    priv deferred: u64 = 0,
+}
+
+priv fn sweep_one(mut s: QuerySweep, id: str, marker: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host }
+{
+    if id == s.current || !partition_id(id) { return }
+    let w = WorkerPool { urls: [], token: "", generation: s.generation.clone(), durable_id: id.clone(),
+        object_root: "${s.base}/iceblood-exchange-$id" }
+    s.examined += 1
+    match try expire_query(w, pool, marker, s.budget) {
+        .Ok(true) => { s.expired += 1 },
+        .Ok(false) => {},
+        .Err(_) => { s.deferred += 1 },
+    }
+}
+
+priv fn sweep_index(mut s: QuerySweep, index: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let dir = "${s.base}/$index"
+    // One page after a random key and at most one wrap, even for an
+    // active index or archive shard containing millions of markers.
+    check_sweep_budget(pool, s.budget)?
+    let limit: u64 = if index == "completed" { 4 } else { 16 }
+    let batch = pool.sample_names(dir, s.generation, limit) catch { e => fail said(objstore.error_text(e)) }
+    for id in batch {
+        check_sweep_budget(pool, s.budget)?
+        sweep_one(mut s, id, "$dir/$id", pool)
+    }
+}
+
+/// A pass uses constant page space and a stable key cursor, including
+/// while the sweep moves entries between indexes.
+priv fn sweep_all_index(mut s: QuerySweep, index: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let dir = "${s.base}/$index"
+    let after = ""
+    loop {
+        check_stopped(pool)?
+        let (files, next) = pool.recovery_page(dir, after) catch { e => fail said(objstore.error_text(e)) }
+        for file in files {
+            check_stopped(pool)?
+            after = file.url[dir.len() + 1..file.url.len()].clone()
+            if index != "expired" {
+                sweep_one(mut s, after, file.url, pool)
+            } else if after.len() == 35 && std.text.is_ascii(after) {
+                let id = after[3..35].clone()
+                if after == "${id[0..2]}/$id" { sweep_one(mut s, id, file.url, pool) }
+            }
+        }
+        if next.len() == 0 { return }
+    }
+}
+
+/// Best effort after the client result has been verified and delivered.
+/// An inaccessible or corrupt candidate never blocks another result.
+pub fn WorkerPool.cleanup_queries(w: WorkerPool, pool: objstore.Pool, stats: bool)
+    needs { std.sys.Fs, objstore.Host, std.sys.Stdio }
+{
+    if !w.on_objects() || !partition_id(w.generation) { return }
+    let .Ok(base) = try recovery_base(w) else { return }
+    let start = pool.stats()
+    let budget = QuerySweepBudget { started: std.sys.Clock.now(), requests: start.requests, bytes: start.bytes }
+    let counts = QuerySweep { base: base.clone(), generation: w.generation.clone(), current: w.durable_id.clone(), budget: .Some(budget) }
+    if (try cleanup_current_result(w, pool, budget)).is_err() { counts.deferred += 1 }
+    for index in ["completed", "active", "expired/${w.generation[0..2]}"] {
+        if (try sweep_index(mut counts, index, pool)).is_err() { counts.deferred += 1 }
+    }
+    if counts.deferred > 0 { std.sys.Stdio.eprintln("S3 query cleanup deferred for ${counts.deferred} operation(s)") }
+    if stats { std.sys.Stdio.eprintln("S3 query cleanup: ${counts.expired} queries expired") }
+}
+
+/// A scheduled invocation also covers idle prefixes and every archive
+/// shard. No caller-supplied time or retention can shorten the saved policy.
+pub fn cleanup_abandoned(base: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host, std.sys.Stdio } fails { Error }
+{
+    if !recovery_prefix(base) { fail said("invalid query recovery prefix") }
+    let generation = client.new_query_id() catch { e => fail located("", remote_error(e)) }
+    let s = QuerySweep { base: base.clone(), generation: move generation }
+    // Visit destinations before sources. A marker moved during this pass
+    // remains discoverable without a second visit in the same pass.
+    for index in ["expired", "completed", "active"] {
+        if (try sweep_all_index(mut s, index, pool)).is_err() { s.deferred += 1 }
+        check_stopped(pool)?
+    }
+    std.sys.Stdio.eprintln("S3 query cleanup: ${s.examined} examined, ${s.expired} queries expired, ${s.deferred} deferred")
+    if s.deferred > 0 { fail said("S3 query cleanup incomplete") }
+}

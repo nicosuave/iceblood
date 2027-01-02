@@ -34,6 +34,38 @@ or an s3://, gs://, abfss://, az:// or http(s):// URL, of a table's directory or
                      line, json, jsonlines, html or trash
   --version          print the version and the commit that it was built from
   --explain          print the plan and don't run it
+  Experimental, may change in any release (docs/distributed.md), down to --exchange-mb:
+  --distributed URLS  split eligible scans across 2–32 comma-separated iceblood servers (ICEBLOOD_WORKER_TOKEN)
+  --exchange-dir DIR  enable hash and range exchange (shared directory unless --stream-shuffle)
+  --worker-writes     partition on producers (requires --exchange-dir and workers with --exchange-root)
+  --receiver-memory-mb N   queue up to 1–64 MiB per worker, spill excess (requires --incremental-receivers)
+  --incremental-receivers  build receiver state as blocks arrive (requires --native-batches --pipelined)
+  --native-batches    feed worker column batches directly into shuffle (requires --stream-shuffle)
+  --pipelined         consume sealed hash partitions during shuffle (requires --stream-shuffle)
+  --stream-shuffle    push partitions to worker-local storage (requires --worker-writes)
+  --typed-fragments   declare worker scan schemas and partition keys
+  --native-fragments  send supported bound operators with --typed-fragments
+  --auto-placement    compare eligible local and distributed read plans before dispatch
+  --adaptive-stages   plan remote stages using completed input sizes on shared storage
+  --durable-id ID     resume a pinned read or distributed write with the same 32 hex digits
+  --recovery-store URL   use S3 for election, exchange and recovery (s3://bucket/prefix)
+  --lease-ms N        leader inactivity interval on S3, default 30000
+  --cleanup-abandoned  sweep abandoned queries and completed results on S3
+  --result-retention-ms N  S3 replay window after completion, default 604800000, 0 to keep
+  --abandon-after-ms N  idle S3 recovery window, default 604800000, 0 to pin
+  --retry-exchange    retry interrupted independent tasks on surviving workers
+  --distributed-filters   apply complete join key ranges to eligible probes
+  --partial-aggregates  group on workers before rows are exchanged (requires --worker-writes)
+  --replicated-joins  let each worker read small join inputs itself, where cheaper than one node (implies --partial-aggregates)
+  --always-split     with --replicated-joins, split every grouping that can be, whatever it costs (for tests)
+  --worker-link-mbps N   object-store bandwidth per worker in MB/s for distributed planning (default 250)
+  --skew-joins        split eligible hot partitions on shared storage
+  --adaptive-groups   bypass unproductive partial grouping on shared storage
+  --reuse-partitions  retain aligned output for the next stage
+  --distributed-writes  let workers write eligible Iceberg data files on shared storage
+  --distributed-chains  keep consecutive operators on workers (requires --worker-writes)
+  --exchange-mb MB    limit to the spill of an exchange and to concurrent durable CSV bytes per directory (default none, 1024 with --stream-shuffle or --durable-id)
+
   --workers N        threads (default one for each core that the process may use, and at most four per GB of --memory)
   --memory MB        what the process may hold, cache included, before queries spill to temporary files (default 80% of the machine's)
   --temp DIR         where those files go (default the system's temporary directory)
@@ -68,11 +100,13 @@ the catalog. The README lists them.
 "
 
 priv struct Args {
+    priv cleanup_store: str = "",
     priv words: Vec<str>,
     priv extensions: Vec<str> = [],
     priv file: str,
     priv start: engine.Start,
     priv opt: scan.ScanOptions,
+    priv distributed: Option<Box<engine.WorkerPool>> = .None,
     priv memory: Option<u64>,
     priv cache: Option<u64>,
     /// [[objstore.machine_memory]], which is asked once.
@@ -121,8 +155,38 @@ priv struct Options {
     @cli.Command(last_wins: true) pub disk_cache: str = "",
     @cli.Command(last_wins: true) pub disk_cache_size: Option<u64>,
     @cli.Command(last_wins: true) pub payload: Option<str>,
+    @cli.Command(last_wins: true) pub durable_id: Option<str>,
+    @cli.Command(last_wins: true) pub recovery_store: Option<str>,
+    @cli.Command(last_wins: true) pub lease_ms: Option<u64>,
+    pub cleanup_abandoned: bool,
+    @cli.Command(last_wins: true) pub result_retention_ms: Option<u64>,
+    @cli.Command(last_wins: true) pub abandon_after_ms: Option<u64>,
+    pub native_fragments: bool,
+    pub adaptive_stages: bool,
+    pub auto_placement: bool,
+    pub typed_fragments: bool,
+    pub adaptive_groups: bool,
+    pub retry_exchange: bool,
+    pub distributed_writes: bool,
+    pub reuse_partitions: bool,
+    pub skew_joins: bool,
+    pub distributed_filters: bool,
+    pub partial_aggregates: bool,
+    pub replicated_joins: bool,
+    pub always_split: bool,
+    pub distributed_chains: bool,
+    pub worker_writes: bool,
+    pub stream_shuffle: bool,
+    pub pipelined: bool,
+    pub native_batches: bool,
+    @cli.Command(last_wins: true) pub receiver_memory_mb: Option<u64>,
+    pub incremental_receivers: bool,
     pub no_page_index: bool,
     pub verify_files: bool,
+    @cli.Command(delimiter: ",") pub distributed: Vec<str>,
+    @cli.Command(last_wins: true) pub exchange_dir: Option<str>,
+    @cli.Command(last_wins: true) pub exchange_mb: Option<u64>,
+    @cli.Command(last_wins: true) pub worker_link_mbps: Option<u64>,
     @cli.Command(delimiter: ",") pub without: Vec<str>,
     @cli.Command(hidden: true) pub engine: bool,
 }
@@ -150,6 +214,63 @@ priv fn scan_options(o: Options) -> scan.ScanOptions fails { BadArg } {
     opt
 }
 
+/// Command-specific restrictions precede the engine's placement and stage policy.
+priv fn distribution(o: Options, token: str, temp: str) -> (Option<Box<engine.WorkerPool>>, str) fails { BadArg } {
+    let store = o.recovery_store.clone() ?? ""
+    let dir = o.exchange_dir.clone()
+    let cleanup = ""
+    if o.cleanup_abandoned {
+        if !engine.recovery_prefix(store) || o.words.len() > 0 || o.file.len() > 0 || o.init.len() > 0 ||
+            o.distributed.len() > 0 || o.durable_id is .Some(_) || o.abandon_after_ms is .Some(_) || o.lease_ms is .Some(_) ||
+            o.result_retention_ms is .Some(_) || o.safe_mode || o.folder.len() > 0 || o.space.len() > 0 {
+            fail BadArg { msg: "--cleanup-abandoned needs a private --recovery-store, without a query or retention override" }
+        }
+        cleanup = std.mem.take(mut store)
+    } else if o.recovery_store is .Some(_) {
+        if store.len() == 0 { fail BadArg { msg: "--recovery-store needs s3://bucket/prefix and --durable-id" } }
+        if dir is .None { dir = .Some(temp.clone()) }
+    }
+    if engine.recovery_timing(store.len() > 0, o.lease_ms, o.result_retention_ms, o.abandon_after_ms) is .Some(why) {
+        fail BadArg { msg: move why }
+    }
+    if o.durable_id is .Some(id) {
+        if o.distributed_writes && !o.folder.starts_with("/") && !o.folder.starts_with("s3://") {
+            fail BadArg { msg: "durable writes need an absolute or S3 --folder" }
+        }
+        if id.len() == 0 || !o.no_init || o.repeat != 1 || o.explain || (o.mode is .Some(m) && m != "csv") ||
+            o.init.len() > 0 || (o.words.len() == 0 && o.file.len() == 0) ||
+            (o.words.len() > 0 && o.words[0] is "tables" | "fetch" | "pipe" | "notebook" | "") {
+            fail BadArg { msg: "--durable-id requires 32 lowercase hex digits, --no-init, --worker-writes and one CSV statement" }
+        }
+    }
+    if o.distributed.len() > 0 {
+        if o.safe_mode { fail BadArg { msg: "--distributed cannot be used in safe mode" } }
+        if o.words.len() > 0 && o.words[0] is "tables" | "fetch" | "pipe" | "notebook" {
+            fail BadArg { msg: "--distributed cannot be used with ${o.words[0]}" }
+        }
+        if o.verify_files || !engine.distributed_shortcuts(scan_options(o)?.off) {
+            fail BadArg { msg: "--distributed supports only --without early-groups,apart and cannot use --verify-files" }
+        }
+    }
+    let pool = engine.distributed_pool(o.distributed, token, engine.DistributedOptions {
+        exchange_dir: move dir, exchange_mb: o.exchange_mb, worker_writes: o.worker_writes, chains: o.distributed_chains,
+        stream_shuffle: o.stream_shuffle, pipelined: o.pipelined, native_batches: o.native_batches,
+        incremental_receivers: o.incremental_receivers, receiver_memory_mb: o.receiver_memory_mb,
+        worker_link_mbps: o.worker_link_mbps,
+        stages: engine.StagePolicies {
+            recovery_store: move store, lease_ms: o.lease_ms ?? engine.DEFAULT_LEASE_MS,
+            abandon_after_ms: o.abandon_after_ms ?? engine.DEFAULT_ABANDON_MS,
+            result_retention_ms: o.result_retention_ms ?? engine.DEFAULT_RESULT_MS,
+            durable_id: o.durable_id.clone() ?? "", native_fragments: o.native_fragments, adaptive_stages: o.adaptive_stages,
+            auto_placement: o.auto_placement, reuse_partitions: o.reuse_partitions, skew_joins: o.skew_joins, distributed_filters: o.distributed_filters,
+            partial_aggregates: o.partial_aggregates, replicated_joins: o.replicated_joins, always_split: o.always_split,
+            typed_fragments: o.typed_fragments, adaptive_groups: o.adaptive_groups,
+            retry_exchange: o.retry_exchange, distributed_writes: o.distributed_writes,
+        },
+    }) catch { e => fail BadArg { msg: engine.reason(e) } }
+    (move pool, move cleanup)
+}
+
 priv fn parse(xs: Vec<str>) -> Args needs { std.os.Libc, objstore.Machine, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { BadArg, cli.Usage } {
     let o: Options = options(xs)?
     let workers: Option<u64> = workers_given(o)?
@@ -157,14 +278,18 @@ priv fn parse(xs: Vec<str>) -> Args needs { std.os.Libc, objstore.Machine, std.s
     let mode: Option<shell.Mode> = if o.mode is .Some(name) {
         .Some(shell.mode_called(name) ?? fail BadArg { msg: "--mode needs one of ${std.text.join(shell.mode_names(), ", ")}" })
     } else { .None }
+    let temp = std.mem.take(mut o.temp) ?? std.sys.temp_dir()
+    let token = if o.distributed.len() > 0 { std.sys.Env.var("ICEBLOOD_WORKER_TOKEN") ?? "" } else { "" }
+    let (distributed, cleanup_store) = distribution(o, token, temp)?
     let a = Args {
+        distributed: move distributed, cleanup_store: move cleanup_store,
         words: move o.words, extensions: move o.extensions, file: move o.file, opt: opt, mode: mode,
         start: engine.Start { space: move o.space, folder: move o.folder, init: move o.init, bare: o.no_init, safe: o.safe_mode },
         memory: if o.memory is .Some(n) { .Some(std.u64.saturating_mul(n, 1_000_000)) } else { .None },
         cache: if o.cache_memory is .Some(n) { .Some(std.u64.saturating_mul(n, 1_000_000)) } else { .None },
         machine: objstore.machine_memory(), disk: move o.disk_cache,
         disk_bytes: if o.disk_cache_size is .Some(n) { std.u64.saturating_mul(n, 1_000_000) } else { objstore.DISK_BYTES },
-        temp: o.temp ?? std.sys.temp_dir(), repeat: std.num.max(o.repeat, 1), explain: o.explain, stats: o.stats,
+        temp: move temp, repeat: std.num.max(o.repeat, 1), explain: o.explain, stats: o.stats,
         cold: o.cold, profile: o.profile, profile_path: move o.profile_output, engine: o.engine,
     }
     let cores: u64 = objstore.machine_cores()
@@ -261,7 +386,7 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops) -> u
         let first: str = if a.words.len() > 0 { a.words[0].clone() } else { "" }
         if a.extensions.len() == 0 { return execute_local(a, first, words, out, stops)? }
         if a.start.safe { fail BadArg { msg: "--safe-mode disables --extension" } }
-        if first is "notebook" | "tables" | "fetch" | "serve" | "mcp" | "login" | "auth" | "adbc-child" { fail BadArg { msg: "--extension requires local SQL, the shell or pipe" } }
+        if a.cleanup_store.len() > 0 || first is "notebook" | "tables" | "fetch" | "serve" | "mcp" | "login" | "auth" | "adbc-child" { fail BadArg { msg: "--extension requires local SQL, the shell or pipe" } }
         // Parked callbacks still occupy carriers. Reserve the caller, memory
         // governor, signal and trace tasks, and pipe reader and cancellation.
         let own: u64 = 2 + (if stops.watched { 1 } else { 0 }) + (if out is .Some(_) { 1 } else { 0 })
@@ -332,6 +457,12 @@ priv fn execute_local(a: Args, first: str, words: Vec<str>, out: Option<view otl
 {
     provide { std.tasks.Tasks = Tasks.Narrow(a.opt.workers) } {
         match first {
+            "" if a.cleanup_store.len() > 0 => {
+                let pool = open_pool(a, [])?
+                defer pool.close()
+                engine.cleanup_abandoned(a.cleanup_store, pool)?
+                0
+            }
             "tables" => list(a)?,
             "fetch" => fetch(a)?,
             "pipe" => answer_pipe(a, out)?,

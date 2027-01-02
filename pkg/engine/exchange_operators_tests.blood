@@ -1,0 +1,199 @@
+namespace engine
+
+test "large groups leave the owner in text order unless the query asks for its own ranking" {
+    let plan = ExchangePlan {
+        inputs: [], items: ["l.c0", "l.c1", "count(*)"], tail: "GROUP BY 1, 2",
+        ids: [0, 1], types: [.Int, .Text, .Int], kind: "group", check_keys: [0, 1],
+    }
+    let from: str = "t AS l ${plan.tail}"
+    assert owner_statement(plan, from, PARTIAL_GROUPS)?.ends_with("GROUP BY 1, 2")
+    assert owner_statement(plan, from, PARTIAL_GROUPS + 1)?.ends_with("GROUP BY 1, 2 ORDER BY 2")
+    plan.kind = "joined_group"
+    plan.by = 2
+    plan.reduction = ["j.c0", "j.c1", "count(*)"]
+    assert owner_statement(plan, from, PARTIAL_GROUPS + 1)?.ends_with("GROUP BY 1, 2 ORDER BY 2")
+    plan.top = 100
+    plan.ranking = "1 DESC"
+    assert owner_statement(plan, from, PARTIAL_GROUPS + 1)?.ends_with("GROUP BY 1, 2 ORDER BY 1 DESC LIMIT 100")
+}
+
+test "projection of text onto a range key is monotone even beyond a truncated prefix" {
+    let prefix: [u8] = "common/"
+    assert text_range_key("a", prefix) == std.i64.MIN
+    assert text_range_key("common", prefix) == std.i64.MIN
+    assert text_range_key("common/1", prefix) < text_range_key("common/2", prefix)
+    assert text_range_key("common/12345678A", prefix) == text_range_key("common/12345678B", prefix)
+    assert text_range_key("later", prefix) == std.i64.MAX
+}
+
+test "text order is checked across frames with independent dictionaries" {
+    let order = ExchangeOrder { bounds: [], keys: [exec.SortKey { id: 0, descending: false, nulls_first: false }] }
+    let prev: Vec<Option<i64>> = []
+    let texts: Vec<Vec<u8>> = []
+    let first = parquet.StrTable.new()
+    let next = parquet.StrTable.new()
+    let a = exec.Rows.of(1, [exec.Col { typ: .Text, vals: [first.intern("higher").to_i64()] }])
+    let b = exec.Rows.of(1, [exec.Col { typ: .Text, vals: [next.intern("earlier").to_i64()] }])
+    verify_range(mut prev, mut texts, a, order, 0, [move first])?
+    assert (try verify_range(mut prev, mut texts, b, order, 0, [move next])) is .Err(.Query { what: "distributed range out of order", .. })
+}
+
+priv fn exchange_runner() -> Runner {
+    let fields: Vec<(i32, str, tabular.Type)> = [(1, "id", .Long), (2, "k", .Long), (3, "x", .Long)]
+    let (a, sa) = remote_table("a", fields, [("/a/1.parquet", 0, 2), ("/a/2.parquet", 3, 5)])
+    let (b, sb) = remote_table("b", fields, [("/b/1.parquet", 0, 2), ("/b/2.parquet", 3, 5)])
+    a.path = ["/a/v1.metadata.json"]
+    b.path = ["/b/v2.metadata.json"]
+    let s = Statement { plan: .One, output: [], names: [], columns: [ColumnInfo { typ: .Int, name: "" } for _ in 0..10], shared: [], params: [] }
+    new_runner(s, [move a, move b], [move sa, move sb], exec.Context.new(1), scan.ScanOptions { workers: 1 })
+}
+
+test "rank complete groups through aliases and preserve all groups before HAVING" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let a = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+        let groups = Plan.Aggregate { input: move a, agg: AggInfo {
+            keys: [(2, exec.Ex.col(1, .Int))], aggs: [exec.Agg { id: 3, kind: .Count, arg: [] }],
+        } }
+        let q = Plan.Project { input: groups.clone(), items: [(4, exec.Ex.col(3, .Int)), (5, exec.Ex.col(2, .Int))] }
+        let order: Vec<exec.SortKey> = [exec.SortKey { id: 4, descending: true, nulls_first: false },
+                                        exec.SortKey { id: 5, descending: false, nulls_first: true }]
+        let .Some((p, aliases)) = exchange_top(r, q, order, 12, 2) else { assert false; return }
+        assert aliases.len() == 2 && p.top == 12 && p.ids == [2, 3]
+        let sql_text = owner_statement(p, "a AS l ${p.tail}")?
+        assert sql_text.contains("sum(count(*)) OVER ()")
+        assert sql_text.ends_with("ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS FIRST LIMIT 12")
+        let _ = sql.parse(sql_text)?
+        assert exchange_top(r, q, order, std.u64.MAX, 2) is .None
+        let after = Plan.Filter { input: move groups, all: [exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(2, .Int))] }
+        assert exchange_top(r, after, [exec.SortKey { id: 2, descending: true, nulls_first: true }], 12, 2) is .None
+    }
+}
+
+test "join owners use aligned keys and recheck null rules and residuals" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let a = Plan.Scan { table: 0, ids: [0, 1, 2], fields: [0, 1, 2], filter: [], extra: [] }
+        let b = Plan.Scan { table: 1, ids: [3, 4, 5], fields: [0, 1, 2], filter: [], extra: [] }
+        let same = exec.Ex.call2(.Same, .Bool, exec.Ex.col(4, .Int), exec.Ex.col(1, .Int))
+        let less = exec.Ex.call2(.Less, .Bool, exec.Ex.col(2, .Int), exec.Ex.col(5, .Int))
+        let reg = Region { parts: [move a, move b], hung: [], all: [move same, level(0, 3, .Int), less.clone()], ids: [2, 4] }
+        let .Some(p) = exchange_join(r, reg, [], 2) else { assert false; return }
+        assert p.inputs[0].ids == [1, 0, 2] && p.inputs[1].ids == [4, 3, 5]
+        assert p.inputs[0].keys == [0, 1] && p.inputs[1].keys == [0, 1]
+        assert p.tail == "ON (r.c0 IS NOT DISTINCT FROM l.c0) AND (l.c1 = r.c1) AND (l.c2 < r.c2)"
+        assert p.ids == [2, 4, 0] && p.check_keys == [1, 2]
+        let _ = sql.parse("SELECT ${std.text.join(p.items, ", ")} FROM a AS l INNER JOIN b AS r ${p.tail}")?
+        reg.ids = []
+        let .Some(counted) = exchange_join(r, reg, [], 2) else { assert false; return }
+        assert counted.ids == [1, 0] && counted.check_keys == [0, 1]
+        reg.all.push(exec.Ex { op: .Param, typ: .Bool })
+        assert exchange_join(r, reg, [], 2) is .None
+        reg.all = [move less, level(0, 1, .Int)]
+        assert exchange_join(r, reg, [], 2) is .None
+    }
+}
+
+test "join owners can finalize DISTINCT only when a group retains the entire routing key" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let a = Plan.Scan { table: 0, ids: [0, 1, 2], fields: [0, 1, 2], filter: [], extra: [] }
+        let b = Plan.Scan { table: 1, ids: [3, 4, 5], fields: [0, 1, 2], filter: [], extra: [] }
+        let input = Plan.Region { inner: Region {
+            parts: [move a, move b], hung: [], all: [level(0, 3, .Int), level(1, 4, .Int)], ids: [0, 4, 5],
+        } }
+        let agg = AggInfo {
+            keys: [(6, exec.Ex.col(4, .Int)), (7, exec.Ex.col(0, .Int))],
+            aggs: [exec.Agg { id: 8, kind: .Count, distinct: true, arg: [exec.Ex.col(5, .Int)] }],
+        }
+        let .Some(whole) = reduce_join(r, input, agg, 2) else { assert false; return }
+        assert whole.ids == [6, 7, 8] && whole.check_keys == [1, 0] && whole.combine is .None
+        let query = owner_statement(whole, "a AS l INNER JOIN b AS r ${whole.tail}")?
+        assert query.contains("count(DISTINCT j.c2)") && query.ends_with("GROUP BY 1, 2")
+        let _ = sql.parse(query)?
+        agg.keys.truncate(1)
+        assert reduce_join(r, input, agg, 2) is .None
+        agg.aggs[0].distinct = false
+        let .Some(part) = reduce_join(r, input, agg, 2) else { assert false; return }
+        assert part.ids == [6, 8] && part.check_keys.len() == 0
+        assert part.combine is .Some(.Aggregate { keys, .. }) && keys == [6]
+    }
+}
+
+test "window owners receive complete partitions and keep every row for the final rank filter" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let scan = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [exec.Ex.call2(.Less, .Bool, exec.Ex.col(2, .Int), exec.Ex.int(3))], extra: [(2, 2)] }
+        let input = Plan.Project { input: move scan, items: [(0, exec.Ex.col(0, .Int)), (3, exec.Ex.col(1, .Int))] }
+        let order = exec.SortKey { id: 0, descending: true, nulls_first: true }
+        let row = exec.WindowCall { id: 4, kind: .RowNumber, args: [], partition: [3], order: [order], from: .Start, to: .Peers }
+        let rank = exec.WindowCall { id: 5, kind: .DenseRank, partition: [0, 3], ..row.clone() }
+        let .Some(p) = exchange_window(r, input, [], [row.clone(), rank.clone()], .Some(2), 2) else { assert false; return }
+        assert p.inputs[0].ids == [3, 0] && p.check_keys == [1]
+        assert p.inputs[0].producers[0].sql.contains("t.\"x\" <= 2")
+        assert p.items[2] == "row_number() OVER (PARTITION BY l.c0 ORDER BY l.c1 DESC NULLS FIRST) AS c2"
+        assert p.items[3] == "dense_rank() OVER (PARTITION BY l.c1, l.c0 ORDER BY l.c1 DESC NULLS FIRST) AS c3"
+        assert p.ids == [0, 3, 4, 5] && p.tail == ""
+        let _ = sql.parse("SELECT ${std.text.join(p.items, ", ")} FROM a AS l")?
+        rank.partition = [0]
+        assert exchange_window(r, input, [], [row.clone(), rank], .None, 2) is .None
+        row.partition = []
+        assert exchange_window(r, input, [], [row], .None, 2) is .None
+    }
+}
+
+test "a running sum preserves its frame unit and wide result" {
+    let names: Map<u64, str> = Map.new()
+    names.insert(1, "l.c0")
+    names.insert(2, "l.c1")
+    let order = exec.SortKey { id: 2, descending: false, nulls_first: false }
+    let c = exec.WindowCall { id: 3, kind: .Aggregate(.Sum), args: [2], partition: [1], order: [order], from: .Start, to: .Peers }
+    let .Some((peers, typ)) = exchange_call(c, names) else { assert false; return }
+    assert typ == .Whole(.I128) && peers.contains("ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")
+    c.to = .Row(0)
+    let .Some((rows, _)) = exchange_call(c, names) else { assert false; return }
+    assert rows.contains("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")
+    c.hole = .Ties
+    assert exchange_call(c, names) is .None
+}
+
+test "range exchange spans signed extrema and validates sorted batches and null placement" {
+    assert exchange_bounds(std.i64.MIN, std.i64.MAX, 2) == [-1]
+    assert exchange_bounds(-10, 10, 4) == [-5, 0, 5]
+    let order = ExchangeOrder { bounds: [-1], keys: [
+        exec.SortKey { id: 1, descending: true, nulls_first: true },
+        exec.SortKey { id: 0, descending: false, nulls_first: false },
+    ] }
+    let a = exec.Rows.of(4, [
+        exec.Col { typ: .Int, vals: [60, 3, 4, 7] },
+        exec.Col { typ: .Int, vals: [12, std.i64.MAX, 0, 0], nulls: true, valid: [14] },
+    ])
+    let prev: Vec<Option<i64>> = []
+    let texts: Vec<Vec<u8>> = []
+    verify_range(mut prev, mut texts, a, order, 0)?
+    assert prev == [.Some(0), .Some(7)]
+    let b = exec.Rows.of(1, [exec.Col { typ: .Int, vals: [6] }, exec.Col { typ: .Int, vals: [0] }])
+    assert (try verify_range(mut prev, mut texts, b, order, 0)) is .Err(.Query { what: "distributed range out of order", .. })
+    b.cols[1].vals[0] = -1
+    assert (try verify_range(mut prev, mut texts, b, order, 0)) is .Err(.Query { what: "distributed sort row outside its range", .. })
+    prev.clear()
+    verify_range(mut prev, mut texts, b, order, 1)?
+    b.cols[1].vals[0] = std.i64.MIN
+    verify_range(mut prev, mut texts, b, order, 1)?
+}
+
+test "constant window offsets keep their units on the partition owner" {
+    let c = exec.WindowCall { id: 7, kind: .Aggregate(.Sum), partition: [0], args: [1],
+        order: [exec.SortKey { id: 2, descending: true, nulls_first: false }], from: .Group(-2), to: .Peers }
+    assert exchange_frame(c) == .Some("GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW")
+    c.from = .Near { by: 0, months: 0 }
+    assert exchange_frame(c) == .Some("RANGE BETWEEN CURRENT ROW AND CURRENT ROW")
+    c.from = .Group(0)
+    assert exchange_frame(c) == .Some("GROUPS BETWEEN CURRENT ROW AND CURRENT ROW")
+    c.from = .Near { by: -2, months: 0 }
+    c.to = .Near { by: 5, months: 0 }
+    assert exchange_frame(c) == .Some("RANGE BETWEEN 2 PRECEDING AND 5 FOLLOWING")
+    c.from = .Start
+    c.to = .Row(4)
+    assert exchange_frame(c) == .Some("ROWS BETWEEN UNBOUNDED PRECEDING AND 4 FOLLOWING")
+}

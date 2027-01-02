@@ -1,0 +1,113 @@
+namespace engine
+
+test "sparse left join counts group raw orders on the owner before matching duplicate customers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let r = count_fixture(24000)
+        let keep = exec.Ex.call2(.NotEq, .Bool, exec.Ex.col(3, .Int), exec.Ex.int(0))
+        let input = count_join_input(JoinInfo { kind: .Left, on: [level(1, 0, .Int), move keep] })
+        let .Some(plan) = reduce_join(r, input, count_join_agg(), 2) else { assert false; return }
+        assert !plan.merge_counts && plan.owner_count is .Some(_) && plan.inputs[1].ids == [1, 2, 3]
+        assert owner_relay(plan, 0, 1).kind == "group"
+        let left = Destination { rows: 6, files: ["customers.parquet"] }
+        let right = Destination { rows: 8, files: ["orders.parquet"] }
+        let jobs = owner_tasks(plan, [[left.clone(), right.clone()], [left.clone(), Destination {}]])?
+        assert jobs.len() == 2 && jobs[0].max_rows == 6 && jobs[1].max_rows == 6
+        let customers = "(values (7),(7),(8),(9),(null),(null)) as l(c0)"
+        let orders = "(values (7,10,1),(7,11,1),(7,null,1),(7,19,0),(8,null,1),(7,12,1),(null,13,1),(9,90,null))"
+        let source = input_source(left, "l", plan.inputs[0])
+        let build = input_source(right, "s", plan.inputs[1])
+        let counts = jobs[0].sql.replace(source, customers).replace(build, "$orders as s(c0,c1,c2)")
+        assert answer("$counts order by 1 nulls last")? == "7,6,2;8,0,1;9,0,1;NULL,0,2"
+        let empty = jobs[1].sql.replace(source, customers)
+        assert answer("$empty order by 1 nulls last")? == "7,0,2;8,0,1;9,0,1;NULL,0,2"
+        let visible = "select c0, c1 from ($counts) t order by 1 nulls last"
+        r.opt.off = scan.shortcut_bit("early-groups") ?? 0
+        let .Some(raw) = reduce_join(r, input, count_join_agg(), 2) else { assert false; return }
+        assert !counted_join(raw)
+        let original = owner_statement(raw, "$customers left join $orders as r(c0,c1,c2) ${raw.tail}")?
+        assert answer(visible)? == answer("select c0, c1 from ($original) t order by 1 nulls last")?
+    }
+}
+
+test "order selectivity changes count placement without pruning preserved owners" {
+    provide { std.tasks.PoolTasks } {
+        let r = count_fixture()
+        let join = JoinInfo { kind: .Left, on: [level(0, 1, .Int)] }
+        let .Some(full) = reduce_join(r, count_join_input(join), count_join_agg(), 2) else { assert false; return }
+        assert full.merge_counts
+        join.on.push(exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(3, .Int)))
+        let .Some(few) = reduce_join(r, count_join_input(join), count_join_agg(), 2) else { assert false; return }
+        assert few.owner_count is .Some(_) && !few.merge_counts
+        let left = Destination { rows: 3, files: ["a"] }
+        let routes: Vec<Vec<Destination>> = [[left.clone(), Destination {}], [left.clone(), Destination { rows: 1, files: ["b"] }]]
+        for plan in [move full, move few] {
+            let jobs = owner_tasks(plan, routes)?
+            assert jobs.len() == 2 && jobs[0].worker == 0 && jobs[1].worker == 1
+            assert jobs[0].max_rows == 3 && jobs[1].max_rows == 3
+            assert (try verify_owner_complete(ExchangeReply { accounted: 2 }, jobs[0], plan)).is_err()
+        }
+    }
+}
+
+/// A producer writes one row per customer. The histogram reads only the count
+/// column, even when it has to retain the full physical hash layout.
+priv fn spill_customer_counts(mut t: ExchangeTable, dir: str, start: u64, move counts: Vec<i64>)
+    needs { std.sys.Fs } fails { exec.Error, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    let n = counts.len()
+    let batch = exec.Rows.of(n, [
+        exec.Col { typ: .Int, vals: [(i + start).to_i64() for i in 0..n] },
+        exec.Col { typ: .Int, vals: move counts },
+    ])
+    let s = exchange_spill(dir, [1], 2, 2, 1_048_576)?
+    spill_exchange(mut s, batch)?
+    finish_spill(mut s)?
+    t.rows += n
+    t.bytes += s.bytes
+    for i in 0..2u64 {
+        t.parts[i].rows += s.rows[i]
+        t.parts[i].files.append_cloned(s.paths[i])
+    }
+}
+
+test "the last customer count producer overflows one histogram owner and both sealed runs are read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let r = count_fixture()
+        let .Some(w) = WorkerPool.new(["https://a", "https://b"], "") else { assert false; return }
+        assert w.exchange("/runs", 256, true)
+        assert w.enable_chains()
+        w.configure_stages(StagePolicies { adaptive_stages: true })
+        r.distributed = .Some(Box.new(w.clone()))
+        r.ctx.limit_memory(268_435_456, dir)
+        let join = JoinInfo { kind: .Left, on: [level(0, 1, .Int)] }
+        let .Some(g) = remote_graph(r, graph_customer_counts(0, join)) else { assert false; return }
+        assert g.stages.len() == 2 && g.stages[0].merge_counts
+        let histogram: view ExchangePlan = g.stages[1]
+        let table = ExchangeTable {
+            ids: [5, 6], types: [.Int, .Int], keys: [1], rows: 0, bytes: 0, parts: [Destination {}, Destination {}],
+        }
+        spill_customer_counts(mut table, "$dir/first", 0, [i.to_i64() for i in 0..4096u64])?
+        assert coalesce_remote([table.clone()], false, r.ctx.memory())
+        spill_customer_counts(mut table, "$dir/last", 4096, [0, 4096])?
+        assert table.bytes < 1_048_576 && !coalesce_remote([table.clone()], false, r.ctx.memory())
+        let run = RemoteRun { tables: [move table] }
+        let held = RemoteRetention { readers: [1] }
+        let reads = RemoteReads {}
+        let trace: Vec<str> = []
+        let inputs = remote_inputs(mut run, w, dir, histogram, r.ctx, pool)?
+        let routes = remote_routes(mut run, w, dir, histogram, move inputs, r.ctx, pool, mut trace, mut held, mut reads)?
+        let jobs = owner_tasks(histogram, routes)?
+        assert jobs.len() == 2 && jobs[0].max_rows + jobs[1].max_rows == 4098
+        assert jobs[0].max_rows <= 4096 && jobs[1].max_rows <= 4096
+        let result = "(${jobs[0].sql} union all ${jobs[1].sql}) t"
+        assert told_in(dir, "select count(*), count(distinct c0), min(c0), max(c0), sum(c1), sum(c2) from $result")? ==
+            ["4097|4097|0|4096|4098|4098"]
+        assert told_in(dir, "select * from $result where c1 <> 1")? == ["0|2|2"]
+    }
+}

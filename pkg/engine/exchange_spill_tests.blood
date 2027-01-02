@@ -1,0 +1,167 @@
+namespace engine
+
+test "SQL-equivalent double keys have one owner across IEEE encodings" {
+    let keys = exec.Col { typ: .Double, vals: [
+        0, std.i64.MIN, 0x7ff0_0000_0000_0001, 0x7ff8_0000_0000_0000, -1,
+    ] }
+    let rows = exec.Rows.of(5, [move keys])
+    let buckets = exchange_buckets(256)
+    assert exchange_owner(rows, 0, [0], buckets) == exchange_owner(rows, 1, [0], buckets)
+    for i in 3..5 { assert exchange_owner(rows, 2, [0], buckets) == exchange_owner(rows, i, [0], buckets) }
+}
+
+test "exchange v1 hashes composite BIGINT keys in order and ignores the payload of nulls" {
+    let a = exec.Col { typ: .Int, vals: [11, 12, 0, -1, 0, std.i64.MIN, -91, 0, 87], nulls: true, valid: [252] }
+    let b = exec.Col { typ: .Int, vals: [22, 0, 5, 0, -1, std.i64.MAX, 12, 0, 64], nulls: true, valid: [250] }
+    let rows = exec.Rows.of(9, [move b, move a])
+    let buckets: Vec<u64> = [k for k in 0..256u64]
+    let got: Vec<u64> = [exchange_owner(rows, i, [1, 0], buckets) for i in 0..rows.n]
+    assert got == [92, 3, 247, 9, 124, 232, 201, 216, 92]
+    let spill = exchange_spill("/attempt", [1, 0], 2, 3, 0)?
+    assert spill.buckets.len() == 256
+    for i in 0..rows.n { assert exchange_owner(rows, i, spill.keys, spill.buckets) == got[i] % 3 }
+}
+
+test "exchange coalesces batches by owner and preserves duplicates, nulls and signed extremes in Parquet" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let s = exchange_spill(dir, [0], 2, 4, 1_000_000)?
+        let k = exec.Col { typ: .Int, vals: [0, -1, 0, -1, 0], nulls: true, valid: [27] }
+        let v = exec.Col { typ: .Int, vals: [std.i64.MIN, 7, std.i64.MAX, 42, 0], nulls: true, valid: [15] }
+        let batch = exec.Rows.of(5, [move k, move v])
+        spill_exchange(mut s, batch)?
+        spill_exchange(mut s, batch)?
+        finish_spill(mut s)?
+        assert s.closed && s.rows == [0, 6, 0, 4]
+        assert s.paths[0].len() == 0 && s.paths[1].len() == 1 && s.paths[2].len() == 0 && s.paths[3].len() == 1
+        let p = quoted_text(s.paths[1][0])
+        let q = quoted_text(s.paths[3][0])
+        assert told_in(dir, "select c0, c1, typeof(c1) from $p order by c1")? == [
+            "-1|7|BIGINT", "-1|7|BIGINT", "-1|42|BIGINT", "-1|42|BIGINT",
+            "NULL|9223372036854775807|BIGINT", "NULL|9223372036854775807|BIGINT"
+        ]
+        assert told_in(dir, "select c0, c1 from $q order by c1 nulls last")? == [
+            "0|-9223372036854775808", "0|-9223372036854775808", "0|NULL", "0|NULL"
+        ]
+        assert s.bytes == std.sys.Fs.stat(s.paths[1][0])?.len + std.sys.Fs.stat(s.paths[3][0])?.len
+        assert (try spill_exchange(mut s, batch)) is .Err(_)
+        assert (try finish_spill(mut s)) is .Err(_)
+    }
+}
+
+test "a hot group stays on one owner across the buffer limit and an unaligned validity bitmap" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let s = exchange_spill(dir, [0], 2, 3, 10_000_000)?
+        let first = exec.Rows.of(1, [exec.Col { typ: .Int, vals: [0] }, exec.Col { typ: .Int, vals: [777] }])
+        spill_exchange(mut s, first)?
+        let vals = exec.Col.new(.Int, 0)
+        for i in 0..EXCHANGE_ROWS + 2 { vals.add_one(if i % 2 == 0 { .Some(i.to_i64()) } else { .None }) }
+        let k = exec.Col { typ: .Int, vals: Vec.filled<i64>(EXCHANGE_ROWS + 2, 0) }
+        let batch = exec.Rows.of(EXCHANGE_ROWS + 2, [move k, move vals])
+        spill_exchange(mut s, batch)?
+        assert s.pending.n == 3 && s.rows == [0, EXCHANGE_ROWS, 0] && s.paths[1].len() == 1
+        finish_spill(mut s)?
+        assert s.rows == [0, EXCHANGE_ROWS + 3, 0] && s.paths[1].len() == 2
+        let files = std.text.join([quoted_text(p) for p in s.paths[1]], ", ")
+        assert told_in(dir, "select c0, count(*), count(c1), min(c1), max(c1) from read_parquet([$files]) group by c0")? == ["0|65539|32770|0|65536"]
+        assert told_in(dir, "select c1 from ${quoted_text(s.paths[1][1])} order by c1 nulls last")? == ["65536", "NULL", "NULL"]
+    }
+}
+
+test "empty exchange destinations need no files or space and invalid layouts fail before writing" {
+    provide { std.sys.SystemFs } {
+        assert (try exchange_spill("/unused", [], 1, 2, 0)) is .Err(_)
+        assert (try exchange_spill("/unused", [0], 1, 0, 0)) is .Err(_)
+        assert (try exchange_spill("/unused", [1], 1, 2, 0)) is .Err(_)
+        let s = exchange_spill("/unused", [0], 1, 2, 0)?
+        spill_exchange(mut s, exec.Rows.of(0, [exec.Col.new(.Int, 0)]))?
+        finish_spill(mut s)?
+        assert s.bytes == 0 && s.rows == [0, 0] && s.paths == [[], []]
+        let bad = exchange_spill("/unused", [0], 1, 2, 0)?
+        let wide = exec.Rows.of(1, [exec.Col { typ: .Int, vals: [0], high: [1] }])
+        assert (try spill_exchange(mut bad, wide)) is .Err(_)
+        assert (try finish_spill(mut bad)) is .Err(_)
+    }
+}
+
+test "exchange quota counts full files across destinations and retries cannot overwrite a run" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let batch = exec.Rows.of(2, [exec.Col { typ: .Int, vals: [48, 0] }])
+        let first = exchange_spill(dir, [0], 1, 2, 100_000)?
+        spill_exchange(mut first, batch)?
+        finish_spill(mut first)?
+        let original = std.sys.Fs.read(first.paths[0][0])?
+        let duplicate = exchange_spill(dir, [0], 1, 2, 100_000)?
+        spill_exchange(mut duplicate, exec.Rows.of(1, [exec.Col { typ: .Int, vals: [std.i64.MIN] }]))?
+        assert (try finish_spill(mut duplicate)) is .Err(.Disk { .. })
+        assert duplicate.bytes == 0 && duplicate.rows == [0, 0]
+        assert std.sys.Fs.read(first.paths[0][0])? == original
+        std.sys.Fs.make_dir_all("$dir/limited")?
+        let limited = exchange_spill("$dir/limited", [0], 1, 2, first.bytes - 1)?
+        spill_exchange(mut limited, batch)?
+        assert (try finish_spill(mut limited)) is .Err(.Disk { .. })
+        assert !limited.closed && limited.bytes == original.len() && limited.rows == [1, 0] && limited.paths[1].len() == 0
+        assert std.sys.Fs.list("$dir/limited")?.len() == 1
+        assert (try finish_spill(mut limited)) is .Err(_)
+    }
+}
+
+test "the same UTF-8 key hashes identically across unrelated Arrow dictionaries" {
+    let buckets: Vec<u64> = [i for i in 0..256u64]
+    let schema = arrow.Schema.new([arrow.Field.new("c0", .Utf8, true)])
+    let owners: Vec<u64> = []
+    for first in ["猫", "other"] {
+        let values = arrow.StringBuilder.new()
+        values.append(first)?
+        values.append("猫")?
+        values.append("")?
+        values.append_null()
+        let batch = arrow.RecordBatch.new(schema.clone(), [values.finish()])?
+        let wire = arrow.write_stream(schema, [batch])?
+        let (rows, words) = decode_frame(wire.view_of(), [.Text])?
+        assert rows.cols[0].vals[1] == (if first == "猫" { 0 } else { 1 })
+        assert rows.cols[0].has(2) && !rows.cols[0].has(3)
+        owners.push(exchange_owner(rows, 1, [0], buckets, words))
+    }
+    assert owners.len() == 2 && owners[0] == owners[1]
+}
+
+test "a group frame can contain a narrow interval of the grouping hash" {
+    let schema = arrow.Schema.new([arrow.Field.new("c0", .Utf8, true)])
+    let values = arrow.StringBuilder.new()
+    let kept: Vec<str> = []
+    for i in 0..20000u64 {
+        let word: str = "group-$i"
+        if parquet.hash_string(word) >> 60 != 0 { continue }
+        values.append(word)?
+        kept.push(move word)
+    }
+    assert kept.len() > 1000
+    for word in kept { values.append(word)? }
+    values.append_null()
+    let wire = arrow.write_stream(schema, [arrow.RecordBatch.new(schema.clone(), [values.finish()])?])?
+    let (rows, words) = decode_frame(wire.view_of(), [.Text])?
+    assert words[0].len() == kept.len() && !rows.cols[0].has(kept.len() * 2)
+    for i in 0..kept.len() {
+        assert rows.cols[0].vals[i] == i.to_i64() && rows.cols[0].vals[i + kept.len()] == i.to_i64()
+        assert std.text.from_utf8(words[0].at(i).to_vec())? == kept[i]
+    }
+}
+
+test "the owner sees typed nulls for every column of an empty join input" {
+    let src = partition_source(Destination {}, "r", [.Int, .Text, .Date, .Timestamp, .Time])
+    assert src.contains("CAST(NULL AS DATE) AS c2") && src.contains("CAST(NULL AS TIMESTAMP) AS c3")
+    let _ = sql.parse("SELECT * FROM $src")?
+    assert bound_literal(.Date, -1) == .Some("CAST('1969-12-31' AS DATE)")
+    assert bound_literal(.Date, std.i64.MAX) is .None
+    assert bound_literal(.Time, -1) is .None
+    assert bound_literal(.Timestamp, -1) == .Some("CAST('1969-12-31 23:59:59.999999' AS TIMESTAMP)")
+}

@@ -1,6 +1,7 @@
 """Exercise a built driver against Apache's C ABI and optionally through its Python driver manager."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -70,6 +71,8 @@ def main():
             subprocess.run([probe, args.driver.resolve(), url, args.iceblood.resolve()], check=True, timeout=60)
             if args.manager:
                 check_manager(args.driver.resolve(), url, args.iceblood.resolve())
+                subprocess.run([sys.executable, HERE / "check_results.py", url], check=True, timeout=60,
+                               env={**os.environ, "ICEBLOOD_ADBC": str(args.driver.resolve())})
         finally:
             for server in servers:
                 server.terminate()

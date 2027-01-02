@@ -1,0 +1,148 @@
+/// Readers register separately from the immutable publication head. Once
+/// retirement wins, no later registration can pass the second head read.
+namespace engine
+
+priv const RESULT_PIN_MS: u64 = 3_600_000
+
+priv fn result_pin_live(start: u64, now: u64) -> bool {
+    now >= start && now - start < RESULT_PIN_MS * 1_000_000
+}
+
+priv fn result_delivery_check(pool: objstore.Pool, pin: Option<u64>) needs { std.sys.Clock } fails { Error } {
+    if pool.stopped() || pool.was_cancelled() { fail .Scan { error: .Cancelled } }
+    if pin is .Some(start) && !result_pin_live(start, std.sys.Clock.now()) { fail said("durable result reader pin expired") }
+}
+
+priv fn result_readers(w: WorkerPool, pool: objstore.Pool, budget: Option<QuerySweepBudget>) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let dir = "${w.object_root}/readers"
+    let after = ""
+    loop {
+        check_sweep_budget(pool, budget)?
+        let (files, next) = pool.recovery_page(dir, after) catch { e => fail said(objstore.error_text(e)) }
+        for file in files {
+            check_sweep_budget(pool, budget)?
+            after = file.url[dir.len() + 1..file.url.len()].clone()
+            if !partition_id(after) { fail said("invalid durable result reader") }
+            let .Some(pin) = pool.tagged_object(file.url, 32) catch { e => fail said(objstore.error_text(e)) } else { continue }
+            if pin.body != std.bytes.of_str(after) { fail said("invalid durable result pin") }
+            let age = pool.object_age_ms(file.url, pin.tag) catch { e => fail said(objstore.error_text(e)) }
+            if age < RESULT_PIN_MS { return true }
+            // Only the old registration may be reclaimed. A failed HEAD
+            // is never evidence that the reader has timed out.
+            let old = objstore.Found { url: file.url.clone(), size: 32, changed: .None, tag: pin.tag.clone() }
+            check_sweep_budget(pool, budget)?
+            pool.remove_listed_object(old) catch { e => fail said(objstore.error_text(e)) }
+        }
+        if next.len() == 0 { return false }
+    }
+}
+
+/// The validator covers policy, generation and descriptor. Check the
+/// binding explicitly too, including on stores returning a reused ETag.
+priv fn same_result(a: ObservedHead, b: ObservedHead) -> bool {
+    !expired_head(b.state) && a.tag == b.tag && a.state.revision == b.state.revision &&
+        a.state.identity == b.state.identity && a.state.generation == b.state.generation &&
+        record_digest(a.state, "result") is .Some(digest) && record_digest(b.state, "result") == .Some(digest.clone()) &&
+        a.state.result_policy == b.state.result_policy
+}
+
+priv fn confirm_result(w: WorkerPool, pool: objstore.Pool, first: ObservedHead, published: Option<u64>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let current = require_head(w, pool) catch { e => fail located("", e) }
+    if !same_result(first, current) { fail said("published result changed during delivery") }
+    check_replay_window(w, current, pool, published) catch { e => fail located("", e) }
+}
+
+/// Each CLI attachment starts at byte zero. Only a successful write moves
+/// the cursor. After the first write the private, verified CSV is sufficient
+/// to finish without admitting a new read of the remote result.
+priv fn stream_object_result(w: WorkerPool, pool: objstore.Pool, head: ObservedHead, done: QueryResult,
+    path: str, pin: Option<u64>, published: Option<u64>, capacity: ResultCapacity)
+    needs { std.sys.Fs, std.sys.Stdio, objstore.Host } fails { Error, std.sys.IoError }
+{
+    // Only the private scratch copy is unlinked. A blocked pipe can outlive
+    // the signal grace period, in which case exit closes this descriptor.
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !std.os.windows() { std.sys.Fs.remove(path)? }
+    let at: u64 = 0
+    loop {
+        result_delivery_check(pool, .None)?
+        let n = std.num.min(1_048_576, done.bytes - at)
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < n {
+            let more = std.sys.Fs.read_at(fd, at + bytes.len(), n - bytes.len(), mut bytes)?
+            if more == 0 { fail said("short durable result during delivery") }
+        }
+        // Include empty output. The successful exit itself is observable.
+        if at == 0 {
+            confirm_result(w, pool, head, published)?
+            result_delivery_check(pool, pin)?
+            start_result_output(capacity)
+            // Pair with the signal watcher's stop followed by in_output.
+            result_delivery_check(pool, .None)?
+        }
+        if n > 0 { std.sys.Stdio.write_out(bytes.view_of())? }
+        at += n
+        if at == done.bytes { break }
+    }
+    result_delivery_check(pool, .None)?
+}
+
+priv fn deliver_object_result(w: WorkerPool, pending: str, pool: objstore.Pool, before_publish: u64, capacity: ResultCapacity)
+    needs { std.sys.Fs, std.sys.Stdio, objstore.Host } fails { Error, std.sys.IoError }
+{
+    let (head, done, path, pin, published) = stage_object_result(w, pending, pool, before_publish, capacity)?
+    pool.heed()
+    defer pool.unheed()
+    stream_object_result(w, pool, head, done, path, pin, published, capacity)?
+}
+
+/// Keep the pin through the last read and checksum, then release it before
+/// final admission. Retirement in the gap is detected by confirm_result.
+priv fn stage_object_result(w: WorkerPool, pending: str, pool: objstore.Pool, before_publish: u64, capacity: ResultCapacity)
+    -> (ObservedHead, QueryResult, str, Option<u64>, Option<u64>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let pin: Option<u64> = .None
+    let key = "${w.object_root}/readers/${w.generation}"
+    defer {
+        // Unheed first so a cancelled transfer can still retire its pin.
+        // An unavailable store leaves the marker to the bounded pin sweep.
+        if pin is .Some(_) { pool.retire_cleanup_marker(key, w.generation) ?? () }
+    }
+    pool.heed()
+    defer pool.unheed()
+    result_delivery_check(pool, .None)?
+    let head = require_head(w, pool) catch { e => fail located("", e) }
+    let published: Option<u64> = .None
+    if pending.len() > 0 {
+        if head.state.generation != w.generation { fail said("stale result publisher") }
+        published = .Some(before_publish)
+    }
+    check_replay_window(w, head, pool, published) catch { e => fail located("", e) }
+    if head.state.result_policy is .Some(policy) && policy.cutoff == RESULT_CUTOFF && policy.retain_ms > 0 {
+        if !partition_id(w.generation) { fail said("invalid durable reader generation") }
+        let started = std.sys.Clock.now()
+        let made = pool.compare_object(key, "", std.bytes.of_str(w.generation)) catch { e => fail said(objstore.error_text(e)) }
+        if !made { fail said("duplicate durable reader generation") }
+        pin = .Some(started)
+    }
+    if pin is .Some(_) { confirm_result(w, pool, head, published)? }
+    result_delivery_check(pool, pin)?
+    let done = validated_answer(w, head.state, pool) catch { e => fail located("", e) }
+    capacity.reserve(w, done.bytes)?
+    let path = "${w.checkpoint_root()}/answer-${done.generation}.csv"
+    if pending.len() == 0 {
+        let f = SavedFile { bytes: done.bytes, digest: done.digest.clone() }
+        result_delivery_check(pool, pin)?
+        get_checkpoint(pool, "${w.object_root}/answer-${done.generation}.csv", path, f) catch { e => fail located("", e) }
+    } else if path != pending { fail said("wrong published result path") }
+    result_delivery_check(pool, pin)?
+    let digest = file_sum(path, done.bytes, .Some(pool)) catch { e => fail located("", e) }
+    if digest != done.digest { fail said("wrong durable result checksum") }
+    (move head, move done, move path, pin, published)
+}

@@ -46,6 +46,7 @@ REST catalogs, and each part is percent-encoded. A table's own schema is that of
 | `Authorization: Bearer TOKEN` | The server's token, or a token or key of [`--auth-config`](authentication.md). Required on every request when the server has either |
 | `Authorization: Basic CREDENTIALS` | A [user and a password](authentication.md#users-and-passwords) |
 | `Accept: application/vnd.apache.arrow.stream; codecs="zstd, lz4"` | The compression the client can read, best first. Without `codecs`, buffers aren't compressed |
+| `Iceblood-Batch-Bytes: 8388608` | Cut batches to about this many bytes. One row can have more. Left to the server when absent |
 | `Iceblood-Max-Streams: 8` | How many streams the client will read side by side. 1 when absent |
 | `Iceblood-Query-Id: ID` | An id for the query, chosen by the client so that it can cancel before the answer starts. 1 to 64 letters, digits, `-` and `_`, and hard to guess: an id is a key to its result. The server makes one when absent |
 | `Iceblood-Transaction: ID` | Runs the request in this transaction. Applies to `/v1/query`, `/v1/schema`, `/v1/namespaces`, `/v1/tables`, and `/v1/upload` |

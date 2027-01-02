@@ -1,0 +1,218 @@
+namespace engine
+
+test "cancellation removes selections, preserves cleanup evidence and fences a late result" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let h = JournalHead { identity: "request", generation: a.clone(), revision: 7, lease_ms: 5000,
+        records: [JournalRef { name: "snapshots", digest: journal_hash("inputs") },
+            JournalRef { name: "owner-0", digest: journal_hash("batch") },
+            JournalRef { name: "write-base", digest: journal_hash("base") },
+            JournalRef { name: "create-target", digest: journal_hash("target") }] }
+    assert cancellation_outcome(h, a)? is .None
+    assert (try cancellation_outcome(h, b)).is_err()
+    let bytes = head_bytes(cancellation_head(h, b)?)?
+    let observed = objstore.Reply { status: 200, body: bytes.clone(), tag: "cancel" }
+    assert resolve_head("running", bytes, .Some(observed.clone()))? == .Applied
+    let late = h.clone()
+    late.records.push(JournalRef { name: "write-decision", digest: journal_hash("decision") })
+    advance_head(mut late)?
+    assert resolve_head("running", head_bytes(move late)?, .Some(move observed))? == .Reobserve
+    let closed = parse_head(move bytes)?
+    assert expired_head(closed) && cancelled_head(closed) && !result_expired(closed)
+    assert closed.generation == b && closed.revision == 8
+    assert (try check_cancelled_request(closed, h.identity)) is .Err(.Query { what: "durable query cancelled", .. })
+    assert (try check_cancelled_request(closed, "other")) is .Err(.Query { what: "durable query request mismatch", .. })
+    assert cancellation_outcome(closed, a)? == .Some(.Cancelled)
+    assert closed.records.len() == 2 && record_digest(closed, "write-base") == .Some(journal_hash("base"))
+    assert record_digest(closed, "create-target") == .Some(journal_hash("target"))
+    assert (try compact_result(mut closed)).is_err()
+    assert (try tombstone(closed, a)).is_err()
+}
+
+test "a result or write decision wins a lost cancellation CAS, including after takeover and retirement" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let h = JournalHead { identity: "request", generation: a.clone(), revision: 7, lease_ms: 5000 }
+    let cancel = head_bytes(cancellation_head(h, b)?)?
+    h.generation = b.clone()
+    advance_head(mut h)?
+    h.records.push(JournalRef { name: "write-base", digest: journal_hash("base") })
+    h.records.push(JournalRef { name: "write-decision", digest: journal_hash("decision") })
+    let winner = objstore.Reply { status: 200, tag: "won", body: head_bytes(h.clone())? }
+    assert resolve_head("running", cancel, .Some(move winner))? == .Reobserve
+    assert cancellation_outcome(h, a)? == .Some(.WriteDecided)
+    assert (try cancellation_head(h, a)).is_err()
+    compact_result(mut h)?
+    h.records.push(JournalRef { name: "result", digest: journal_hash("answer") })
+    assert cancellation_outcome(h, b)? == .Some(.Published)
+    assert (try cancellation_head(h, a)).is_err()
+    let retired = result_tombstone(h, a)?
+    assert cancellation_outcome(retired, b)? == .Some(.Published)
+}
+
+test "a shared query resumes after transport loss but an explicit cancellation survives the coordinator lock" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: objstore.slashed(tmp.path()),
+            durable_id: "ffeeddccbbaa99887766554433221100", worker_writes: true }
+        let pending = ""
+        for i in 0..2 {
+            let held = w.claim_query()?
+            defer std.sys.Fs.close_quiet(move held)
+            pool.resume()
+            let path = w.begin_query("select 1", Start {}, pool)?
+            assert path != pending
+            pending = move path
+            pool.stop()
+            if i == 1 {
+                assert w.cancel_query(pool)? == .Cancelled
+                assert w.cancel_query(pool)? == .Cancelled
+            }
+        }
+        let third = w.claim_query()?
+        defer std.sys.Fs.close_quiet(move third)
+        assert (try w.begin_query("select 1", Start {}, pool)) is .Err(.Query { what: "durable query cancelled", .. })
+        assert load_record(w.checkpoint_root(), "result")? is .None
+    }
+}
+
+test "shared cancellation never revokes an existing decision or a published result" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: objstore.slashed(tmp.path()),
+            durable_id: "ffeeddccbbaa99887766554433221100", worker_writes: true, distributed_writes: true }
+        let held = w.claim_query()?
+        defer std.sys.Fs.close_quiet(move held)
+        let _ = w.begin_query("insert into t select 1", Start {}, pool)?
+        bind_journal(w, JournalEntry { name: "write-decision", attempt: w.generation.clone() }, "decision", pool)?
+        assert w.cancel_query(pool)? == .WriteDecided
+        let done = QueryResult { query: w.durable_id.clone(), generation: w.generation.clone(), bytes: 0, digest: journal_hash("") }
+        bind_journal(w, JournalEntry { name: "result", attempt: w.generation.clone() }, std.json.encode(done), pool)?
+        assert w.cancel_query(pool)? == .Published
+        assert read_journal(w, "write-decision", pool)? == .Some("decision")
+        assert read_journal(w, "cancelled", pool)? is .None
+    }
+}
+
+test "shared cancellation fences the v1 request before snapshots and upgrades a separate cancellation" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let text = "insert into t select 1"
+        let start = Start { folder: "/tables" }
+        for legacy in [false, true] {
+            let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: objstore.slashed(tmp.path()),
+                durable_id: if legacy { "11111111111111111111111111111111" } else { "22222222222222222222222222222222" },
+                worker_writes: true, distributed_writes: true }
+            let held = w.claim_query()?
+            defer std.sys.Fs.close_quiet(move held)
+            let root = w.checkpoint_root()
+            let _ = w.begin_query(text, start, pool)?
+            let identity = query_identity(w, text, start, 2, true)
+            assert load_record(root, "request")? == .Some(identity.clone())
+            if legacy {
+                install_record(root, JournalEntry { name: "cancelled", attempt: w.generation.clone() }, journal_hash(identity))?
+            } else {
+                assert w.cancel_query(pool)? == .Cancelled
+            }
+            assert (try w.begin_query(text, start, pool)) is .Err(.Query { what: "durable query cancelled", .. })
+            assert (try w.begin_query("$text ", start, pool)) is .Err(.Query { what: "durable query request mismatch", .. })
+            // The v1 coordinator binds exactly this request before running.
+            let old = JournalEntry { name: "request", attempt: w.generation.clone() }
+            assert (try bind_record(root, old, identity)) is .Err(.Query { what: "durable query request mismatch", .. })
+            assert load_record(root, "snapshots")? is .None && load_record(root, "result")? is .None
+        }
+    }
+}
+
+test "cancelling a retry before dispatch releases an older undecided reservation and permits maintenance" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let dir = "$root/t"
+        let table = ledger.new_folder(ledger.NewTable { name: ["t"],
+            columns: [ledger.NewColumn { name: "a", typ: ledger.Shape.One { name: "long" } }] }, dir)?
+        ledger.create_empty(mut table, pool)?
+        let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: root.clone(),
+            durable_id: "ffeeddccbbaa99887766554433221100", worker_writes: true, distributed_writes: true }
+        let text = "insert into t select 1"
+        let start = Start { folder: root.clone(), bare: true }
+        let marker = ledger.pending_write_path(dir, w.durable_id)
+        {
+            let lock = w.claim_query()?
+            defer std.sys.Fs.close_quiet(move lock)
+            let _ = w.begin_query(text, start, pool)?
+            let d = WriteDecision { query: w.durable_id.clone(), dir: dir.clone(), base: write_base(table)?,
+                version: 1, rows: 1, files: [], metadata: "" }
+            bind_record(w.checkpoint_root(), JournalEntry { name: "write-base", attempt: w.generation.clone() }, d.base)?
+            reserve_pending(w, d, std.json.encode(d), pool)?
+            // A journal predating write-target retained only the base and owner.
+            std.sys.Fs.remove("${w.checkpoint_root()}/write-target")?
+        }
+        assert (try ledger.drop_folder(table, pool)) is .Err(.Wrong { .. })
+        let lock = w.claim_query()?
+        defer std.sys.Fs.close_quiet(move lock)
+        let lake = Lake.start(start)?
+        defer lake.close()
+        let _ = w.begin_query(text, start, pool, .Some(lake))?
+        pool.stop()
+        assert w.cancel_query(pool)? == .Cancelled
+        assert !std.sys.Fs.exists(marker)?
+        pool.resume()
+        assert ledger.drop_folder(table, pool)?
+        assert (try w.begin_query(text, start, pool)) is .Err(.Query { what: "durable query cancelled", .. })
+    }
+}
+
+test "a failed cancelled create cleanup stays fenced and only a matching retry retires both owned markers" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let w = WorkerPool { urls: ["a", "b"], token: "", exchange_dir: root.clone(),
+            durable_id: "ffeeddccbbaa99887766554433221100", worker_writes: true, distributed_writes: true }
+        let text = "create table t as select 1 as a"
+        let start = Start { folder: root.clone() }
+        let dir = "$root/t"
+        let lock = w.claim_query()?
+        defer std.sys.Fs.close_quiet(move lock)
+        let _ = w.begin_query(text, start, pool)?
+        let d = WriteDecision { query: w.durable_id.clone(), dir: dir.clone(), base: "${journal_hash(dir)}/0/create",
+            version: 0, rows: 1, files: [], metadata: "" }
+        bind_record(w.checkpoint_root(), JournalEntry { name: "write-base", attempt: w.generation.clone() }, d.base)?
+        reserve_pending(w, d, std.json.encode(d), pool)?
+        reserve_create(d, pool)?
+        let marker = ledger.pending_write_path(dir, w.durable_id)
+        let ours = std.sys.Fs.read(marker)?
+        let foreign = pending_proof("11111111111111111111111111111111", d.query, dir, journal_hash(std.json.encode(d)))
+        std.sys.Fs.write(marker, std.bytes.of_str(foreign))?
+        assert (try forget_undecided(w, dir, pool)).is_err()
+        pool.stop()
+        assert (try w.cancel_query(pool)) is .Err(.Query { what: "durable write reservation belongs to another decision", .. })
+        assert std.sys.Fs.read_text(marker)? == foreign && std.sys.Fs.exists(create_reservation(d))?
+        std.sys.Fs.write(marker, ours)?
+        assert (try w.begin_query("$text ", start, pool)) is .Err(.Query { what: "durable query request mismatch", .. })
+        assert std.sys.Fs.exists(marker)?
+        assert (try w.begin_query(text, start, pool)) is .Err(.Query { what: "durable query cancelled", .. })
+        assert !std.sys.Fs.exists(marker)? && !std.sys.Fs.exists(create_reservation(d))?
+        assert w.cancel_query(pool)? == .Cancelled
+    }
+}

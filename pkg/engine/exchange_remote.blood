@@ -1,0 +1,168 @@
+/// An immutable relation over complete runs on the shared exchange. A read
+/// owns its projection and cursor. Neither consumes the producer's files.
+/// The enclosing exchange owns all attempts until every reader has joined.
+namespace engine
+
+priv struct ExchangeTable {
+    priv ids: Vec<u64>,
+    priv types: Vec<exec.Type>,
+    priv keys: Vec<u64>,
+    priv version: u64 = RETAIN_VERSION,
+    priv parts: Vec<Destination>,
+    priv rows: u64,
+    priv bytes: u64,
+}
+
+/// View positions are checked against a sealed table at every read. If the
+/// input is empty, partition_source already emits the projected SQL types.
+priv fn input_source(d: Destination, alias: str, side: ExchangeInput) -> str {
+    if side.prior is .None || d.rows == 0 { return partition_source(d, alias, side.types) }
+    let items = ["src.c${side.positions[k]} AS c$k" for k in 0..side.positions.len()]
+    "(SELECT ${std.text.join(items, ", ")} FROM ${partition_source(d, "src", side.types)}) AS $alias"
+}
+
+/// Positions, including the order of compound keys, refer to the physical
+/// file columns. Aliases and projected column order are per reader.
+priv fn physical_keys(side: ExchangeInput) -> Vec<u64> fails { exec.Error } {
+    if side.prior is .None { return side.keys.clone() }
+    let keys: Vec<u64> = []
+    for k in side.keys {
+        if k >= side.positions.len() { fail wrong("invalid remote projection key") }
+        keys.push(side.positions[k])
+    }
+    if keys.len() == 0 || has_twice(keys) { fail wrong("invalid remote partition key") }
+    move keys
+}
+
+/// Only complete, versioned hash runs can participate in a fold. In
+/// particular, no file may hide behind a supposedly empty partition.
+priv fn valid_remote_table(t: ExchangeTable) -> bool {
+    if t.version != RETAIN_VERSION || t.parts.len() == 0 || t.parts.len() > EXCHANGE_BUCKETS ||
+        t.ids.len() != t.types.len() || has_twice(t.ids) || t.keys.len() == 0 || has_twice(t.keys) ||
+        !t.types.all(|typ: exec.Type| -> bool { exchange_value_type(typ) }) { return false }
+    for k in t.keys { if k >= t.types.len() { return false } }
+    let remaining = t.rows
+    for part in t.parts {
+        if part.rows > remaining || (part.rows == 0) != (part.files.len() == 0) { return false }
+        remaining -= part.rows
+    }
+    remaining == 0
+}
+
+priv fn check_remote_read(t: ExchangeTable, side: ExchangeInput, owners: u64) fails { exec.Error } {
+    if !valid_remote_table(t) || t.parts.len() != owners ||
+        side.types.len() != side.positions.len() || side.ids.len() != side.positions.len() {
+        fail wrong("remote table layout changed")
+    }
+    for i in 0..side.positions.len() {
+        let k = side.positions[i]
+        if k >= t.types.len() || t.types[k] != side.types[i] { fail wrong("remote table schema changed") }
+    }
+}
+
+/// Append exactly one input per owner, including typed empty partitions.
+/// Move this reader's file lists in physical partition and producer order.
+/// The original sealed inventory remains available to all other readers.
+priv fn remote_destinations(mut routes: Vec<Vec<Destination>>, move t: ExchangeTable, physical: u64, buckets: Vec<u64> = []) fails { exec.Error } {
+    let width = routes.len()
+    if width == 0 || t.parts.len() != physical {
+        fail wrong("incompatible remote owner width")
+    }
+    let canonical: Vec<u64> = if buckets.len() == 0 { exchange_buckets(width) } else { [] }
+    let target: view Vec<u64> = if buckets.len() == 0 { canonical } else { buckets }
+    let .Some(owners) = remote_partition_map(t, width, target) else { fail wrong("incompatible remote bucket map") }
+    let grouped: Vec<Destination> = [Destination {} for _ in 0..width]
+    let i: u64 = 0
+    for part in move t.parts {
+        let owner = owners[i]
+        grouped[owner].rows += part.rows
+        for file in move part.files { grouped[owner].files.push(move file) }
+        i += 1
+    }
+    let owner: u64 = 0
+    for d in move grouped {
+        routes[owner].push(move d)
+        owner += 1
+    }
+}
+
+priv fn remote_target(ids: Vec<u64>, types: Vec<exec.Type>, keys: Vec<u64>) -> ExchangeInput {
+    ExchangeInput { table: 0, producers: [], stats: scan.ScanStats {}, ids: ids.clone(), types: types.clone(), keys: keys.clone() }
+}
+
+priv fn remote_writer(move side: ExchangeInput, reuse: bool = false) -> ExchangePlan {
+    ExchangePlan { inputs: [move side], ids: [], types: [], kind: "materialize", items: [], tail: "", reuse: reuse }
+}
+
+/// All table materialization goes through the same task dispatcher as the
+/// regular exchange. Quota covers previous runs, including alternate layouts.
+priv fn remote_wave(w: WorkerPool, root: str, plan: ExchangePlan, move tasks: Vec<ExchangeTask>, cx: exec.Context,
+    pool: objstore.Pool, mut total: ExchangeTotals) -> ExchangeTable
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if total.bytes > w.exchange_bytes { fail wrong("remote table exceeds spill quota") }
+    // Scan grants already reflect the projected widths. Rehash and relay
+    // tasks have no producer list, so allocate their shares here.
+    if plan.inputs[0].producers.len() == 0 { divide_exchange_quota(mut tasks, w.exchange_bytes - total.bytes) }
+    let buckets = exchange_buckets(w.urls.len())
+    let made = exchange_wave(w, root, tasks, plan, buckets, cx, pool)?
+    for reply in made {
+        let .Some(s) = reply.spill else { fail wrong("missing remote spill") }
+        if s.failed || s.broadcast || s.keys != plan.inputs[0].keys { fail wrong("invalid remote hash layout") }
+    }
+    let routes = destinations(tasks, made, w.urls.len(), 1, buckets)?
+    let t = exchange_totals(made)
+    if t.bytes > w.exchange_bytes - total.bytes { fail wrong("remote table exceeds spill quota") }
+    total.bytes += t.bytes
+    total.tasks += t.tasks
+    total.restored += restored_count(made)
+    total.retries += t.retries
+    total.ipc += t.ipc
+    let side: view ExchangeInput = plan.inputs[0]
+    ExchangeTable {
+        ids: side.ids.clone(), types: side.types.clone(), keys: side.keys.clone(),
+        parts: [d[0].clone() for d in routes], rows: t.rows, bytes: t.bytes,
+    }
+}
+
+/// An incompatible reader never rewrites another reader's copy. Read the
+/// complete physical table with an explicit file list and verify multiplicity.
+priv fn remote_rehash(w: WorkerPool, root: str, t: ExchangeTable, keys: Vec<u64>, cx: exec.Context,
+    pool: objstore.Pool, mut total: ExchangeTotals) -> ExchangeTable
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let tasks: Vec<ExchangeTask> = []
+    for i in 0..t.parts.len() {
+        let d: view Destination = t.parts[i]
+        if d.rows == 0 { continue }
+        let sql = "SELECT * FROM ${partition_source(d, "src", t.types)}"
+        if sql.len() > WORKER_STATEMENT { fail wrong("remote rehash SQL exceeds 12 MiB") }
+        tasks.push(ExchangeTask { worker: i, sql: move sql, max_rows: d.rows, types: t.types.clone(), input: .Some(0) })
+    }
+    let writer = remote_writer(remote_target(t.ids, t.types, keys))
+    let copy = remote_wave(w, root, writer, move tasks, cx, pool, mut total)?
+    if copy.rows != t.rows { fail wrong("remote rehash lost rows") }
+    move copy
+}
+
+priv fn remote_store(w: WorkerPool, root: str, p: ExchangePlan, move owners: Vec<ExchangeTask>, width: u64, keys: Vec<u64>,
+    cx: exec.Context, pool: objstore.Pool, mut total: ExchangeTotals) -> ExchangeTable
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let reuse = w.reuse && width == w.urls.len() && p.check_keys == keys
+    let writer = remote_writer(remote_target(p.ids, p.types[0..p.ids.len()].to_vec(), keys), reuse)
+    let expected: u64 = 0
+    for task in mut owners {
+        expected = std.u64.saturating_add(expected, task.max_rows)
+        task.input = .Some(0)
+        // Row-local operators consume arbitrary layouts. Their statements
+        // produce only visible columns, already in the destination schema.
+        if p.kind is "project" | "filter" { continue }
+        task.relay = .Some(owner_relay(p, task.worker, width, w.urls.len()))
+    }
+    let t = remote_wave(w, root, writer, move owners, cx, pool, mut total)?
+    if (p.kind == "project" || (p.kind == "set" && p.tail == "UNION ALL")) && t.rows != expected {
+        fail wrong("remote stage lost input rows")
+    }
+    move t
+}

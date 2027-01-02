@@ -73,6 +73,8 @@ iceblood --mode trash --repeat 5 --cold --file q.sql             # time a query 
 | `--verify-files` | off | [Verify](parquet.md#verifying-files) page checksums, UTF-8 text and decimals of data files |
 | `--repeat N`, `--cold` | `1`, off | Run `N` times and print each time; `--cold` drops connections and in-memory caches between runs |
 
+`--distributed` and the options after it in `--help` belong to experimental [distributed queries](distributed.md).
+
 `--fetch-memory`, `--payload`, `--no-page-index`, and `--without` exist for experiments and tests, see [CLI tuning flags](performance.md#cli-tuning-flags).
 
 ## Environment variables

@@ -1,0 +1,207 @@
+/// Replay an unpublished dependency region only if no sibling reported
+/// a semantic or storage error. Immutable shuffle receipts bound the region.
+namespace engine
+
+/// A remote refusal forbids replay but must not hide a primary SQL error.
+priv fn exchange_failure_rank(e: exec.Error) -> u64 {
+    if e is .Scan { error: .Cancelled } { return 0 }
+    if e is .Retry(.Exchange) { return 1 }
+    if e is .Remote { error: cause, .. } && cause.kind == .Cancelled { return 2 }
+    3
+}
+
+priv fn exchange_failure(current: Option<exec.Error>, e: exec.Error) -> Option<exec.Error> {
+    if current is .Some(first) && exchange_failure_rank(first) >= exchange_failure_rank(e) {
+        return .Some(first.clone())
+    }
+    .Some(e.clone())
+}
+
+priv fn drop_early(cx: exec.Context, move owners: Vec<EarlyOwner>) needs { std.sys.Fs } fails { exec.Error } {
+    for owner in move owners {
+        if move owner.reply is .Some(reply) { cx.discard_batch(move reply.chunks)? }
+    }
+}
+
+/// Only the delivery address changes. A worker reading a shared input
+/// can recompute any partition, including an intermediate or final owner.
+/// Live shuffle may depend on private files. Table writes stay on their admitted workers.
+priv fn movable_exchange(w: WorkerPool) -> bool {
+    !w.stream_shuffle && !w.distributed_writes && (w.retry_exchange || w.durable_id.len() > 0)
+}
+
+priv fn exchange_peer(w: WorkerPool, worker: u64, retries: u64) -> u64 {
+    if movable_exchange(w) { return (worker + retries) % exchange_peers(w).len() }
+    worker
+}
+
+/// Only a connection or transport failure without a server answer qualifies.
+/// Client-side query deadlines, server refusals and SQL errors are terminal.
+priv fn unreachable_worker(w: WorkerPool, e: client.Error) -> bool {
+    retry_worker(e) || (movable_exchange(w) && e.status == 0 && e.kind == .Timeout && e.sqlstate is "08001" | "08006")
+}
+
+/// A single lost dependency must not send every task round the entire pool.
+/// At most two alternate workers, or one retry at the same pinned address.
+priv fn retry_exchange_task(w: WorkerPool, retries: u64, e: client.Error) -> bool {
+    let limit: u64 = if movable_exchange(w) { std.num.min(2, std.u64.saturating_sub(exchange_peers(w).len(), 1)) } else { 1 }
+    retries < limit && unreachable_worker(w, e)
+}
+
+/// How long a worker may say nothing at all before the coordinator asks whether it still
+/// runs the query, see [[client.QueryOptions.quiet_ns]]. A task itself has no time limit,
+/// as a query on one node has none: only a worker that is gone ends it.
+priv const WORKER_QUIET_NS: u64 = 15_000_000_000
+
+priv fn exchange_going(stop: client.Cancellation) fails { exec.Error } {
+    if stop.stopped() { fail .Scan { error: .Cancelled } }
+}
+
+/// A peer stopped by its sibling is secondary. A cancellation returned by
+/// the server is a terminal answer, even when a sibling lost its connection.
+priv fn exchange_retry(w: WorkerPool, task: ExchangeTask, reply: ExchangeReply, e: client.Error,
+    stop: client.Cancellation) fails { exec.Error }
+{
+    if e.status != 0 && e.kind == .Cancelled { fail .Remote { server: "distributed worker", error: e.clone() } }
+    if e.kind != .Cancelled && !unreachable_worker(w, e) { fail remote_error(e) }
+    exchange_going(stop)?
+    if e.kind == .Cancelled || reply.progress.declined { fail remote_error(e) }
+    if task.attempt.len() > 0 {
+        // A live consumer may already depend on this attempt. Only the
+        // coordinator can discard and restart the whole unpublished region.
+        if w.retry_exchange && w.stream_shuffle { fail .Retry(.Exchange) }
+        fail remote_error(e)
+    }
+    if !retry_exchange_task(w, reply.retries, e) { fail remote_error(e) }
+}
+
+/// Half to full jitter, using the lost attempt's random id. Neither wait
+/// exceeds the client's 20 ms cancellation polling interval.
+priv fn exchange_backoff(attempt: str, retries: u64) -> u64 {
+    let half: u64 = if retries == 0 { 5_000_000 } else { 10_000_000 }
+    half + std.hash.xxh64(std.bytes.of_str(attempt), retries) % half
+}
+
+/// A disk-backed writer publishes one immutable receipt. Losing a receipt
+/// invalidates every speculative reader of that attempt, but no sibling
+/// writer. In particular the prefix already produced by the previous stage
+/// stays outside this wave. Preserve task order, including failed slots.
+priv fn region_writers(w: WorkerPool, root: str, step: LaneStep, tasks: Vec<ExchangeTask>, prefix: u64,
+    cx: exec.Context, stop: client.Cancellation, readers: LaneProgress) -> Vec<Result<ExchangeReply, exec.Error>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let width = if step.writer_width > 0 { step.writer_width } else { step.width }
+    let out: Vec<Result<ExchangeReply, exec.Error>> = []
+    while prefix + out.len() < tasks.len() && !stop.stopped() {
+        let start = prefix + out.len()
+        let indices: Vec<u64> = [i for i in start..std.num.min(start + width, tasks.len())]
+        let batch = all_at_once<Result<ExchangeReply, exec.Error>>(indices, |i: u64| -> Result<ExchangeReply, exec.Error> {
+            let got = try run_exchange_task(w, root, i, tasks[i], step.plan, step.buckets, cx, stop)
+            if got is .Err(e) {
+                stop_exchange(readers.stop.stage)
+                if !(e is .Retry(.Exchange)) { stop_exchange(stop.stage) }
+            }
+            writer_done(readers.pending)
+            move got
+        })
+        for result in move batch { out.push(move result) }
+    }
+    move out
+}
+
+/// Join before dropping any attempt. A reader's SQL or storage failure
+/// precludes replay even if the corresponding writer also lost its link.
+priv fn region_attempt(w: WorkerPool, root: str, step: LaneStep, tasks: Vec<ExchangeTask>, prefix: u64,
+    cx: exec.Context, pool: objstore.Pool) -> (Vec<Result<ExchangeReply, exec.Error>>, Vec<EarlyOwner>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let writers = std.sync.Atomic.new(false)
+    let readers = std.sync.Atomic.new(false)
+    let pending = std.sync.Atomic.new(tasks.len() - prefix)
+    let stop = client.Cancellation { query: pool.halted(), stage: writers }
+    let progress = LaneProgress { stop: client.Cancellation { query: pool.halted(), stage: readers }, pending: pending }
+    let (sent, read): (Vec<Result<ExchangeReply, exec.Error>>, Result<Vec<EarlyOwner>, exec.Error>) = scope {
+        let consumers: std.tasks.Task<Result<Vec<EarlyOwner>, exec.Error>, std.tasks.NoError> = fork {
+            try read_prefixes(w, root, step, tasks, cx, progress, .Some(stop))
+        }
+        let sent = region_writers(w, root, step, tasks, prefix, cx, stop, progress)
+        (move sent, consumers.join_ok())
+    }
+    if pool.stopped() { fail .Scan { error: .Cancelled } }
+    let failure: Option<exec.Error> = .None
+    for result in sent {
+        if result is .Err(e) { failure = exchange_failure(failure, e) }
+    }
+    if read is .Err(e) { failure = exchange_failure(failure, e) }
+    if move failure is .Some(e) {
+        if !(e is .Retry(.Exchange)) { fail e }
+        if stop.stopped() { fail .Scan { error: .Cancelled } }
+        // All readers reference the failed writer, even those whose result
+        // raced the disconnect. None of their chunks may reach publication.
+        if move read is .Ok(owners) { drop_early(cx, move owners)? }
+        return (move sent, [EarlyOwner { lost: true } for _ in w.urls])
+    }
+    (move sent, read?)
+}
+
+/// Keep acknowledged writers and unaffected owners in their original slots.
+/// An early relay may have produced remote runs before losing its reply.
+/// Revoke those attempts before charging the same grants a second time.
+priv fn restartable_lanes(w: WorkerPool, root: str, mut step: LaneStep, mut tasks: Vec<ExchangeTask>,
+    move made: Vec<ExchangeReply>, cx: exec.Context, pool: objstore.Pool, mut trace: Vec<str>)
+    -> (Vec<ExchangeReply>, Vec<EarlyOwner>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    check_wave_quota(tasks, made, w.exchange_bytes)?
+    if step.next is .Some(_) {
+        for _ in w.urls { step.relays.push(client.new_query_id() catch { e => fail remote_error(e) }) }
+    }
+    let (sent, early) = region_attempt(w, root, step, tasks, made.len(), cx, pool)?
+    if made.len() + sent.len() != tasks.len() { fail wrong("incomplete live exchange region") }
+    let lost = early.any(|o: EarlyOwner| -> bool { o.lost })
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    let replay = WorkerPool { retry_exchange: false, receivers: false, receiver_mb: 0, ..w.clone() }
+    for d in 0..step.relays.len() {
+        if !early[d].lost { continue }
+        drop_shuffle_attempt(w, step.query, d, step.relays[d], stop)?
+        step.relays[d] = client.new_query_id() catch { e => fail remote_error(e) }
+    }
+    let replaced: u64 = 0
+    for result in move sent {
+        let i = made.len()
+        if lost && result is .Err(.Retry(.Exchange)) {
+            drop_shuffle_attempt(w, step.query, tasks[i].ordinal, tasks[i].attempt, stop)?
+            tasks[i].attempt = client.new_query_id() catch { e => fail remote_error(e) }
+            let replacement = run_exchange_task(replay, root, i, tasks[i], step.plan, step.buckets, cx, stop)?
+            replacement.retries += 1
+            made.push(move replacement)
+            replaced += 1
+        } else {
+            made.push(result?)
+        }
+    }
+    if !lost { return (move made, move early) }
+    let restarted = restart_readers(replay, root, step, tasks, cx, stop, mut early)?
+    trace.push("exchange recovery: ${step.plan.kind}, $replaced writers replayed, ${made.len() - replaced} retained, $restarted readers restarted")
+    (move made, move early)
+}
+
+priv fn restart_readers(replay: WorkerPool, root: str, step: LaneStep, tasks: Vec<ExchangeTask>, cx: exec.Context,
+    stop: client.Cancellation, mut early: Vec<EarlyOwner>) -> u64 needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let pending = std.sync.Atomic.new(0u64)
+    let progress = LaneProgress { stop: stop, pending: pending }
+    let restarted: u64 = 0
+    for d in 0..early.len() {
+        if !early[d].lost { continue }
+        exchange_going(stop)?
+        let owner = early_owner(replay, root, step, tasks, d, cx, progress)?
+        let restored = std.mem.take(mut owner.reply)
+        owner.reply = match move restored {
+            .Some(reply) => { reply.retries += 1; .Some(move reply) },
+            .None => .None,
+        }
+        early[d] = move owner
+        restarted += 1
+    }
+    restarted
+}

@@ -1,0 +1,129 @@
+namespace server
+
+test "a periodic sweep gives an expired receiver turn to a queued query without a new arrival" {
+    provide { WaitingHost } {
+        let s = site()?
+        defer shut(move s)
+        s.cfg.program = "front"
+        s.line.with(|mut l: Line| { l.free = 2 })
+        s.queries.with(|mut q: Registry| {
+            q.shuffles.insert("q", ShuffleLease {})
+            assert reserve_receiver(s, mut q, "q", 1)
+        })
+        let accepted = s.queries.with(|mut q: Registry| -> Result<bool, Fault> { try offer_inbox(s, mut q, "q", "0", 1024) })?
+        assert accepted
+        let .Turn(first) = s.line.with(|mut l: Line| -> Entered { l.enter("busy", 1, .Never, 2) }) else { assert false; return }
+        let .Waits(ticket) = s.line.with(|mut l: Line| -> Entered { l.enter("next", 1, .Never, 3) }) else { assert false; return }
+        sweep_shuffles(s, READER_HOLD_NS)
+        assert s.bodies.load(.Acquire) == 1024
+        sweep_shuffles(s, READER_HOLD_NS + 1)
+        assert s.bodies.load(.Acquire) == 0
+        let .Some(.Turn(next)) = s.line.with(|mut l: Line| -> Option<Given> { l.hear(ticket) }) else { assert false; return }
+        s.line.with(|mut l: Line| {
+            l.give_back(next, READER_HOLD_NS + 2)
+            l.give_back(first, READER_HOLD_NS + 3)
+            assert l.free == 2 && !l.has_waiting()
+        })
+    }
+}
+
+test "the sweep refunds only idle shuffle files and preserves queries reading sealed runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let root = common_temp()?
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = site()?
+        defer shut(move s)
+        s.cfg.exchange_root = .Some(root.clone())
+        s.cfg.shuffle_peers = ["first", "second"]
+        let target = "0/$SHUFFLE_ATTEMPT"
+        for id in [SHUFFLE_QUERY, SHUFFLE_ATTEMPT] {
+            let base = "POST /v1/shuffle/$id"
+            assert talk(s, ask("$base/open", "", ""))?.to_str()?.starts_with("HTTP/1.1 200 ")
+            assert talk(s, ask("$base/begin/$target", "", ""))?.to_str()?.ends_with("\r\n\r\nok")
+            assert talk(s, ask("$base/block/$target/0/0", "", "PAR1abcdPAR1"))?.to_str()?.ends_with("\r\n\r\nok")
+        }
+        let dir = "$root/iceblood-shuffle-$SHUFFLE_QUERY"
+        let path = "$dir/p0-$SHUFFLE_ATTEMPT/runs/0-0.parquet"
+        let held = pin_query_shuffles(s, std.bytes.of_str("select * from '$path'"))
+        assert held == [SHUFFLE_QUERY]
+        sweep_shuffles(s, std.sys.Clock.now() + SHUFFLE_IDLE_NS)
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$root/iceblood-shuffle-$SHUFFLE_ATTEMPT")?
+        assert s.line.with(|mut l: Line| -> bool { l.storage.used == 12 && l.storage.attempts.len() == 1 })
+        let before = std.sys.Clock.now()
+        unpin_shuffles(s, held)
+        sweep_shuffles(s, before + SHUFFLE_IDLE_NS - 1)
+        assert std.sys.Fs.exists(path)?
+        sweep_shuffles(s, std.sys.Clock.now() + SHUFFLE_IDLE_NS)
+        assert !std.sys.Fs.exists(dir)?
+        assert s.queries.with(|mut q: Registry| -> bool { q.shuffles.len() == 0 })
+        assert s.line.with(|mut l: Line| -> bool { l.storage.used == 0 && l.storage.attempts.len() == 0 })
+    }
+}
+
+test "active shuffle operations and a running reader survive expiry and defer close until drained" {
+    provide { WaitingHost } {
+        let s = site()?
+        defer shut(move s)
+        s.cfg.program = "front"
+        s.cfg.exchange_root = .Some("/scratch")
+        let dir = "/scratch/iceblood-shuffle-$SHUFFLE_QUERY"
+        std.sys.Fs.make_dir_all(dir)?
+        s.line.with(|mut l: Line| { l.free = 2 })
+        s.queries.with(|mut q: Registry| {
+            q.shuffles.insert(SHUFFLE_QUERY.clone(), ShuffleLease {})
+            assert reserve_receiver(s, mut q, SHUFFLE_QUERY, 1)
+        })
+        let .Some(reader) = s.line.with(|mut l: Line| -> Option<Share> { take_reader(mut l, 2, 1) }) else { assert false; return }
+        sweep_shuffles(s, SHUFFLE_IDLE_NS)
+        assert std.sys.Fs.exists(dir)?
+        let held = pin_query_shuffles(s, std.bytes.of_str("${engine.EXCHANGE_MARKER}{\"query\":\"$SHUFFLE_QUERY\"}"))
+        assert held == [SHUFFLE_QUERY]
+        close_shuffle(s, SHUFFLE_QUERY, "/scratch", .None)?
+        assert !pin_shuffle(s, SHUFFLE_QUERY)
+        s.line.with(|mut l: Line| { l.give_back(reader, SHUFFLE_IDLE_NS) })
+        sweep_shuffles(s, SHUFFLE_IDLE_NS + 1)
+        assert std.sys.Fs.exists(dir)?
+        s.line.with(|mut l: Line| -> Result<(), Fault> { try {
+            l.storage = ShuffleStorage { limit: 12, attempts: [RunCharge { query: SHUFFLE_QUERY.clone(), key: "run" }] }
+            charge_run(mut l.storage, "run", 12)?
+        } })?
+        unpin_shuffles(s, held)
+        sweep_shuffles(s, SHUFFLE_IDLE_NS + 2)
+        assert std.sys.Fs.exists(dir)?
+        s.line.with(|mut l: Line| { finish_run(mut l.storage, "run", 0) })
+        sweep_shuffles(s, SHUFFLE_IDLE_NS + 3)
+        assert !std.sys.Fs.exists(dir)?
+        assert s.line.with(|mut l: Line| -> bool { l.storage.used == 0 })
+    }
+}
+
+test "a pull freeing space before a reserved spill refunds the entire disk charge" {
+    provide { WaitingHost } {
+        let s = site()?
+        defer shut(move s)
+        let p: Vec<str> = ["v1", "shuffle", "q", "begin", "0", "id", "1", "0", "memory"]
+        let data = std.bytes.of_str("IBR1")
+        data.push_u32_le(1)
+        data.push_u32_le(1)
+        data.push_u64_le(1)
+        data.push_u64_le(42)
+        let check = std.hash.xxh64(data, 0)
+        data.push_u64_le(check)
+        s.line.with(|mut l: Line| { l.storage = ShuffleStorage { limit: data.len(), attempts: [RunCharge { query: "q", key: "/attempt" }] } })
+        s.queries.with(|mut q: Registry| -> Result<(), Fault> { try {
+            q.receiver = "q"
+            q.inbox = Inbox { owner: "1", room: data.len() }
+            assert buffered_request(mut q, p)?
+            assert buffer_run(mut q, p, data, 1, false)?
+            assert q.inbox.room == 0
+            assert buffer_pull(mut q, p)? == data
+            sent_payload(s, mut q, data.len())
+        } })?
+        p[3] = "block"
+        p[7] = "1"
+        spill_run(s, p, "/attempt", true, data)?
+        assert s.line.with(|mut l: Line| -> bool { l.storage.used == 0 && l.storage.attempts[0].writes == 0 })
+        assert s.queries.with(|mut q: Registry| -> Result<Vec<u8>, Fault> { try buffer_pull(mut q, p) })? == data
+        assert !std.sys.Fs.exists("/attempt/runs/1-1.bin")?
+    }
+}

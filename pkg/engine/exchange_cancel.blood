@@ -1,0 +1,99 @@
+/// Only the coordinator handling an explicit cancellation may close a
+/// durable query. Worker failures and lost client connections are resumable.
+namespace engine
+
+@derive(Copy, Eq)
+pub enum CancelOutcome {
+    Cancelled
+    Published
+    WriteDecided
+}
+
+/// A separate terminal identity keeps the request fingerprint after the
+/// normal tombstone sweep. Older coordinators also refuse to reopen it.
+priv fn cancelled_head(h: JournalHead) -> bool { h.identity.starts_with("expired/cancelled/") }
+
+/// Election checks the original request before reporting a terminal status.
+priv fn check_cancelled_request(h: JournalHead, identity: str) fails { exec.Error } {
+    if !cancelled_head(h) { return }
+    if h.identity != "expired/cancelled/${journal_hash(identity)}" { fail wrong("durable query request mismatch") }
+    fail wrong("durable query cancelled")
+}
+
+priv fn cancellation_head(h: JournalHead, generation: str) -> JournalHead fails { exec.Error } {
+    let next = tombstone(h, generation)?
+    next.identity = "expired/cancelled/${journal_hash(h.identity)}"
+    move next
+}
+
+priv fn cancellation_outcome(h: JournalHead, generation: str) -> Option<CancelOutcome> fails { exec.Error } {
+    if result_expired(h) || record_digest(h, "result") is .Some(_) { return .Some(.Published) }
+    if record_digest(h, "write-decision") is .Some(_) { return .Some(.WriteDecided) }
+    if cancelled_head(h) { return .Some(.Cancelled) }
+    if expired_head(h) { fail wrong("durable query expired") }
+    if h.generation != generation { fail wrong("stale exchange leader") }
+    .None
+}
+
+/// No separate cancellation key on S3. The same conditional replacement
+/// must beat both a write decision and the last result manifest.
+priv fn cancel_objects(w: WorkerPool, control: objstore.Pool) -> CancelOutcome
+    needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { exec.Error }
+{
+    let generation = client.new_query_id() catch { e => fail remote_error(e) }
+    for _ in 0..256 {
+        let head = observe_head(w, control)? ?? fail wrong("missing exchange journal head")
+        if cancellation_outcome(head.state, w.generation)? is .Some(outcome) { return outcome }
+        let next = cancellation_head(head.state, generation)?
+        // Disabling inactivity expiry does not pin a cancelled exchange.
+        // The sweeper still needs the root binding for a terminal head.
+        if next.expiry is .None {
+            next.expiry = .Some(QueryExpiry { root: journal_hash(w.object_root), after_ms: DEFAULT_ABANDON_MS })
+        }
+        if replace_head(w, control, head.tag, move next)? { return .Cancelled }
+        // A heartbeat or task selection can lose us the CAS without
+        // ending our term. Recheck the winning revision before retrying.
+    }
+    fail wrong("too many concurrent exchange journal updates")
+}
+
+priv const CANCELLED_REQUEST: str = "cancelled/"
+
+/// Older coordinators bind the exact request and ignore separate cancellation
+/// records. Replace it under the coordinator lock, never leaving the name
+/// absent. Keep the original identity for retries and mismatch diagnostics.
+priv fn fence_shared_request(w: WorkerPool, request: str) needs { std.sys.Fs } fails { exec.Error } {
+    let root = w.checkpoint_root()
+    if !request.starts_with(CANCELLED_REQUEST) {
+        let body = "$CANCELLED_REQUEST$request"
+        let part = "$root/.cancel-${w.generation}"
+        std.sys.Fs.write(part, std.bytes.of_str("${journal_hash(body)}\n$body")) catch { e => {
+            fail .Disk { what: "cannot stage cancellation: $e" }
+        } }
+        stable_file(part)?
+        std.sys.Fs.rename(part, "$root/request") catch { e => fail .Disk { what: "cannot fence cancellation: $e" } }
+    }
+    // A previous coordinator may have lost the directory sync after rename.
+    sync_checkpoint(root)?
+}
+
+/// The caller joins statement I/O before recording cancellation and still
+/// holds the coordinator lock. Fence execution before releasing maintenance.
+priv fn cancel_shared(w: WorkerPool) -> CancelOutcome needs { std.sys.Fs } fails { exec.Error } {
+    let root = w.checkpoint_root()
+    let request = load_record(root, "request")? ?? fail wrong("missing durable request")
+    if load_record(root, "result")? is .Some(_) { return .Published }
+    if load_record(root, "write-decision")? is .Some(_) { return .WriteDecided }
+    fence_shared_request(w, request)?
+    .Cancelled
+}
+
+pub fn WorkerPool.cancel_query(w: WorkerPool, control: objstore.Pool) -> CancelOutcome
+    needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error }
+{
+    if !partition_id(w.generation) || !partition_id(w.durable_id) { fail said("invalid durable query cancellation") }
+    if w.on_objects() { return cancel_objects(w, control) catch { e => fail located("", e) } }
+    let outcome = cancel_shared(w) catch { e => fail located("", e) }
+    if outcome == .Cancelled { retire_cancelled(w, control)? }
+    outcome
+}

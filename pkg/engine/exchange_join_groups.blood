@@ -1,0 +1,81 @@
+/// Reduce a join before sending its rows back. A group that includes every
+/// routing key is complete. Other groups have to be mergeable on the coordinator.
+namespace engine
+
+priv fn join_below_aliases(r: Runner, input: Plan, workers: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    match input {
+        .Project { input: below, items } if all_columns(items) => join_below_aliases(r, below, workers),
+        .Region { inner } => exchange_join(r, inner, [], workers),
+        .Join { left, right, join } => exchange_pair(r, left, right, join, input.outputs(), workers),
+        _ => .None,
+    }
+}
+
+priv fn reduce_join(r: Runner, input: Plan, agg: AggInfo, workers: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() + agg.keys.len() == 0 { return .None }
+    // An empty scalar reduction runs on the original scan IDs, before aliases.
+    if agg.keys.len() == 0 && input is .Project { .. } { return .None }
+    let plan = join_below_aliases(r, input, workers)?
+    let side = owner_columns(plan, input)?
+    let positions = owner_group_positions(side, input, agg)?
+    let names = exchange_names(side, "j")
+    let keys = [side.ids[i] for i in positions]
+    let out = [id for (id, _) in agg.keys]
+    // Bind arguments under the aliases but prove ownership on the original join keys.
+    let check = join_group_keys(plan, [plan.ids[i] for i in positions])
+    let parts: Vec<exec.Agg> = agg.aggs.clone()
+    if check.len() == 0 {
+        let end: exec.Finish = .Aggregate { keys: out.clone(), aggs: parts.clone(), sets: [], grouping: [] }
+        if average_parts(end, r.columns.len()) is .Some((state, means)) {
+            // Finalizing AVG currently loads the merged states into memory.
+            if keys.len() > 0 { return .None }
+            end = state.clone()
+            plan.means = means.clone()
+            if end is .Aggregate { aggs, .. } { parts = aggs.clone() }
+        }
+        let (_, merge) = exec.end_in_parts(end)?
+        plan.combine = .Some(merge?)
+    }
+    let (items, ids, types) = partial_items(keys, parts, names, true)?
+    if items.len() > 63 { return .None }
+    for i in 0..out.len() {
+        ids[i] = out[i]
+        types[i] = agg.keys[i].1.typ
+    }
+    if has_twice(ids) { return .None }
+    if count_placement(r, input, agg, plan, side, check) is .Some(placement) {
+        match move placement {
+            .Producers(producers) => {
+                let key = plan.inputs[1].ids[0]
+                plan.inputs[1].ids = [key, ids[1]]
+                plan.inputs[1].types = [.Int, .Int]
+                plan.inputs[1].producers = move producers
+                plan.merge_counts = true
+            }
+            .Owner(count) => { plan.owner_count = .Some(move count) }
+        }
+        plan.receiver = .None
+        plan.tail = "ON (l.c0 = r.c0)"
+        plan.items = ["l.c0 AS c0", "r.c1 AS c1"]
+        // Every left occurrence contributes its match count, including
+        // zero for an absent match. The hidden count tracks physical rows.
+        items = ["j.c0 AS c0", "CAST(sum(coalesce(j.c1, CAST(0 AS BIGINT))) AS BIGINT) AS c1"]
+    }
+    items.push("count(*) AS c${items.len()}")
+    types.push(.Int)
+    plan.reduction = move items
+    plan.by = keys.len()
+    plan.check_keys = move check
+    plan.ids = move ids
+    plan.types = move types
+    .Some(move plan)
+}
+
+priv fn run_join_groups(mut r: Runner, plan: ExchangePlan, agg: AggInfo, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let t = run_exchange(mut r, plan, pool)?
+    r.fetched([side.table for side in plan.inputs])
+    let original: exec.Finish = .Aggregate { keys: [id for (id, _) in agg.keys], aggs: agg.aggs.clone(), sets: [], grouping: [] }
+    table_pipe(finish_exchange(mut r, plan, t, original, pool)?)
+}

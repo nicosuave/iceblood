@@ -1,0 +1,164 @@
+/// A generation holds its file lock from the first staged byte through
+/// delivery. The directory lock serializes admission, never CSV or S3 I/O.
+/// A process exit releases the file lock even if no cleanup code ran.
+namespace engine
+
+pub linear struct ResultCapacity {
+    priv claim: ResultWriter,
+    priv held: std.os.Fd,
+    priv output: std.sync.Atomic<bool>,
+}
+
+/// The CLI copies its output view. Only ResultCapacity owns the lock.
+pub struct ResultWriter {
+    priv dir: str,
+    priv generation: str,
+    priv limit: u64,
+    priv pending: str,
+}
+
+priv fn result_gate(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$dir/gate", .ReadWriteCreate)?
+    if (try std.sys.Fs.lock(fd, .Exclusive)) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e.clone()
+    }
+    move fd
+}
+
+priv fn result_charge(bytes: u64, limit: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_u64_le(bytes)
+    data.push_u64_le(limit)
+    let check = std.hash.xxh64(data, 0)
+    data.push_u64_le(check)
+    move data
+}
+
+pub fn WorkerPool.claim_result(w: WorkerPool) -> ResultCapacity needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !partition_id(w.generation) || w.exchange_dir.len() == 0 || w.exchange_bytes == 0 {
+        fail std.sys.io(.Invalid, "invalid durable result capacity")
+    }
+    let dir = "${w.exchange_dir}/.iceblood-results"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => { if !(e.kind is .Exists) { fail e.clone() } } }
+    let st = std.sys.Fs.lstat(dir)?
+    if !(st.kind is .Dir) || st.mode & 0o077 != 0 { fail std.sys.io(.Denied, dir) }
+    let gate = result_gate(dir)?
+    defer std.sys.Fs.close_quiet(move gate)
+    let path = "$dir/${w.generation}"
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let made: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        std.sys.Fs.write_all(fd, result_charge(0, w.exchange_bytes))?
+    }
+    if made is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(path) ?? ()
+        fail e.clone()
+    }
+    let writer = ResultWriter { dir: move dir, generation: w.generation.clone(), limit: w.exchange_bytes,
+        pending: "${w.checkpoint_root()}/answer-${w.generation}.csv" }
+    ResultCapacity { claim: move writer, held: move fd, output: std.sync.Atomic.new(false) }
+}
+
+pub fn ResultCapacity.close(move c: ResultCapacity) needs { std.sys.Fs } {
+    let ResultCapacity { claim, held, .. } = move c
+    // If unlink or the gate fails, the next admission can still reclaim
+    // the unlocked file. Never unlink the gate itself under another waiter.
+    let gate = try result_gate(claim.dir)
+    std.sys.Fs.close_quiet(move held)
+    if move gate is .Ok(fd) {
+        std.sys.Fs.remove("${claim.dir}/${claim.generation}") ?? ()
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+pub fn ResultCapacity.writer(c: ResultCapacity) -> ResultWriter { c.claim.clone() }
+
+/// A signal may now detach a client blocked in write_out without leaving
+/// a remote reader registered. Keep the byte reservation until exit.
+pub fn ResultCapacity.output_flag(c: ResultCapacity) -> view std.sync.Atomic<bool> from { c } { c.output }
+
+priv fn ResultCapacity.in_output(c: ResultCapacity) -> bool { c.output.load(.Acquire) }
+
+priv fn start_result_output(c: ResultCapacity) { c.output.store(true, .Release) }
+
+/// Called under the gate. Only a successful exclusive lock proves death.
+/// A short or torn update to a live claim must never buy another writer room.
+priv fn active_result(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => {
+            std.sys.Fs.remove(path)?
+            return .None
+        }
+        .Err(e) => if !(e.kind is .WouldBlock) { fail e.clone() },
+    }
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.size(fd)? != 24 || std.sys.Fs.read_at(fd, 0, 24, mut data)? != 24 {
+        fail std.sys.io(.Invalid, "invalid durable result reservation")
+    }
+    let bytes = std.bytes.load_u64_le(data.view_of(), 0)
+    let limit = std.bytes.load_u64_le(data.view_of(), 8)
+    if limit == 0 || bytes > limit || std.bytes.load_u64_le(data.view_of(), 16) != std.hash.xxh64(data.view_of()[0..16], 0) {
+        fail std.sys.io(.Invalid, "corrupt durable result reservation")
+    }
+    .Some((bytes, limit))
+}
+
+priv fn result_quota() -> std.sys.IoError {
+    std.sys.io(.Invalid, "concurrent durable result capacity exceeded (--exchange-mb)")
+}
+
+/// Grow by the encoded CSV length or admit a known descriptor in one step.
+/// A publisher keeps the same reservation when it becomes a reader.
+priv fn charge_result(s: ResultWriter, amount: u64, append: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if amount > s.limit { fail result_quota() }
+    let gate = result_gate(s.dir)?
+    defer std.sys.Fs.close_quiet(move gate)
+    let limit = s.limit
+    let used: u64 = 0
+    let mine: Option<u64> = .None
+    for entry in std.sys.Fs.list(s.dir)? {
+        if entry.name == "gate" { continue }
+        if !partition_id(entry.name) || !(entry.kind is .File) { fail std.sys.io(.Invalid, "invalid durable result claim") }
+        let .Some((bytes, cap)) = active_result("${s.dir}/${entry.name}")? else { continue }
+        if entry.name == s.generation {
+            if cap != s.limit { fail std.sys.io(.Invalid, "changed durable result limit") }
+            mine = .Some(bytes)
+        } else if bytes > 0 && (append || amount > 0) {
+            limit = std.num.min(limit, cap)
+            if used > limit || bytes > limit - used { fail result_quota() }
+            used += bytes
+        }
+    }
+    let .Some(current) = mine else { fail std.sys.io(.Invalid, "closed durable result reservation") }
+    let base = if append { current } else { 0u64 }
+    if base > limit - used || amount > limit - used - base { fail result_quota() }
+    let total = base + amount
+    if total < current { fail std.sys.io(.Invalid, "durable result shrank during staging") }
+    if total == current { return }
+    let fd = std.sys.Fs.open("${s.dir}/${s.generation}", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.write_at(fd, 0, result_charge(total, s.limit))? != 24 {
+        fail std.sys.io(.Invalid, "short durable result reservation write")
+    }
+}
+
+pub fn ResultWriter.append(s: ResultWriter, path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    if path != s.pending { fail said("wrong durable result staging path") }
+    charge_result(s, text.len(), true) catch { e => fail said("cannot reserve durable result capacity (--exchange-mb): $e") }
+    let fd = std.sys.Fs.open(path, .Append) catch { e => fail said("cannot open pending CSV: $e") }
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd) catch { e => fail said("cannot close pending CSV: $e") }
+    if written is .Err(e) { fail said("cannot append pending CSV: $e") }
+}
+
+pub fn ResultCapacity.reserve(c: ResultCapacity, w: WorkerPool, bytes: u64) needs { std.sys.Fs } fails { Error } {
+    if c.claim.generation != w.generation || c.claim.limit != w.exchange_bytes ||
+        c.claim.dir != "${w.exchange_dir}/.iceblood-results" {
+        fail said("wrong durable result reservation")
+    }
+    charge_result(c.claim, bytes, false) catch { e => fail said("cannot reserve durable result capacity (--exchange-mb): $e") }
+}

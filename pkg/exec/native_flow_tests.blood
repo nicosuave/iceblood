@@ -1,0 +1,155 @@
+namespace exec
+
+test "native flow transfers fixed vectors, clears consumed slots and refuses replay" {
+    let f = Flow.for_batches()
+    defer f.close()
+    f.head(Heading { names: ["id"], types: [.Int] })
+    f.open()
+    for i in 0..5u64 {
+        let rows = Rows.of(2, [Col { typ: .Int, vals: [i.to_i64(), -2], valid: [1], nulls: true }])
+        assert f.send_native(mut rows, [.None], [], [])?
+        assert rows.cols.len() == 0
+        let .Some(.Batch(m)) = f.take(0) else { assert false; return }
+        let .Some(b) = m.native else { assert false; return }
+        assert m.head.len() == 0 && b.rows.n == 2 && b.rows.cols[0].vals[0] == i.to_i64()
+        assert b.rows.cols[0].has(0) && !b.rows.cols[0].has(1)
+        assert f.now.with(|mut c: FlowState| -> bool { c.held == 0 && c.lanes[0].queue.len() == 0 })
+    }
+    assert f.rows() == 10 && !f.restart()
+    f.end(true)
+    assert f.take(0) is .Some(.End)
+}
+
+test "native text dictionaries and validity survive worker reuse" {
+    let f = Flow.for_batches()
+    defer f.close()
+    f.head(Heading { names: ["v"], types: [.Text] })
+    f.open()
+    let words = parquet.StrTable.new()
+    for value in ["unused", "雪"] {
+        let bytes = std.bytes.of_str(value)
+        let _ = words.intern_hashed(bytes, std.hash.xxh64(bytes, 1))
+    }
+    let rows = Rows.of(3, [Col { typ: .Text, vals: [1, 0, 1], nulls: true, valid: [5] }])
+    let own: Vec<parquet.StrTable> = [move words]
+    assert f.send_native(mut rows, [.Own(0)], own, [])?
+    own.clear()
+    let .Some(.Batch(m)) = f.take(0) else { assert false; return }
+    let .Some(b) = m.native else { assert false; return }
+    assert b.words.len() == 1 && b.words[0].len() == 1
+    assert b.words[0].at(0) == std.bytes.of_str("雪")
+    assert !b.rows.cols[0].has(1) && b.rows.cols[0].vals[2] == 0
+    f.shut()
+    assert !f.put_native(NativeBatch { rows: Rows.of(1, [Col { typ: .Int, vals: [1] }]), words: [], bytes: 8 })
+    assert f.take(0) is .Some(.Broken)
+}
+
+test "native join output splits at vector boundaries and keeps nullable offsets" {
+    provide { std.tasks.PoolTasks } {
+        let f = Flow.for_batches()
+        defer f.close()
+        f.head(Heading { names: ["v"], types: [.Int] })
+        f.open()
+        let got: Result<bool, Error> = scope {
+            let sender: std.tasks.Task<Result<bool, Error>, std.tasks.NoError> = fork {
+                let c = Col.new(.Int, 0)
+                for i in 0..FLOW_ROWS + 3 { c.add_one(if i == FLOW_ROWS { .None } else { .Some(i.to_i64()) }) }
+                let rows = Rows.of(FLOW_ROWS + 3, [move c])
+                let sent = try f.send_native(mut rows, [.None], [], [])
+                f.end(sent is .Ok(true))
+                move sent
+            }
+            let sizes: Vec<u64> = []
+            loop {
+                let .Some(m) = f.take(0) else { continue }
+                if m is .End | .Broken { break }
+                let .Batch(msg) = move m else { assert false; break }
+                let .Some(b) = move msg.native else { assert false; break }
+                sizes.push(b.rows.n)
+                if sizes.len() == 2 {
+                    assert !b.rows.cols[0].has(0) && b.rows.cols[0].vals[2] == (FLOW_ROWS + 2).to_i64()
+                }
+            }
+            assert sizes == [FLOW_ROWS, 3]
+            sender.join_ok()
+        }
+        assert got is .Ok(true)
+    }
+}
+
+test "native flow keeps Arrow batches out and shutdown ends a wait for the first batch" {
+    let f = Flow.for_batches()
+    defer f.close()
+    assert f.is_native() && !f.is_upload()
+    assert !f.put(Message.new(), 1)
+    assert !f.has_any()
+    f.shut()
+    assert !f.wait_first()
+    assert f.take(0) is .Some(.Broken)
+}
+
+test "an oversized native text row fails before any batch is queued" {
+    let f = Flow.for_batches()
+    defer f.close()
+    f.head(Heading { names: ["v", "w"], types: [.Text, .Text] })
+    f.open()
+    let words = parquet.StrTable.new()
+    let value = Vec.filled<u8>(NATIVE_TEXT / 2, 97)
+    let _ = words.intern_hashed(value, std.hash.xxh64(value, 1))
+    let rows = Rows.of(1, [Col { typ: .Text, vals: [0] }, Col { typ: .Text, vals: [0] }])
+    let sent = try f.send_native(mut rows, [.Own(0), .Own(0)], [move words], [])
+    assert sent is .Err(.Query { what, .. }) && what.contains("text budget")
+    assert !f.has_any() && f.rows() == 0
+}
+
+test "compressed Arrow flows count uncompressed bytes across lanes even after the first batch was read" {
+    let n: u64 = 512
+    let f = Flow.new(2, 65_536, "", .Lz4Frame, 2 * n * 8)
+    defer f.close()
+    f.head(Heading { names: ["i"], types: [.Int] })
+    f.open()
+    let rows = Rows.of(n, [Col { typ: .Int, vals: Vec.filled<i64>(n, 0) }])
+    for i in 0..2u64 {
+        assert f.send(rows, [.None], [], []) is .Ok(true)
+        let .Some(.Batch(m)) = f.take(i) else { assert false; return }
+        assert m.native is .None && m.bytes() < n * 8 && m.body.uncompressed_bytes() == n * 8
+        f.give_back(move m)
+    }
+    assert f.send(rows, [.None], [], []) is .Ok(false)
+    assert f.rows() == 2 * n && f.is_too_large() && f.is_shut()
+    assert f.take(0) is .Some(.Broken)
+}
+
+test "upload flow splits at the encoded message limit and refuses a single larger row" {
+    let h = Heading { names: ["i"], types: [.Int] }
+    let one = Rows.of(1, [Col { typ: .Int, vals: [17] }])
+    let plain = Flow.new(1, 4096, "", .None)
+    defer plain.close()
+    plain.head(h)
+    plain.open()
+    assert plain.send(one, [.None], [], []) is .Ok(true)
+    let .Some(.Batch(m)) = plain.take(0) else { assert false; return }
+    let cap = m.bytes()
+    let upload = Flow.new(1, 4096, "", .None, 0, cap)
+    defer upload.close()
+    upload.head(h)
+    upload.open()
+    assert upload.is_upload() && !upload.is_native()
+    let pair = Rows.of(2, [Col { typ: .Int, vals: [17, 42] }])
+    assert !upload.send_native(mut pair, [.None], [], [])?
+    assert upload.send(pair, [.None], [], []) is .Ok(true)
+    upload.end(true)
+    for v in [17i64, 42i64] {
+        let .Some(.Batch(part)) = upload.take(0) else { assert false; return }
+        assert part.bytes() == cap && std.bytes.load_i64_le(part.body.bytes(), 0) == v
+    }
+    assert upload.take(0) is .Some(.End)
+    let small = Flow.new(1, 4096, "", .None, 0, cap - 1)
+    defer small.close()
+    small.head(h)
+    small.open()
+    assert small.send(one, [.None], [], []) is .Err(.Value { what }) && what.contains("single row")
+    assert !small.has_any()
+    assert !small.put(move m, 1)
+    assert small.is_too_large() && small.is_shut() && !small.has_any()
+}

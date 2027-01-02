@@ -1,0 +1,127 @@
+/// Every producer uses the same mergeable state schema, whether it reduces
+/// groups or emits one state per row. The last state column counts original
+/// input rows. The owner counts physical states and sums this weight separately.
+namespace engine
+
+priv fn singleton_states(spec: ReceiverSpec) -> Vec<str> {
+    let items: Vec<str> = ["l.c0 AS c0"]
+    for i in 1..spec.outputs.len() {
+        let col = spec.outputs[i]
+        if spec.aggregates[i] != "count" { items.push("l.c$col AS c$i") }
+        else if col == spec.widths[0] { items.push("CAST(1 AS BIGINT) AS c$i") }
+        else { items.push("CAST(CASE WHEN l.c$col IS NULL THEN 0 ELSE 1 END AS BIGINT) AS c$i") }
+    }
+    items.push("CAST(1 AS BIGINT) AS c${items.len()}")
+    move items
+}
+
+/// Use the incremental receiver's checked list of BIGINT COUNT/MIN/MAX
+/// expressions. DISTINCT, filters, grouping sets and composite keys stay raw.
+priv fn partial_group_plan(plan: ExchangePlan) -> Option<ExchangePlan> {
+    if plan.kind != "group" || plan.top != 0 || plan.inputs.len() != 1 || plan.types.len() > WORKER_COLUMNS ||
+        plan.inputs[0].producers.len() < 2 || plan.check_keys != [0] || plan.reduction.len() != 0 { return .None }
+    let .Some(spec) = plan.receiver else { return .None }
+    if spec.outputs.len() < 2 || spec.outputs.len() + 1 != plan.types.len() || !plan.types.all(|t: exec.Type| -> bool { t == .Int }) { return .None }
+    let items: Vec<str> = ["l.c0 AS c0"]
+    for i in 1..spec.outputs.len() {
+        let op = spec.aggregates[i]
+        if op == "count" { items.push("CAST(sum(l.c$i) AS BIGINT) AS c$i") }
+        else { items.push("$op(l.c$i) AS c$i") }
+    }
+    let n = items.len()
+    items.push("count(*) AS c$n")
+    items.push("CAST(sum(l.c$n) AS BIGINT) AS c${n + 1}")
+    let p = plan.clone()
+    p.items = move items
+    p.receiver = .None
+    p.inputs[0].types = plan.types.clone()
+    p.inputs[0].ids = [i for i in 0..plan.types.len()]
+    p.types.push(.Int)
+    let single = std.text.join(singleton_states(spec), ", ")
+    let grouped = std.text.join(plan.items, ", ")
+    let left = std.i64.MAX.to_u64()
+    for t in mut p.inputs[0].producers {
+        if t.max_rows > left || std.num.max(single.len(), grouped.len()) + t.sql.len() + 64 > WORKER_STATEMENT { return .None }
+        left -= t.max_rows
+        t.sql = "SELECT $grouped FROM (${t.sql}) AS l GROUP BY 1"
+    }
+    .Some(move p)
+}
+
+priv fn weigh_state(mut weights: Vec<u64>, owner: u64, c: exec.Col, i: u64) fails { exec.Error } {
+    if !c.has(i) || c.vals[i] <= 0 || c.vals[i].to_u64() > std.i64.MAX.to_u64() - weights[owner] {
+        fail wrong("invalid partial group weight")
+    }
+    weights[owner] += c.vals[i].to_u64()
+}
+
+priv fn verify_original_rows(mut reply: ExchangeReply, mut rows: exec.Rows, limit: u64) fails { exec.Error } {
+    let .Some(c) = rows.cols.try_pop() else { fail wrong("missing partial group weight") }
+    for i in 0..rows.n {
+        if !c.has(i) || c.vals[i] <= 0 || c.vals[i].to_u64() > limit - reply.original_rows { fail wrong("invalid merged group weight") }
+        reply.original_rows += c.vals[i].to_u64()
+    }
+}
+
+priv fn state_rows(reply: ExchangeReply, limit: u64, mut original: Vec<u64>, single: bool) -> u64 fails { exec.Error } {
+    let .Some(s) = reply.spill else { fail wrong("missing partial group receipt") }
+    if !s.closed || s.rows.len() != original.len() || s.original_rows.len() != original.len() { fail wrong("invalid partial group receipt") }
+    let total: u64 = 0
+    for i in 0..original.len() {
+        let n = s.original_rows[i]
+        if n < s.rows[i] || n > limit - total || (n == 0) != (s.rows[i] == 0) || (single && n != s.rows[i]) {
+            fail wrong("inconsistent partial group totals")
+        }
+        total += n
+        original[i] += n
+    }
+    total
+}
+
+/// Sample one complete producer per four. For a material reduction require
+/// at least 20% savings in fixed-width payload, counting hidden columns too.
+priv fn bypass_groups(rows: u64, states: u64, raw_width: u64, state_width: u64) -> bool {
+    if rows < 4096 { return false }
+    let raw = std.u64.saturating_mul(rows, raw_width)
+    std.u64.saturating_mul(states, state_width) > raw - raw / 5
+}
+
+priv fn adaptive_group_stages(mut cx: exec.Context, w: WorkerPool, root: str, raw: ExchangePlan, plan: ExchangePlan,
+    pool: objstore.Pool, mut trace: Vec<str>) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(spec) = raw.receiver else { fail wrong("missing adaptive group expressions") }
+    let single = std.text.join(singleton_states(spec), ", ")
+    let buckets = exchange_buckets(w.urls.len())
+    let original = Vec.filled<u64>(w.urls.len(), 0)
+    let tasks: Vec<ExchangeTask> = []
+    let ready: Vec<ExchangeReply> = []
+    let skip: u64 = 0
+    let total: u64 = 0
+    // Keep the first sample's committed runs. Reread no split when changing modes.
+    let all = producer_tasks(plan, w.exchange_bytes)
+    let count = all.len()
+    let bypass = false
+    for t in move all {
+        let i = tasks.len()
+        t.partial_groups = true
+        if i % 4 != 0 && bypass {
+            t.sql = "SELECT $single FROM (${raw.inputs[0].producers[i].sql}) AS l"
+            skip += 1
+        }
+        tasks.push(move t)
+        if i % 4 != 0 && i % 4 != 3 && i + 1 != count { continue }
+        let start = ready.len()
+        ready = exchange_wave(w, root, tasks, plan, buckets, cx, pool, .None, move ready)?
+        for j in start..ready.len() {
+            let n = state_rows(ready[j], tasks[j].max_rows, mut original, j % 4 != 0 && bypass)?
+            total += n
+            if j % 4 == 0 { bypass = bypass_groups(n, ready[j].rows, raw.inputs[0].types.len(), plan.inputs[0].types.len()) }
+        }
+    }
+    let routes = destinations(tasks, ready, w.urls.len(), 1, buckets)?
+    let owners = owner_tasks(plan, routes)?
+    for t in mut owners { t.original_rows = .Some(original[t.worker]) }
+    let totals = exchange_totals(ready)
+    trace.push("exchange adaptive groups: $total original rows, ${totals.rows} states, ${count - skip} partial producers, $skip bypass producers")
+    finish_owners(mut cx, w, root, plan, buckets, owners, count, totals, pool, mut trace)?
+}

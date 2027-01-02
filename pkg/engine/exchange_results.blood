@@ -1,0 +1,182 @@
+/// Completion makes all exchange tasks unreachable. Replay depends only on
+/// the answer and its descriptor. Write proofs outlive replay indefinitely.
+namespace engine
+
+pub const DEFAULT_RESULT_MS: u64 = 604_800_000
+
+// No field on the wire means the original fail-open replay policy.
+// The publication CAS is the clock origin. A read pin never rewrites it.
+priv const RESULT_CUTOFF: str = "sealed-head-v1"
+
+@derive(std.Json, Eq)
+priv struct ResultPolicy {
+    pub root: str,
+    pub retain_ms: u64,
+    @std.Json(omit_empty: true) pub cutoff: str = "",
+}
+
+priv fn result_expired(h: JournalHead) -> bool { h.identity.starts_with("expired/result/") }
+
+/// Compact in the same CAS that binds the result. No later cleanup or
+/// replay advances the head's modification time before retirement.
+priv fn compact_result(mut h: JournalHead) fails { exec.Error } {
+    if expired_head(h) || record_digest(h, "result") is .Some(_) ||
+        (record_digest(h, "write-base") is .Some(_)) != (record_digest(h, "write-decision") is .Some(_)) {
+        fail wrong("invalid completed journal")
+    }
+    h.records.retain(|r: JournalRef| -> bool { r.name is "write-base" | "write-decision" })
+}
+
+priv fn result_limit(w: WorkerPool, h: JournalHead) -> u64 fails { exec.Error } {
+    let .Some(p) = h.result_policy else { fail wrong("missing result retention policy") }
+    if p.root != journal_hash(w.object_root) || (p.retain_ms > 0 && p.retain_ms < 1000) ||
+        (p.cutoff.len() > 0 && p.cutoff != RESULT_CUTOFF) {
+        fail wrong("invalid result retention policy")
+    }
+    p.retain_ms
+}
+
+priv fn validated_answer(w: WorkerPool, h: JournalHead, pool: objstore.Pool) -> QueryResult
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let .Some(body) = observed_record(w, pool, h, "result")? else { fail wrong("missing published result") }
+    let done = std.json.decode<QueryResult>(body) catch { _ => fail wrong("invalid published result") }
+    if done.query != w.durable_id || done.generation != h.generation || !std.text.is_ascii(done.digest) ||
+        done.digest.len() != 64 ||
+        !partition_id(done.digest[0..32]) || !partition_id(done.digest[32..64]) {
+        fail wrong("invalid result descriptor")
+    }
+    move done
+}
+
+/// The head remains permanently closed, including for writes. A contender
+/// holding the old ETag cannot win a publication after this transition.
+priv fn result_tombstone(h: JournalHead, generation: str) -> JournalHead fails { exec.Error } {
+    if expired_head(h) || !partition_id(generation) || generation == h.generation ||
+        record_digest(h, "result") is .None { fail wrong("cannot retire this result") }
+    let next = h.clone()
+    advance_head(mut next)?
+    next.identity = "expired/result/${journal_hash(h.identity)}"
+    next.generation = generation.clone()
+    next.records.retain(|r: JournalRef| -> bool { r.name is "write-base" | "write-decision" })
+    move next
+}
+
+/// Install the destination before removing the source. If either request
+/// fails, an active or completed marker will rediscover the sealed head.
+priv fn index_result(w: WorkerPool, marker: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let base = recovery_base(w) catch { e => fail located("", e) }
+    let key = "$base/completed/${w.durable_id}"
+    if key == marker { return }
+    let ok = pool.put_new(key, std.bytes.of_str(w.durable_id)) catch { e => fail said(objstore.error_text(e)) }
+    if !ok { fail said("invalid completed query marker") }
+    pool.retire_cleanup_marker(marker, w.durable_id) catch { e => fail said(objstore.error_text(e)) }
+}
+
+priv fn collect_result(w: WorkerPool, head: ObservedHead, pool: objstore.Pool, marker: str, age: u64,
+    budget: Option<QuerySweepBudget>)
+    -> bool needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    check_sweep_budget(pool, budget)?
+    let h = head.state.clone()
+    let limit = result_limit(w, h) catch { e => fail located("", e) }
+    let retired = result_expired(h)
+    if (expired_head(h) && !retired) || (record_digest(h, "result") is .Some(_)) == retired ||
+        (record_digest(h, "write-base") is .Some(_)) != (record_digest(h, "write-decision") is .Some(_)) {
+        fail said("invalid result cleanup state")
+    }
+    for r in h.records {
+        if !(r.name is "result" | "write-base" | "write-decision") { fail said("unknown result dependency") }
+    }
+    let due = !retired && result_due(limit, age)
+    if !retired {
+        let _ = validated_answer(w, h, pool) catch { e => fail located("", e) }
+        if due {
+            check_sweep_budget(pool, budget)?
+            probe_conditions(w, pool) catch { e => fail located("", e) }
+            let next = result_tombstone(h, w.generation) catch { e => fail located("", e) }
+            let won = replace_head(w, pool, head.tag, next.clone()) catch { e => fail located("", e) }
+            if !won { return false }
+            h = move next
+        }
+    }
+    // The tombstone ends admission. A registered reader can already have
+    // a range outstanding, or have committed to delivering its staged CSV.
+    if result_expired(h) && hard_result(h) && result_readers(w, pool, budget)? { return due }
+    // Always attempt exchange cleanup, including when the table is
+    // unavailable. The immediate caller has already handled table cleanup.
+    let files = if budget is .Some(b) { try foreground_files(w, h, pool, b) } else { try reclaim_result_files(w, h, pool) }
+    check_sweep_budget(pool, budget)?
+    if marker.len() > 0 && record_digest(h, "write-decision") is .Some(_) { reclaim_result_write(w, h, pool, budget)? }
+    if files is .Err(e) { fail e.clone() }
+    check_sweep_budget(pool, budget)?
+    let source = marker.clone()
+    if source.len() == 0 {
+        let base = recovery_base(w) catch { e => fail located("", e) }
+        source = "$base/active/${w.durable_id}"
+    }
+    if retired && age >= 86_400_000 { archive_query(w, source, pool)? }
+    else { index_result(w, source, pool)? }
+    due
+}
+
+priv fn hard_result(h: JournalHead) -> bool {
+    h.result_policy is .Some(p) && p.cutoff == RESULT_CUTOFF
+}
+
+priv fn result_due(limit: u64, age: u64) -> bool { limit > 0 && age >= limit }
+
+/// object_age_ms is the lower bound (Date - Last-Modified - one second,
+/// clamped to zero). The upper bound is open and up to two seconds later.
+/// Count the entire HEAD round trip against admission, never against GC.
+/// The publishing process can also bound age from before its successful CAS.
+priv fn replay_eligible(limit: u64, hard: bool, age: Option<u64>, elapsed_ns: u64,
+    publication_ns: Option<u64>) -> bool
+{
+    if limit == 0 { return true }
+    let .Some(ms) = age else { return !hard }
+    if result_due(limit, ms) { return false }
+    if !hard { return true }
+    if publication_ns is .Some(n) && n / 1_000_000 < limit { return true }
+    let elapsed = std.u64.saturating_add(elapsed_ns, 999_999) / 1_000_000
+    std.u64.saturating_add(2000, elapsed) <= limit - ms
+}
+
+/// A replay cannot extend its own window by choosing different options.
+/// The sweeper owns retirement so a failed fetch never runs unbounded GC.
+priv fn check_replay_window(w: WorkerPool, head: ObservedHead, pool: objstore.Pool,
+    published: Option<u64> = .None)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if pool.stopped() || pool.was_cancelled() { fail .Scan { error: .Cancelled } }
+    if expired_head(head.state) || record_digest(head.state, "result") is .None { fail wrong("durable result unavailable") }
+    if head.state.result_policy is .None { return }
+    let limit = result_limit(w, head.state)?
+    if limit == 0 { return }
+    let start = std.sys.Clock.now()
+    let evidence = try pool.object_age_ms("${w.object_root}/head", head.tag)
+    // Losing the publication is different from an imprecise age, even
+    // for a legacy record whose store never supplied usable timestamps.
+    if evidence is .Err(e) && (objstore.is_absent(e) || e is .Http { status: 412 | objstore.FAULT_CHANGED, .. }) {
+        fail wrong("published result changed during delivery")
+    }
+    let age = evidence.ok()
+    let now = std.sys.Clock.now()
+    if pool.stopped() || pool.was_cancelled() { fail .Scan { error: .Cancelled } }
+    let since: Option<u64> = .None
+    if published is .Some(t) && now >= t { since = .Some(now - t) }
+    if age is .Some(ms) && result_due(limit, ms) { fail wrong("durable result expired") }
+    if now < start || !replay_eligible(limit, hard_result(head.state), age, now - start, since) {
+        fail wrong("cannot verify durable result is unexpired")
+    }
+}
+
+priv fn cleanup_current_result(w: WorkerPool, pool: objstore.Pool, budget: QuerySweepBudget)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let head = require_head(w, pool) catch { e => fail located("", e) }
+    if head.state.result_policy is .None { return }
+    let _ = collect_result(w, head, pool, "", 0, .Some(budget))?
+}

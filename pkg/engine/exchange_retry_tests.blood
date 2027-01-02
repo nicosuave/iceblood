@@ -1,0 +1,99 @@
+namespace engine
+
+test "an exchange task has two alternate attempts even in a large pool" {
+    let w = WorkerPool { urls: ["a", "b", "c", "d", "e"], token: "", retry_exchange: true }
+    let lost = client.Error { kind: .Io, message: "lost", sqlstate: "08006" }
+    let task = ExchangeTask { worker: 4, sql: "", max_rows: 1, types: [.Int] }
+    let query = std.sync.Atomic.new(false)
+    let stage = std.sync.Atomic.new(false)
+    let stop = client.Cancellation { query: query, stage: stage }
+    let reply = ExchangeReply {}
+    exchange_retry(w, task, reply, lost, stop)?
+    reply.retries = 1
+    assert exchange_peer(w, task.worker, reply.retries) == 0
+    exchange_retry(w, task, reply, lost, stop)?
+    reply.retries = 2
+    assert exchange_peer(w, task.worker, reply.retries) == 1
+    assert (try exchange_retry(w, task, reply, lost, stop)) is .Err(.Query { what: "distributed worker: lost", .. })
+    assert !retry_exchange_task(w, std.u64.MAX, lost)
+    let first = exchange_backoff("one", 0)
+    let second = exchange_backoff("two", 1)
+    assert first >= 5_000_000 && first < 10_000_000 && second >= 10_000_000 && second < 20_000_000
+}
+
+test "live exchange attempts cannot be replaced after cancellation or a receiver refusal" {
+    let w = WorkerPool { urls: ["a", "b"], token: "", retry_exchange: true, stream_shuffle: true }
+    let task = ExchangeTask { worker: 0, sql: "", max_rows: 1, types: [.Int], attempt: "fixed" }
+    let query = std.sync.Atomic.new(false)
+    let stage = std.sync.Atomic.new(false)
+    let stop = client.Cancellation { query: query, stage: stage }
+    let reply = ExchangeReply {}
+    let lost = client.Error { kind: .Io, message: "cut", sqlstate: "08007" }
+    assert (try exchange_retry(w, task, reply, lost, stop)) is .Err(.Retry(.Exchange))
+    stage.store(true, .Release)
+    assert (try exchange_retry(w, task, reply, lost, stop)) is .Err(.Scan { error: .Cancelled })
+    let cancelled = client.Error { kind: .Cancelled, message: "stopped", sqlstate: "57014", status: 499 }
+    let .Err(refused) = try exchange_retry(w, task, reply, cancelled, stop) else { assert false; return }
+    assert located("", refused) is .Scan { error: .Cancelled }
+    assert exchange_failure(.Some(.Retry(.Exchange)), refused) == .Some(refused.clone())
+    assert exchange_failure(.Some(refused.clone()), .Retry(.Exchange)) == .Some(refused.clone())
+    let fatal = wrong("invalid receipt")
+    assert exchange_failure(.Some(refused.clone()), fatal) == .Some(fatal.clone())
+    assert exchange_failure(.Some(fatal.clone()), refused) == .Some(fatal.clone())
+    stage.store(false, .Release)
+    query.store(true, .Release)
+    assert (try exchange_retry(w, task, reply, lost, stop)) is .Err(.Scan { error: .Cancelled })
+    query.store(false, .Release)
+    let busy = client.Error { kind: .Io, message: "busy", sqlstate: "53300", status: 503 }
+    assert (try exchange_retry(w, task, reply, busy, stop)) is .Err(.Query { what: "distributed worker: busy", .. })
+    reply.progress.declined = true
+    assert (try exchange_retry(w, task, reply, lost, stop)) is .Err(.Query { what: "distributed worker: cut", .. })
+}
+
+test "cancelled exchange work never creates an attempt directory" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let cx = exec.Context.new(1)
+        defer cx.close()
+        let w = WorkerPool { urls: ["a", "b"], token: "", retry_exchange: true }
+        let side = ExchangeInput { producers: [Producer { sql: "", max_rows: 1 }], table: 0, stats: scan.ScanStats {}, ids: [0], types: [.Int], keys: [0] }
+        let plan = ExchangePlan { inputs: [move side], ids: [], types: [], items: [], tail: "", kind: "group" }
+        let tasks = producer_tasks(plan, 1024)
+        let query = std.sync.Atomic.new(true)
+        let stage = std.sync.Atomic.new(false)
+        let stop = client.Cancellation { query: query, stage: stage }
+        assert (try run_exchange_task(w, root, 0, tasks[0], plan, [], cx, stop)) is .Err(.Scan { error: .Cancelled })
+        assert std.sys.Fs.list(root)?.len() == 0
+    }
+}
+
+test "an aborted exchange owner releases its private spill on capacity failure and cancellation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cx = exec.Context.new(1)
+        cx.limit_memory(1_048_576, tmp.path())
+        cx.make_dir()?
+        defer cx.close()
+        let w = WorkerPool { urls: ["a", "b"], token: "", retry_exchange: true }
+        let task = ExchangeTask { worker: 0, sql: "", max_rows: 2, types: [.Int] }
+        let query = std.sync.Atomic.new(false)
+        let stage = std.sync.Atomic.new(false)
+        let stop = client.Cancellation { query: query, stage: stage }
+        let rows = exec.Rows.of(2, [exec.Col { typ: .Int, vals: [1, 2] }])
+        let reply = ExchangeReply {}
+        cx.spill_batch(rows, mut reply.chunks)?
+        let (bytes, _) = cx.spilled()
+        cx.limit_files(bytes)
+        assert (try recover_exchange_attempt(w, task, move reply, cx, stop, .Stage(.Disk { what: "quota" }))) is .Err(.Disk { what: "quota" })
+        assert std.sys.Fs.list(cx.temporary())?.len() == 0
+        let other = ExchangeReply {}
+        cx.spill_batch(rows, mut other.chunks)?
+        query.store(true, .Release)
+        let lost = client.Error { kind: .Io, message: "lost", sqlstate: "08006" }
+        assert (try recover_exchange_attempt(w, task, move other, cx, stop, .Worker(move lost))) is .Err(.Scan { error: .Cancelled })
+        assert std.sys.Fs.list(cx.temporary())?.len() == 0
+    }
+}

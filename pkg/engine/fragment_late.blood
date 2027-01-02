@@ -1,0 +1,187 @@
+/// Joins that only add what belongs to a grouping key, such as the name of a customer to its number, after the groups of all workers
+/// have come together. Before the exchange each worker would join and group by them too, and send them along with its part of a group.
+namespace engine
+
+/// A grouping in two steps with such joins between them.
+priv struct LateJoins {
+    /// What is grouped before the exchange, by one column.
+    priv rest: Plan,
+    priv agg: AggInfo,
+    /// The joins and the grouping over the merged groups, which a scan with [[key]] stands for.
+    priv over: Plan,
+    priv key: u64,
+    /// The tables that each owner reads, and the key of the grouping that routed its groups.
+    priv tables: Vec<u64>,
+    priv at: u64,
+}
+
+/// Where the runs of an owner belong in [[ExchangePlan.below]].
+priv const RUNS: str = "{iceblood runs}"
+
+/// How many times the rows there may be without the joins that wait. One that leaves out more should run first.
+priv const LATE_ROWS: f64 = 1.25
+
+/// The parts of `reg` on the side of part `from`, without the condition `cut`.
+priv fn joined_parts(outs: Vec<Vec<u64>>, all: Vec<exec.Ex>, cut: u64, from: u64) -> Vec<bool> {
+    let in_it: Vec<bool> = [i == from for i in 0..outs.len()]
+    let more = true
+    while more {
+        more = false
+        for c in 0..all.len() {
+            if c == cut { continue }
+            for i in 0..outs.len() { if in_it[i] && all[c].touches(outs[i]) { break } } else { continue }
+            for i in 0..outs.len() { if !in_it[i] && all[c].touches(outs[i]) { in_it[i] = true; more = true } }
+        }
+    }
+    move in_it
+}
+
+/// `agg` over `input` with the joins that can wait, if some can. `agg` has no mean, but the sum and the count of it.
+@cold
+priv fn joins_that_wait(mut r: Runner, input: Plan, agg: AggInfo) -> Option<LateJoins> {
+    if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
+    let (below, mine) = past_projection(input, agg)
+    let .Region { inner: reg } = below else { return .None }
+    if reg.parts.len() < 2 || reg.hung.len() > 0 || reg.made.len() > 0 || reg.spelled.len() > 0 { return .None }
+    let outs: Vec<Vec<u64>> = [p.outputs() for p in reg.parts]
+    let best: Option<(u64, u64, u64, Vec<bool>)> = .None
+    let most: u64 = 0
+    for c in 0..reg.all.len() {
+        let .Some((a, b)) = column_pair(reg.all[c]) else { continue }
+        for (x, y) in [(a, b), (b, a)] {
+            let (from, to): (Option<u64>, Option<u64>) = (place_of_column(outs, x), place_of_column(outs, y))
+            let (.Some(from), .Some(to)) = (from, to) else { continue }
+            if from == to || r.columns[x].typ != r.columns[y].typ || r.columns[x].typ == .Double || !exchange_value_type(r.columns[x].typ) { continue }
+            let late = joined_parts(outs, reg.all, c, to)
+            if late[from] || !late_fits(mine, outs, late, x, y) { continue }
+            let n = late.filter(|l: bool| -> bool { l }).len()
+            if n > most { most = n; best = .Some((c, x, y, move late)) }
+        }
+    }
+    let (c, x, y, late) = best?
+    split_joins(mut r, reg, mine, c, x, y, late)
+}
+
+priv fn place_of_column(outs: Vec<Vec<u64>>, id: u64) -> Option<u64> {
+    for i in 0..outs.len() { if outs[i].contains(id) { return .Some(i) } }
+    .None
+}
+
+/// Whether the keys of `agg` are `x`, which is equal to `y`, or belong to the parts `late`, and nothing is added up that does.
+priv fn late_fits(agg: AggInfo, outs: Vec<Vec<u64>>, late: Vec<bool>, x: u64, y: u64) -> bool {
+    let (ours, theirs): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..outs.len() { if late[i] { theirs.append_copy(outs[i]) } else { ours.append_copy(outs[i]) } }
+    if !agg.keys.any(|k: (u64, exec.Ex)| -> bool { k.1.op == .Col && (k.1.v.to_u64() == x || k.1.v.to_u64() == y) }) { return false }
+    for (_, e) in agg.keys { for id in e.column_list() { if id != x && !theirs.contains(id) { return false } } }
+    for a in agg.aggs {
+        if a.distinct || a.filter.len() > 0 || a.second is .Some(_) || a.rest.len() > 0 || a.arg.len() > 1 { return false }
+        // Rows that the joins leave out are added up too, which mustn't fail.
+        if a.arg.any(|e: exec.Ex| -> bool { !always_gives(e) }) { return false }
+        let own = a.arg.all(|e: exec.Ex| -> bool { e.within(ours) })
+        if a.kind is .Count | .Sum { if !own { return false }; continue }
+        if !(a.kind is .Min | .Max) || (!own && !a.arg.all(|e: exec.Ex| -> bool { e.within(theirs) })) { return false }
+    }
+    true
+}
+
+/// Whether `e` has a value for every row. Arithmetic over decimals does where the result has digits to spare.
+priv fn always_gives(e: exec.Ex) -> bool {
+    if e.op is .Add | .Sub | .Mul | .Neg { return e.typ is .Decimal { precision, .. } && precision < 38 && e.args.all(|a: exec.Ex| -> bool { always_gives(a) }) }
+    !can_fail(e)
+}
+
+priv fn split_joins(mut r: Runner, reg: Region, agg: AggInfo, c: u64, x: u64, y: u64, late: Vec<bool>) -> Option<LateJoins> {
+    let whole = Plan.Region { inner: reg.clone() }
+    let (rest, over) = (Region { parts: [], hung: [], all: [], ids: [] }, Region { parts: [], hung: [], all: [], ids: [] })
+    let tables: Vec<u64> = []
+    let theirs: Vec<u64> = []
+    for i in 0..reg.parts.len() {
+        if !late[i] { rest.ids.append_copy(reg.parts[i].outputs()); rest.parts.push(reg.parts[i].clone()); continue }
+        let .Scan { table, .. } = reg.parts[i] else { return .None }
+        tables.push(table)
+        theirs.append_copy(reg.parts[i].outputs())
+        over.parts.push(reg.parts[i].clone())
+    }
+    if rest.parts.len() == 0 { return .None }
+    for k in 0..reg.all.len() { if k != c { if reg.all[k].touches(theirs) { over.all.push(reg.all[k].clone()) } else { rest.all.push(reg.all[k].clone()) } } }
+    let few: Plan = if rest.parts.len() == 1 && rest.all.len() == 0 { rest.parts[0].clone() } else { .Region { inner: rest.clone() } }
+    if quiet_guess(mut r, few) > quiet_guess(mut r, whole) * LATE_ROWS { return .None }
+    let typ: exec.Type = r.columns[x].typ
+    let key = new_id(mut r, typ)
+    let (first, last) = (AggInfo { keys: [(key, exec.Ex.col(x, typ))], aggs: [] }, AggInfo { keys: [], aggs: [] })
+    for (id, e) in agg.keys { last.keys.push((id, e.replace([x], [exec.Ex.col(key, typ)]))) }
+    let at: Option<u64> = .None
+    for i in 0..last.keys.len() { if last.keys[i].1.op == .Col && (last.keys[i].1.v.to_u64() == key || last.keys[i].1.v.to_u64() == y) { at = .Some(i); break } }
+    for a in agg.aggs {
+        if a.arg.len() > 0 && a.arg[0].column_list().len() > 0 && a.arg[0].within(theirs) { last.aggs.push(a.clone()); continue }
+        let t: exec.Type = match a.kind {
+            .Count => .Int,
+            // Exact, and added up once more.
+            .Sum => match a.arg[0].typ { .Decimal { scale, .. } => .Decimal { precision: 38, scale: scale }, _ => { return .None } },
+            _ => a.arg[0].typ,
+        }
+        let part = new_id(mut r, t)
+        first.aggs.push(exec.Agg { id: part, kind: a.kind, arg: a.arg.clone(), distinct: false })
+        last.aggs.push(exec.Agg { id: a.id, kind: if a.kind == .Count { .Sum } else { a.kind }, arg: [exec.Ex.col(part, t)], distinct: false })
+    }
+    // How many rows came to the owner, with each group.
+    let total = new_id(mut r, .Int)
+    let count = new_id(mut r, .Int)
+    last.aggs.push(exec.Agg { id: count, kind: .Max, arg: [exec.Ex.col(total, .Int)], distinct: false })
+    let ids: Vec<u64> = [key]
+    for a in first.aggs { ids.push(a.id) }
+    ids.push(total)
+    over.all.push(exec.Ex.eq(exec.Ex.col(key, typ), exec.Ex.col(y, typ)))
+    over.parts.push(.Scan { table: tables[0], ids: ids.clone(), fields: [0 for _ in ids], filter: [], extra: [] })
+    for p in over.parts { over.ids.append_copy(p.outputs()) }
+    .Some(LateJoins { rest: move few, agg: move first, over: .Aggregate { input: .Region { inner: move over }, agg: move last }, key: key, tables: move tables, at: at? })
+}
+
+/// `plan`, which merges the states `first` of the groups before the joins, with those joins and the grouping into `s` on each owner.
+@cold
+priv fn with_late_joins(r: Runner, plan: ExchangePlan, late: LateJoins, first: FragmentStates, s: FragmentStates, mut why: str) -> Option<ExchangePlan> {
+    let columns: Vec<ColumnInfo> = first.columns.clone()
+    for a in s.agg.aggs { columns[a.id] = s.columns[a.id].clone() }
+    let names: Vec<Option<Vec<str>>> = [if t.path.len() == 1 { .Some([t.path[0].clone()]) } else { .None } for t in r.tables]
+    let none: Vec<Plan> = []
+    let placed: Vec<(u64, u64, str)> = []
+    fragment_places(r, late.over, mut placed)
+    let merged: Vec<str> = plan.items[0..plan.items.len() - 1].to_vec()
+    merged.push("CAST(sum(count(*)) OVER () AS BIGINT) AS c${merged.len()}")
+    let runs: str = "(SELECT ${std.text.join(merged, ", ")} FROM $RUNS ${plan.tail}) AS {}"
+    let w = SqlWriter { columns: columns, tables: r.tables, names: names, shared: none, splits: [SplitScan { key: late.key, rows: "", moved: .Some(move runs) }], files: true,
+        places: [(t, text.clone()) for (_, t, text) in placed] }
+    let .Some(body) = emit_plan(mut w, late.over, 0, true) else { why = w.why.clone(); return .None }
+    if body.replace(RUNS, "").len() + RUNS.len() != body.len() { why = "ambiguous runs"; return .None }
+    let out = plan.clone()
+    out.below = "($body) AS s"
+    out.tail = ""
+    out.items = ["CAST(s.c$i AS ${s.types[i].name()}) AS c$i" for i in 0..s.types.len()]
+    out.items.push("s.c${s.types.len()} AS c${s.types.len()}")
+    out.ids = s.ids.clone()
+    out.types = s.types.clone()
+    out.types.push(.Int)
+    out.check_keys = [late.at]
+    .Some(move out)
+}
+
+/// The joins of `input` that wait, the states of the groups before them, and how those are split, if that is better than `other`.
+@cold
+priv fn late_choice(mut r: Runner, input: Plan, s: FragmentStates, asked: bool, most: u64, workers: u64, other: Option<FragmentSplit>)
+    -> Option<(LateJoins, FragmentStates, Vec<FragmentScan>, Vec<Staged>, FragmentSplit)>
+{
+    // A mean has columns that the query doesn't.
+    while r.columns.len() < s.columns.len() { let _ = new_id(mut r, .Int) }
+    let late = joins_that_wait(mut r, input, s.agg)?
+    let first = fragment_states(r, late.agg)?
+    let stages: Vec<Staged> = []
+    staged_groups(mut r, late.rest, mut stages)
+    let scans: Vec<FragmentScan> = []
+    if !fragment_scans(r, late.rest, true, true, false, mut scans) { return .None }
+    let way = fragment_choice(mut r, late.rest, stages, late.agg, first, mut scans, true, true, asked, most, workers)?
+    // Each owner needs all that is left of a group.
+    if way.ranges is .Some(g) && g.whole { return .None }
+    // What the joins read is read once by each worker either way, and once by one node.
+    if other is .Some(o) && o.saving >= way.saving { return .None }
+    .Some((move late, move first, move scans, move stages, move way))
+}

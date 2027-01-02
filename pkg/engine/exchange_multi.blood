@@ -1,0 +1,102 @@
+/// In a connected inner join, partition a pair of large adjacent inputs.
+/// An owner reads its share of each and the complete smaller inputs. Every
+/// matching tuple has exactly one owner, even with duplicate dimension rows.
+namespace engine
+
+priv fn broadcast_limit_for(mem: u64) -> u64 {
+    std.num.min(32 * 1_048_576, mem / 8)
+}
+
+priv fn broadcast_limit(cx: exec.Context) -> u64 {
+    broadcast_limit_for(std.u64.saturating_sub(cx.memory(), cx.held()))
+}
+
+/// Include space for a hash entry per row. Check actual IPC bytes after filtering,
+/// before asking more than one owner to read any of the small inputs.
+priv fn broadcast_charge(rows: u64, bytes: u64) -> u64 {
+    std.u64.saturating_add(std.u64.saturating_mul(48, rows), bytes)
+}
+
+priv fn exchange_multi(r: Runner, reg: Region, workers: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    if reg.parts.len() < 3 || reg.parts.len() > 8 || reg.hung.len() > 0 { return .None }
+    let inputs: Vec<ExchangeInput> = []
+    let seen: Vec<u64> = []
+    for part in reg.parts {
+        let ids = part.outputs()
+        if ids.len() == 0 { return .None }
+        let side = exchange_side(r, part, [ids[0]], workers, true)?
+        seen.append_copy(side.ids)
+        inputs.push(move side)
+    }
+    if has_twice(seen) || has_twice(reg.ids) || reg.ids.len() > 64 { return .None }
+    let order = multi_order(r, reg, inputs, workers)?
+    let at = [i for i in 0..inputs.len()]
+    for i in 0..order.len() {
+        let j = place_in(at, order[i])?
+        inputs.swap(i, j)
+        at.swap(i, j)
+    }
+    let (left, right) = exchange_pairs(reg.all, inputs[0].ids, inputs[1].ids)?
+    inputs[0].keys.clear()
+    inputs[1].keys.clear()
+    for k in 0..left.len() {
+        let li = place_in(inputs[0].ids, left[k])?
+        let ri = place_in(inputs[1].ids, right[k])?
+        inputs[0].keys.push(li)
+        inputs[1].keys.push(ri)
+    }
+    let names: Map<u64, str> = Map.new()
+    for i in 0..inputs.len() {
+        for j in 0..inputs[i].ids.len() { names.insert(inputs[i].ids[j], "t$i.c$j") }
+    }
+    let filters: Vec<str> = []
+    for e in reg.all { filters.push(partial_predicate(e, names)?) }
+    let out = reg.ids.clone()
+    let check: Vec<u64> = []
+    for i in 0..left.len() {
+        let id = if out.contains(right[i]) { right[i] } else { left[i] }
+        if !out.contains(id) { out.push(id) }
+        check.push(place_in(out, id)?)
+    }
+    if out.len() > 64 || has_twice(out) { return .None }
+    let (items, ids, types) = partial_items(out, [], names)?
+    for side in inputs { preserve_types(mut types, out, side) }
+    .Some(ExchangePlan {
+        inputs: move inputs, items: move items, ids: move ids, types: move types,
+        tail: "WHERE ${std.text.join(filters, " AND ")}", kind: "join", check_keys: move check,
+    })
+}
+
+priv fn combined_input(routes: Vec<Vec<Destination>>, side: u64) -> Destination {
+    let out = Destination {}
+    for parts in routes {
+        out.files.append_cloned(parts[side].files)
+        out.rows += parts[side].rows
+    }
+    move out
+}
+
+priv fn multi_owner_tasks(plan: ExchangePlan, routes: Vec<Vec<Destination>>, streamed: bool = false) -> Vec<ExchangeTask> fails { exec.Error } {
+    let small: Vec<str> = []
+    let copies: u64 = 1
+    for i in 2..plan.inputs.len() {
+        let whole = if streamed { routes[0][i].clone() } else { combined_input(routes, i) }
+        if whole.rows == 0 { return [] }
+        small.push(partition_source(whole, "t$i", plan.inputs[i].types))
+        copies = std.u64.saturating_mul(copies, whole.rows)
+    }
+    let tasks: Vec<ExchangeTask> = []
+    for i in 0..routes.len() {
+        let sides: view Vec<Destination> = routes[i]
+        if sides[0].rows == 0 || sides[1].rows == 0 { continue }
+        if streamed {
+            for j in 2..plan.inputs.len() { small[j - 2] = partition_source(sides[j], "t$j", plan.inputs[j].types) }
+        }
+        let rows = std.u64.saturating_mul(copies, std.u64.saturating_mul(sides[0].rows, sides[1].rows))
+        let a = partition_source(sides[0], "t0", plan.inputs[0].types)
+        let b = partition_source(sides[1], "t1", plan.inputs[1].types)
+        let sql = owner_statement(plan, "$a, $b, ${std.text.join(small, ", ")} ${plan.tail}")?
+        tasks.push(ExchangeTask { sql: move sql, worker: i, max_rows: rows, types: plan.types.clone() })
+    }
+    move tasks
+}

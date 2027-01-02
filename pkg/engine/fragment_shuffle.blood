@@ -1,0 +1,182 @@
+/// Tables that aren't written in the order of a join key, moved into its ranges. Each worker reads a part of such a table, keeps
+/// the rows that its scan's filter accepts and the columns that the plan reads, and writes them into one run for each range. The
+/// grouping's workers then read those runs in place of the table, beside the same range of tables that are in order.
+namespace engine
+
+/// A byte that moves is encoded, written, read and decoded on the workers, against one pass over a byte that is scanned. Measured
+/// at scale factor 10 on four workers with one core: 3 to 4, both for the keys and quantities of the line items of TPC-H Q18 and for the
+/// customer keys of the orders of Q13.
+priv const MOVE_PASSES: u64 = 4
+
+/// The same for a byte that a join or grouping writes to disk and reads again.
+priv const SHUFFLE_PASSES: u64 = 5
+
+/// A grouping below the one that is split, over a scan that can send groups in place of rows.
+priv struct Staged {
+    priv key: u64,
+    /// What sends, and the grouping that merges what it sent.
+    priv first: Plan,
+    priv both: Plan,
+}
+
+/// Whether the plan has the scan of `s` alone, of which a join needs equal rows once.
+priv fn is_bare(s: Staged) -> bool { s.both is .Project { .. } }
+
+/// `p` with the right sides of left joins grouped before the join where a single node would do so too, in groupings below it.
+priv fn grouped_below(mut r: Runner, p: Plan, top: bool) -> Plan {
+    match p {
+        .Filter { input, all } => .Filter { input: grouped_below(mut r, input, top), all: all.clone() },
+        .Project { input, items } => .Project { input: grouped_below(mut r, input, top), items: items.clone() },
+        .Aggregate { input, agg } => {
+            if agg.keys.len() > 0 && agg.sets.len() == 0 && agg.aggs.len() > 0 && r.opt.takes(.EarlyGroups) {
+                let (below, mine) = past_projection(input, agg)
+                if below is .Region { inner } { for i in 0..inner.hung.len() {
+                    if group_early(mut r, inner, mine, i) is .Some((reg, rest)) { return .Aggregate { input: .Region { inner: reg.clone() }, agg: rest.clone() } }
+                } }
+            }
+            .Aggregate { input: grouped_below(mut r, input, false), agg: agg.clone() }
+        }
+        _ => p.clone(),
+    }
+}
+
+/// The groupings of `p` right over a scan whose states merge, in two steps.
+priv fn staged_groups(mut r: Runner, p: Plan, mut out: Vec<Staged>) {
+    for q in p.inputs() { staged_groups(mut r, q, mut out) }
+    match p {
+        .Region { inner } => for h in inner.hung { staged_partners(mut r, h.plan, h.join, mut out) },
+        .Join { right, join, .. } => staged_partners(mut r, right, join, mut out),
+        _ => {}
+    }
+    let .Aggregate { input, agg } = p else { return }
+    let .Scan { ids, .. } = input else { return }
+    if ids.len() == 0 || agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return }
+    if agg.keys.len() + agg.aggs.len() + 1 > WORKER_COLUMNS { return }
+    for (_, e) in agg.keys { if e.op != .Col || !exchange_value_type(e.typ) { return } }
+    for a in agg.aggs {
+        if a.distinct || a.second is .Some(_) || a.rest.len() > 0 || a.arg.len() > 1 { return }
+        let fits = match a.kind {
+            .Count => true,
+            .Sum => a.arg[0].typ is .Decimal { precision, .. } && precision <= 18,
+            .Min | .Max => exchange_value_type(a.arg[0].typ) && a.arg[0].op == .Col,
+            _ => false,
+        }
+        if !fits { return }
+    }
+    let (first, last) = (AggInfo { keys: [], aggs: [] }, AggInfo { keys: [], aggs: [] })
+    for (id, e) in agg.keys {
+        let k = new_id(mut r, e.typ)
+        first.keys.push((k, e.clone()))
+        last.keys.push((id, exec.Ex.col(k, e.typ)))
+    }
+    for a in agg.aggs {
+        let t: exec.Type = match a.kind {
+            .Count => .Int,
+            .Sum => if a.arg[0].typ is .Decimal { scale, .. } { .Decimal { precision: 38, scale: scale } } else { return },
+            _ => a.arg[0].typ,
+        }
+        let k = new_id(mut r, t)
+        first.aggs.push(exec.Agg { id: k, kind: a.kind, arg: a.arg.clone(), distinct: false, filter: a.filter.clone() })
+        last.aggs.push(exec.Agg { id: a.id, kind: if a.kind == .Count { .Sum } else { a.kind }, arg: [exec.Ex.col(k, t)], distinct: false })
+    }
+    let sends = Plan.Aggregate { input: input.clone(), agg: move first }
+    out.push(Staged { key: ids[0], first: sends.clone(), both: .Aggregate { input: move sends, agg: move last } })
+}
+
+/// The scan `p` whose rows a join only looks for. Equal rows of it do as much as one, so each worker can send those of its part once.
+priv fn staged_partners(mut r: Runner, p: Plan, join: JoinInfo, mut out: Vec<Staged>) {
+    if (join.kind != .Semi && join.kind != .Anti) || join.nearest || join.lone { return }
+    let .Scan { ids, .. } = p else { return }
+    if ids.len() == 0 || ids.len() + 1 > WORKER_COLUMNS || !ids.all(|id: u64| -> bool { exchange_value_type(r.columns[id].typ) }) { return }
+    let (first, items): (AggInfo, Vec<(u64, exec.Ex)>) = (AggInfo { keys: [], aggs: [] }, [])
+    for id in ids {
+        let typ: exec.Type = r.columns[id].typ
+        let k = new_id(mut r, typ)
+        first.keys.push((k, exec.Ex.col(id, typ)))
+        items.push((id, exec.Ex.col(k, typ)))
+    }
+    let sends = Plan.Aggregate { input: p.clone(), agg: move first }
+    out.push(Staged { key: ids[0], first: sends.clone(), both: .Project { input: move sends, items: move items } })
+}
+
+/// `p` with those groupings in two steps whose scans `g` moves as groups.
+priv fn with_stages(p: Plan, stages: Vec<Staged>) -> Plan {
+    match p {
+        .Filter { input, all } => .Filter { input: with_stages(input, stages), all: all.clone() },
+        .Project { input, items } => .Project { input: with_stages(input, stages), items: items.clone() },
+        .Join { left, right, join } => .Join { left: with_stages(left, stages), right: with_stages(right, stages), join: join.clone() },
+        .Aggregate { input, agg } => {
+            if input is .Scan { ids, .. } && ids.len() > 0 { for s in stages { if s.key == ids[0] { return s.both.clone() } } }
+            .Aggregate { input: with_stages(input, stages), agg: agg.clone() }
+        }
+        .Region { inner } => {
+            let reg = inner.clone()
+            for i in 0..inner.parts.len() { reg.parts[i] = with_stages(inner.parts[i], stages) }
+            for i in 0..inner.hung.len() { reg.hung[i].plan = with_stages(inner.hung[i].plan, stages) }
+            .Region { inner: move reg }
+        }
+        .Scan { ids, .. } => {
+            if ids.len() > 0 { for s in stages { if s.key == ids[0] && is_bare(s) { return s.both.clone() } } }
+            p.clone()
+        }
+        _ => p.clone(),
+    }
+}
+
+/// What it costs all workers together to move `rows` rows of `node`, in bytes of scan, if each of its columns can travel.
+priv fn rows_moving(r: Runner, node: Plan, rows: f64) -> Option<u64> {
+    let .Scan { table, ids, fields, .. } = node else { return .None }
+    if ids.len() == 0 || ids.len() + 1 > WORKER_COLUMNS { return .None }
+    for i in 0..ids.len() {
+        if fields[i] == PLACE || fields[i] >= r.tables[table].table.fields.len() || !exchange_value_type(r.columns[ids[i]].typ) { return .None }
+    }
+    .Some(std.u64.saturating_mul(rounded(rows * moved_width(r, ids, .Some(node.clone())).to_f64()), MOVE_PASSES))
+}
+
+/// The same for the groups that each worker makes of its part of them, and the work of making them. Only `needed` of the rows are grouped.
+priv fn groups_moving(mut r: Runner, first: Plan, needed: Option<f64>, workers: u64) -> u64 {
+    let .Aggregate { input, .. } = first else { return std.u64.MAX }
+    let width = moved_width(r, first.outputs(), .None).to_f64()
+    let all = quiet_guess(mut r, input)
+    let rows: f64 = needed ?? all
+    let groups = std.num.min(quiet_guess(mut r, first) * std.num.min(rows / std.num.max(all, 1.0), 1.0) * workers.to_f64(), rows)
+    let work: f64 = if groups * (width + GROUP_BYTES.to_f64()) < STAGE_BYTES.to_f64() { 0.0 } else { rows * (width - 9.0) * GROUP_PASSES.to_f64() }
+    rounded(groups * width * MOVE_PASSES.to_f64() + work)
+}
+
+/// The bytes of a row with the columns `ids`. A text of the scan `node` takes as many as its files have of it on average and what finds
+/// its place in a dictionary, others are taken to be unlike each other.
+priv fn moved_width(r: Runner, ids: Vec<u64>, node: Option<Plan>) -> u64 {
+    // With the mark of the range.
+    let out: u64 = 9 + exchange_row_width([r.columns[id].typ for id in ids])
+    for id in ids { if r.columns[id].typ == .Text { out += if node is .Some(p) { std.num.min(stored_width(r, p, id) * TEXT_PASSES + TEXT_PLACE, TEXT_STATE) } else { TEXT_STATE } } }
+    out
+}
+
+/// What a byte of a text costs to move, against one of a number, and each text beside its bytes.
+priv const TEXT_PASSES: u64 = 2
+priv const TEXT_PLACE: u64 = 8
+
+/// The bytes that the files have for one row of the column `id`.
+priv fn stored_width(r: Runner, node: Plan, id: u64) -> u64 {
+    let .Some((table, field)) = fragment_field(node, id) else { return TEXT_STATE }
+    let fields: view Vec<tabular.Field> = r.tables[table].table.fields
+    if field == PLACE || field >= fields.len() { return TEXT_STATE }
+    let (bytes, rows): (u64, u64) = (0, 0)
+    for f in r.stats[table].files { bytes += column_bytes(f, fields[field].id); rows += f.rows }
+    if rows == 0 || bytes == 0 { TEXT_STATE } else { bytes / rows + 1 }
+}
+
+/// What moves for the scan `one`: the scan, or a grouping of it. With the place of the range's column in it.
+priv fn moved_node(input: Plan, stages: Vec<Staged>, one: RangedScan) -> Option<(Plan, u64)> {
+    for s in stages {
+        if s.key != one.key { continue }
+        let .Aggregate { agg, .. } = s.first else { return .None }
+        for i in 0..agg.keys.len() { if agg.keys[i].1.v.to_u64() == one.id { return .Some((s.first.clone(), i)) } }
+        return .None
+    }
+    let node = fragment_scan_node(input, one.key)?
+    let .Scan { ids, .. } = node else { return .None }
+    let at = place_in(ids, one.id)?
+    .Some((move node, at))
+}

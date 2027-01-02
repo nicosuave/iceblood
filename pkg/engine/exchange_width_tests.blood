@@ -1,0 +1,240 @@
+namespace engine
+
+test "a sealed six-way input uses three owners without changing a bucket or consuming another reader" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let .Some(w) = WorkerPool.new(["https://a", "https://b", "https://c", "https://d", "https://e", "https://f"], "") else {
+            assert false
+            return
+        }
+        let cx = exec.Context.new(1)
+        let side = ExchangeInput {
+            table: 0, producers: [], stats: scan.ScanStats {}, ids: [1], types: [.Int],
+            keys: [0], prior: .Some(0), positions: [0],
+        }
+        let plan = ExchangePlan {
+            inputs: [side], items: ["l.c0 AS c0", "count(*) AS c1"], tail: "GROUP BY 1",
+            ids: [1], types: [.Int, .Int], kind: "group", check_keys: [0],
+        }
+        let t = ExchangeTable {
+            ids: [0], types: [.Int], keys: [0], rows: 12000, bytes: 65536,
+            parts: [Destination { rows: 2000, files: ["/$i-a.parquet", "/$i-b.parquet"] } for i in 0..6u64],
+        }
+        let run = RemoteRun { tables: [move t] }
+        let trace: Vec<str> = []
+        let inputs = remote_inputs(mut run, w, "/runs", plan, cx, pool)?
+        let held = RemoteRetention { readers: [2] }
+        let reads = RemoteReads {}
+        let routes = remote_routes(mut run, w, "/runs", plan, move inputs, cx, pool, mut trace, mut held, mut reads)?
+        assert trace == ["remote read: stage 0, coalesce, 12000 rows, 65536 bytes", "adaptive stage: group, 12000 rows, 65536 bytes, 3 owners"]
+        let tasks = owner_tasks(plan, routes)?
+        assert routes.len() == 3 && tasks.len() == 3
+        for i in 0..3u64 {
+            assert tasks[i].worker == i && tasks[i].max_rows == 4000
+            assert routes[i][0].files == ["/$i-a.parquet", "/$i-b.parquet", "/${i + 3}-a.parquet", "/${i + 3}-b.parquet"]
+        }
+        let physical = exchange_buckets(6)
+        let logical = exchange_buckets(routes.len())
+        for b in 0..EXCHANGE_BUCKETS {
+            assert routes[logical[b]][0].files.contains("/${physical[b]}-a.parquet")
+        }
+        let again = remote_inputs(mut run, w, "/runs", plan, cx, pool)?
+        assert again[0].parts.len() == 6 && again[0].parts[3].files == ["/3-a.parquet", "/3-b.parquet"]
+        let bad: Vec<Vec<Destination>> = [[], [], [], []]
+        assert (try remote_destinations(mut bad, again[0].clone(), 6)).is_err()
+        assert (try remote_destinations(mut bad, again[0].clone(), 4)).is_err()
+    }
+}
+
+test "coalescing a sealed join limits pairs and files per owner even when totals look balanced" {
+    let t = ExchangeTable {
+        ids: [1], types: [.Int], keys: [0], rows: 2048, bytes: 32768,
+        parts: [Destination { rows: 512, files: ["/$i.parquet"] } for i in 0..4u64],
+    }
+    assert !coalesce_remote([t.clone(), t.clone()], true, 2_097_152)
+    assert remote_width([t.clone(), t.clone()], true, 2_097_152, 4) == 2
+    assert remote_width([t.clone(), t.clone()], true, 2_097_151, 4) == 4
+    t.parts[0].rows += 1
+    t.parts[1].rows -= 1
+    assert remote_width([t.clone(), t.clone()], true, 2_097_152, 4) == 4
+    t.parts[0].files = ["/0-$i.parquet" for i in 0..128u64]
+    assert remote_width([t.clone()], false, 2_097_152, 4) == 4
+    t.parts[0].files.truncate(127)
+    assert remote_width([t.clone()], false, 2_097_152, 4) == 2
+    t.parts[0].rows = 4096
+    t.rows = 5631
+    assert remote_width([move t], false, 2_097_152, 4) == 4
+}
+
+test "coalesced readers keep explicit empty destinations and independent input order" {
+    let t = ExchangeTable {
+        ids: [1], types: [.Int], keys: [0], rows: 6, bytes: 2048,
+        parts: [Destination {}, Destination { rows: 2, files: ["a"] }, Destination {}, Destination { rows: 4, files: ["b"] }],
+    }
+    let routes: Vec<Vec<Destination>> = [[], []]
+    remote_destinations(mut routes, t.clone(), 4)?
+    t.parts[1].files = ["c"]
+    remote_destinations(mut routes, move t, 4)?
+    assert routes[0].len() == 2 && routes[0][0].rows == 0 && routes[0][1].files.len() == 0
+    assert routes[1][0].rows == 6 && routes[1][0].files == ["a", "b"]
+    assert routes[1][1].rows == 6 && routes[1][1].files == ["c", "b"]
+}
+
+test "five sealed partitions feed three projected group owners and validate the folded hash" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let cx = exec.Context.new(1)
+        cx.limit_memory(268_435_456, root)
+        cx.make_dir()?
+        defer cx.close()
+        let w = WorkerPool { urls: ["a", "b", "c", "d", "e"], token: "", worker_writes: true, adaptive_stages: true, folded_relays: true }
+        // Pick one key per run for which rehashing directly to three owners
+        // would disagree with folding the five sealed runs.
+        let src = exchange_buckets(5)
+        let direct = exchange_buckets(3)
+        let probe = exec.Rows.of(512, [exec.Col { typ: .Int, vals: [i.to_i64() for i in 0..512u64] }])
+        let keys = Vec.filled<i64>(5, -1)
+        for i in 0..probe.n {
+            let slot = exchange_owner(probe, i, [0], src)
+            if slot % 3 != exchange_owner(probe, i, [0], direct) { keys[slot] = i.to_i64() }
+        }
+        assert !keys.contains(-1)
+        let s = exchange_spill(root, [0], 2, 5, 1_000_000)?
+        let batch = exec.Rows.of(8000, [
+            exec.Col { typ: .Int, vals: [keys[i % 5] for i in 0..8000u64] },
+            exec.Col { typ: .Int, vals: [(i % 2).to_i64() for i in 0..8000u64] },
+        ])
+        spill_exchange(mut s, batch)?
+        finish_spill(mut s)?
+        let t = ExchangeTable {
+            ids: [0, 1], types: [.Int, .Int], keys: [0], rows: batch.n, bytes: s.bytes,
+            parts: [Destination { rows: s.rows[i], files: s.paths[i].clone() } for i in 0..5u64],
+        }
+        let run = RemoteRun { tables: [move t] }
+        let side = ExchangeInput { table: 0, producers: [], stats: scan.ScanStats {}, ids: [2, 3], types: [.Int, .Int],
+            keys: [0, 1], prior: .Some(0), positions: [1, 0] }
+        let .Some(original) = exchange_group_owner(move side, [2, 3], []) else { assert false; return }
+        let inputs = remote_inputs(mut run, w, root, original, cx, pool)?
+        assert remote_width(inputs, false, cx.memory(), 5, false) == 5
+        let .Some(plan) = bind_remote_hash(original, inputs) else { assert false; return }
+        assert original.check_keys == [0, 1]
+        assert plan.check_keys == [1] && physical_keys(plan.inputs[0])? == [0]
+        let trace: Vec<str> = []
+        let held = RemoteRetention { readers: [2] }
+        let reads = RemoteReads {}
+        let routes = remote_routes(mut run, w, root, plan, move inputs, cx, pool, mut trace, mut held, mut reads)?
+        assert routes.len() == 3 && reads.sources == [0] && run.total.tasks == 0
+        let tasks = owner_tasks(plan, routes)?
+        assert tasks.len() == 3
+        let text = std.text.join([task.sql.clone() for task in tasks], " union all ")
+        assert told_in(root, "select count(*), count(distinct c1), min(c2), max(c2) from ($text) g")? == ["10|5|800|800"]
+        let folded = remote_buckets(5, 3)
+        for i in 0..5u64 {
+            assert routes[i % 3][0].files.contains(s.paths[i][0])
+            let result = exec.Rows.of(1, [
+                exec.Col { typ: .Int, vals: [0] }, exec.Col { typ: .Int, vals: [keys[i]] }, exec.Col { typ: .Int, vals: [800] },
+            ])
+            assert exchange_owner(result, 0, plan.check_keys, folded) == i % 3
+            let check = owner_relay(plan, i % 3, 3)
+            let remaining: u64 = 800
+            assert (try check_relay(check, result, [], mut remaining)).is_err()
+            check = owner_relay(plan, i % 3, 3, 5)
+            let wire = std.json.decode<RelayCheck>(std.json.encode(check))?
+            check_relay(wire, result, [], mut remaining)?
+            assert remaining == 0
+            let reply = ExchangeReply {}
+            accept_exchange(mut reply, move result, tasks[i % 3], plan, folded, cx)?
+            assert reply.accounted == 800
+        }
+    }
+}
+
+test "a remote map can split only empty partitions and must cover all buckets in range" {
+    let t = ExchangeTable { ids: [0], types: [.Int], keys: [0], rows: 1, bytes: 128,
+        parts: [Destination {}, Destination { rows: 1, files: ["occupied"] }, Destination {}] }
+    let buckets = remote_buckets(3, 2)
+    buckets[3] = 1
+    let routes: Vec<Vec<Destination>> = [[], []]
+    remote_destinations(mut routes, t.clone(), 3, buckets)?
+    assert routes[0][0].rows == 0 && routes[1][0].files == ["occupied"]
+    buckets[4] = 0
+    assert (try remote_destinations(mut routes, t.clone(), 3, buckets)).is_err()
+    buckets[4] = 1
+    buckets[3] = 2
+    assert (try remote_destinations(mut routes, t.clone(), 3, buckets)).is_err()
+    buckets.truncate(2)
+    assert (try remote_destinations(mut routes, t.clone(), 3, buckets)).is_err()
+    t.parts[0].files = ["unaccounted"]
+    assert (try remote_destinations(mut routes, move t, 3, remote_buckets(3, 2))).is_err()
+    assert routes[0].len() == 1 && routes[1].len() == 1
+}
+
+test "both sides of a join must preserve the same physical equality positions in hash order" {
+    let left = ExchangeInput { table: 0, producers: [], stats: scan.ScanStats {}, ids: [0, 1, 2], types: [.Int, .Int, .Int],
+        keys: [0, 1, 2], prior: .Some(0), positions: [2, 1, 0] }
+    let right = left.clone()
+    right.positions = [1, 0, 2]
+    right.ids = [3, 4, 5]
+    right.prior = .Some(1)
+    let plan = ExchangePlan { inputs: [move left, move right], ids: [0], items: [], types: [.Int, .Int, .Int, .Int],
+        tail: "", kind: "join", join: .Full, check_keys: [1, 2, 3] }
+    let a = ExchangeTable { ids: [0, 1, 2], types: [.Int, .Int, .Int], keys: [0, 2], rows: 1, bytes: 32,
+        parts: [Destination { rows: 1, files: ["a"] }, Destination {}] }
+    let b = a.clone()
+    b.keys = [1, 2]
+    assert remote_hash_order(plan, [a.clone(), b.clone()]) is .None
+    b.keys = [2, 1]
+    assert remote_hash_order(plan, [a.clone(), b.clone()]) == .Some([2, 0])
+    b.version += 1
+    assert remote_hash_order(plan, [a.clone(), b.clone()]) is .None
+    b.version -= 1
+    b.types[1] = .Date
+    assert remote_hash_order(plan, [a.clone(), b.clone()]) is .None
+    b.types[1] = .Int
+    b.keys = [2, 2]
+    assert remote_hash_order(plan, [a.clone(), b.clone()]) is .None
+    b.keys = [0]
+    b.rows = 0
+    b.parts[0] = Destination {}
+    let .Some(bound) = bind_remote_hash(plan, [move a, move b]) else { assert false; return }
+    assert bound.check_keys == [3, 1]
+    assert physical_keys(bound.inputs[0])? == [0, 2] && physical_keys(bound.inputs[1])? == [2, 1]
+}
+
+test "a relay binds the folded source count to the worker partition layout" {
+    let p = PartitionRequest {
+        query: "", index: 0, owners: 5, quota: 1024, max_rows: 40, keys: [0],
+        types: ["BIGINT", "BIGINT"], bounds: [], prefix: [], descending: false,
+        nulls_first: false, statement: "SELECT 1",
+        relay: .Some(RelayCheck { kind: "group", owner: 2, owners: 3, writers: .Some(5), keys: [0], visible: 1 }),
+    }
+    let decoded = std.json.decode<PartitionRequest>(std.json.encode(p))?
+    assert relay_width(decoded)? == 1
+    p.owners = 6
+    assert (try relay_width(p)).is_err()
+    p.owners = 5
+    p.retain = .Some(RETAIN_VERSION)
+    assert (try relay_width(p)).is_err()
+}
+
+test "non-divisor relays require every retry target to advertise the folded map" {
+    let info = client.ServerInfo {
+        name: "iceblood", version: version.NUMBER.clone(), protocol: 1, max_streams: 1,
+        parameters: true, exchange_codec: EXCHANGE_CODEC,
+    }
+    check_exchange_codec(info)?
+    assert (try check_exchange_codec(info, true)).is_err()
+    info.features.push("folded-relays")
+    check_exchange_codec(info, true)?
+    let (online, all) = relay_capabilities([.Ok(.Some(true)), .Ok(.Some(true))])?
+    assert online.len() == 0 && all
+    let (mixed, legacy) = relay_capabilities([.Ok(.Some(true)), .Ok(.Some(false))])?
+    assert mixed.len() == 0 && !legacy
+    let (missing, uncertain) = relay_capabilities([.Ok(.Some(true)), .Ok(.None)])?
+    assert missing == [1] && !uncertain
+}

@@ -1,0 +1,143 @@
+/// The receiver's one-minute turn and the lifetime of its files are
+/// independent. A sealed exchange can have files without ever taking a turn.
+namespace server
+
+priv const SHUFFLE_IDLE_NS: u64 = 300_000_000_000
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ShuffleLease {
+    priv touched: u64 = 0,
+    priv active: u64 = 0,
+    priv opening: bool = false,
+    priv closing: bool = false,
+    priv deleting: bool = false,
+}
+
+priv fn no_shuffle() -> Fault { fault(404, "02000", "no such shuffle query") }
+
+priv fn shuffle_open(q: Registry, id: str) -> bool {
+    q.shuffles.lookup(id) is .Some(a) && !a.opening && !a.closing
+}
+
+/// Serialize renewal with the sweep's final idle check. A heartbeat cannot
+/// reopen a tombstone, pin a directory or extend a reserved reader turn.
+priv fn renew_shuffle(s: Site, id: str, now: u64) -> bool {
+    s.queries.with(|mut q: Registry| -> bool {
+        let .Some(a) = q.shuffles.lookup(id) else { return false }
+        if a.opening || a.closing { return false }
+        a.touched = std.num.max(a.touched, now)
+        q.shuffles.insert(id.clone(), a)
+        true
+    })
+}
+
+priv fn pin_shuffle(s: Site, id: str) -> bool {
+    s.queries.with(|mut q: Registry| -> bool {
+        let .Some(a) = q.shuffles.lookup(id) else { return false }
+        if a.opening || a.closing { return false }
+        a.active += 1
+        q.shuffles.insert(id.clone(), a)
+        true
+    })
+}
+
+priv fn unpin_shuffles(s: Site, ids: Vec<str>) needs { std.sys.Clock } {
+    if ids.len() == 0 { return }
+    let now = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| {
+        for id in ids {
+            let .Some(a) = q.shuffles.lookup(id) else { continue }
+            a.active -= 1
+            a.touched = std.num.max(now, a.touched)
+            q.shuffles.insert(id.clone(), a)
+        }
+    })
+}
+
+/// Partition requests name the exchange in JSON. Sealed consumers use
+/// ordinary SQL with the paths returned by open. Pin each directory once,
+/// through queueing, engine execution and any background flow.
+priv fn pin_query_shuffles(s: Site, text: [u8]) -> Vec<str> {
+    let ids: Vec<str> = []
+    if std.bytes.starts_with(text, engine.EXCHANGE_MARKER) {
+        let body = text[engine.EXCHANGE_MARKER.len()..text.len()]
+        let at: u64 = if std.bytes.starts_with(body, "RECEIVE ") { 8 } else { 0 }
+        let cur = std.json.Cursor.new(body[at..body.len()])
+        // Execution diagnoses malformed requests.
+        let id = cur.str_or("query", "") ?? ""
+        if engine.partition_id(id) && pin_shuffle(s, id) { ids.push(id.clone()) }
+    }
+    let prefix = "iceblood-shuffle-"
+    let from: u64 = 0
+    while from < text.len() && ids.len() < MAX_ENTRIES {
+        let at = std.bytes.find(text, from, text.len(), std.bytes.of_str(prefix))
+        if at >= text.len() { break }
+        let start = at + prefix.len()
+        if start + 32 > text.len() { break }
+        from = start
+        let id = std.bytes.to_str(text[start..start + 32]) catch { _ => continue }
+        if engine.partition_id(id) && !ids.contains(id) && pin_shuffle(s, id) { ids.push(id.clone()) }
+    }
+    move ids
+}
+
+/// A close excludes new work. Keep the tombstone and disk charges until
+/// deletion succeeds, including across failed removals and concurrent opens.
+/// With a sweep timestamp, recheck idleness under the same lock as admission.
+priv fn close_shuffle(s: Site, id: str, root: str, sweep: Option<u64>) needs { std.sys.Fs } fails { Fault } {
+    let claimed = s.queries.with(|mut q: Registry| -> bool {
+        let .Some(a) = q.shuffles.lookup(id) else { return false }
+        if a.deleting { return false }
+        if !a.closing && sweep is .Some(now) {
+            if a.opening || a.active > 0 || q.receiver == id || std.u64.saturating_sub(now, a.touched) < SHUFFLE_IDLE_NS { return false }
+        }
+        a.closing = true
+        let busy = a.opening || a.active > 0 || s.line.with(|mut l: Line| -> bool {
+            (q.receiver == id && (l.reader.phase is .Running | .Draining)) ||
+                l.storage.attempts.any(|run: RunCharge| -> bool { run.query == id && run.writes > 0 })
+        })
+        if !busy {
+            release_receiver(s, mut q, id)
+            a.deleting = true
+        }
+        q.shuffles.insert(id.clone(), a)
+        a.deleting
+    })
+    if !claimed { return }
+    remove_shuffle("$root/iceblood-shuffle-$id") catch { f => {
+        s.queries.with(|mut q: Registry| {
+            if q.shuffles.lookup(id) is .Some(a) { q.shuffles.insert(id.clone(), ShuffleLease { deleting: false, ..a }) }
+        })
+        fail f
+    } }
+    forget_runs(s, id, "")
+    s.queries.with(|mut q: Registry| { let _ = q.shuffles.remove(id) })
+}
+
+/// A buffered fallback may need the entire grant again. Acknowledge only
+/// after the last pin drains, removal succeeds and the ledger is refunded.
+/// Leave a stalled close to the sweeper within the client's two-second budget.
+priv fn drain_shuffle(s: Site, id: str, root: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 1_000_000_000)
+    close_shuffle(s, id, root, .None)?
+    while s.queries.with(|mut q: Registry| -> bool { q.shuffles.lookup(id) is .Some(a) && a.closing }) {
+        if std.sys.Clock.now() >= deadline { fail fault(503, "53300", "shuffle is still draining") }
+        std.sys.Clock.sleep(std.time.millis(5))
+        // A different front request or sweep may have finished the close.
+        // Never mark a newly opened lease with the same ID for deletion.
+        close_shuffle(s, id, root, .Some(0))?
+    }
+}
+
+priv fn sweep_shuffles(s: Site, now: u64) needs { std.sys.Fs } {
+    expire_receiver(s, now)
+    let .Some(root) = s.cfg.exchange_root else { return }
+    let stale = s.queries.with(|mut q: Registry| -> Vec<str> {
+        [id.clone() for (id, a) in q.shuffles.entries() if !a.opening && !a.deleting && a.active == 0 &&
+            (a.closing || std.u64.saturating_sub(now, a.touched) >= SHUFFLE_IDLE_NS)]
+    })
+    for id in stale {
+        // A failed removal stays closed and charged for the next sweep.
+        let _ = try close_shuffle(s, id, root, .Some(now))
+    }
+}

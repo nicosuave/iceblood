@@ -1,0 +1,225 @@
+/// Scans of which few rows pass, read by all workers. What joins, sorts or returns the rows gets them from a table.
+namespace engine
+
+/// Keys of another input for a scan. Without `values` only their range is known.
+priv struct AskedKeys {
+    priv id: u64,
+    priv lo: i64,
+    priv hi: i64,
+    priv share: f64 = 1.0,
+    priv values: Vec<i64> = [],
+}
+
+/// What a scan was lowered from, if workers could run it. When [[why]] is non-empty, it records why
+/// [[note_asked_scan]] declined to prepare the scan (stored here rather than on [[ScanDraft]] to keep `Pipe` small).
+priv struct AskedScan {
+    priv plan: Plan,
+    priv keys: Vec<AskedKeys> = [],
+    /// The conditions that the scan leaves to the first step after it.
+    priv rest: Vec<exec.Ex> = [],
+    priv why: str = "",
+}
+
+/// So many keys of another input at most go along with a scan.
+priv const SCANNED_KEYS: u64 = 65_536
+
+/// Keeps what workers need to run the scan `d` of `p`.
+priv fn note_asked_scan(r: Runner, p: Plan, ks: Vec<Keys>, rest: Vec<exec.Ex>, mut d: ScanDraft) {
+    if !(r.distributed is .Some(w) && w.view().replicas) { return }
+    if fragment_workers(r) is .None { d.asked = [AskedScan { plan: .One, why: "worker pool cannot run fragments" }]; return }
+    let .Scan { ids, extra, .. } = p else { d.asked = [AskedScan { plan: .One, why: "not a scan plan" }]; return }
+    // The plan around the scan may count on its keys being tested.
+    if ks.any(|k: Keys| -> bool { extra.any(|x: (u64, u64)| -> bool { x.0 == k.id }) }) {
+        d.asked = [AskedScan { plan: .One, why: "key on an extra filter column" }]
+        return
+    }
+    let keys: Vec<AskedKeys> = []
+    for k in ks {
+        if !ids.contains(k.id) || k.from is .Some(_) { continue }
+        if r.columns[k.id].typ != .Int {
+            d.asked = [AskedScan { plan: .One, why: "non-integer key from another input" }]
+            return
+        }
+        let one = AskedKeys { id: k.id, lo: k.lo, hi: k.hi, share: k.share }
+        // The sets of a query's keys don't last until its scans run.
+        if k.bits is .Some(_) || k.far.len() > 0 {
+            let .Some(values) = key_values(r, k, SCANNED_KEYS) else {
+                d.asked = [AskedScan { plan: .One, why: "empty or more than $SCANNED_KEYS keys from another input" }]
+                return
+            }
+            one.values = move values
+        }
+        keys.push(move one)
+    }
+    d.asked = [AskedScan { plan: p.clone(), keys: move keys, rest: rest.clone() }]
+}
+
+/// Why `p` is not a plain scan that workers can run as a whole, or empty if it is.
+priv fn plain_scan_why(p: Pipe, d: ScanDraft, end: exec.Finish) -> str {
+    let s: view scan.ScanSpec = d.spec
+    if p.best.len() > 0 || p.leading is .Some(_) || p.ranked is .Some(_) { return "top, leading or ranked scan" }
+    if s.only is .Some(_) || s.has_cuts() || s.only_groups is .Some(_) || s.nearest is .Some(_) || s.numbers is .Some(_) || s.place is .Some(_) {
+        return "narrowed, cut, nearest or positional scan"
+    }
+    if s.limit_exact > 0 || s.emit_ordered || s.emit_trim is .Some(_) || s.reverse_rows || s.aged || s.in_order || s.whole || s.all_rows {
+        return "ordered, limited, aged or whole scan"
+    }
+    match end {
+        .Collect { .. } | .Heap { most: .None, .. } | .Aggregate { .. } => "",
+        // Others may stop before the end of the table.
+        _ => "finish may stop early",
+    }
+}
+
+/// Whether nothing was asked of the scan since but to read all of it once.
+priv fn is_plain_scan(p: Pipe, d: ScanDraft, end: exec.Finish) -> bool { plain_scan_why(p, d, end).len() == 0 }
+
+/// Single-node and worker costs for a distributed scan stage, including 2 remote round trips on workers
+/// (and on one node when the table has not yet been opened or read by this statement).
+priv fn scanned_apart_costs(r: Runner, s: FragmentScan, table: u64, rows: f64, types: Vec<exec.Type>) -> (u64, u64) {
+    let remote = s.download > 0
+    let one_cost = local_scan_cost(s)
+    if remote && !r.read_tables.contains(table) {
+        one_cost.after = std.u64.saturating_add(one_cost.after, remote_wait_cost(r, true))
+    }
+    let width = exchange_row_width(types) + types.filter(|t: exec.Type| -> bool { t == .Text }).len() * TEXT_STATE
+    let worker = busiest_scan_cost(s)
+    worker.after = std.u64.saturating_add(
+        std.u64.saturating_add(STAGE_BYTES, remote_wait_cost(r, remote)),
+        std.u64.saturating_mul(rounded(rows * width.to_f64()), RESULT_PASSES),
+    )
+    (way_total(one_cost), way_total(worker))
+}
+
+/// `p` over the rows of its scan that the workers found, if that is cheaper than one node.
+@cold
+priv fn scanned_apart(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Pool) -> Option<Pipe> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let .Scan(d) = p.source else { return .None }
+    if !(r.distributed is .Some(w) && w.view().replicas) { return .None }
+    if d.asked.len() == 0 {
+        r.trace.push("fragments: scan of table ${d.table}: scan was not prepared for workers")
+        return .None
+    }
+    if d.asked[0].why.len() > 0 {
+        r.trace.push("fragments: scan of table ${d.table}: ${d.asked[0].why}")
+        return .None
+    }
+    let plain_why: str = plain_scan_why(p, d, end)
+    if plain_why.len() > 0 { r.trace.push("fragments: scan of table ${d.table}: $plain_why"); return .None }
+    let .Some(workers) = fragment_workers(r) else { r.trace.push("fragments: scan of table ${d.table}: worker pool cannot run fragments"); return .None }
+    let asked: view AskedScan = d.asked[0]
+    let .Scan { table, ids, fields, .. } = asked.plan else { r.trace.push("fragments: scan of table ${d.table}: not a scan plan"); return .None }
+    if asked.rest.len() > 0 && !(p.steps.len() > 0 && p.steps[0] is .Filter { all } && all == asked.rest) {
+        r.trace.push("fragments: scan of table $table: filter step changed")
+        return .None
+    }
+    if ids.len() == 0 || ids.len() > WORKER_COLUMNS || has_twice(ids) {
+        r.trace.push("fragments: scan of table $table: unsupported column count or duplicate columns")
+        return .None
+    }
+    let columns: view Vec<tabular.Field> = r.tables[table].table.fields
+    let types: Vec<exec.Type> = []
+    for i in 0..ids.len() {
+        let typ: exec.Type = r.columns[ids[i]].typ
+        if fields[i] >= columns.len() || !exchange_value_type(typ) || r.columns[ids[i]].words is .Some(_) || exec.type_of(columns[fields[i]].typ) != .Some(typ) {
+            r.trace.push("fragments: scan of table $table: unsupported column type or projection")
+            return .None
+        }
+        types.push(typ)
+    }
+    refresh_remote_state(mut r, [table], pool)
+    let s = FragmentScan { key: ids[0], table: table, splits: false }
+    if !price_scan(r, asked.plan, workers, mut s) {
+        r.trace.push("fragments: scan of table $table: cannot price scan")
+        return .None
+    }
+    if s.batches.len() < 2 {
+        r.trace.push("fragments: scan of table $table: fewer than 2 worker batches")
+        return .None
+    }
+    let always = r.distributed is .Some(w) && w.view().always
+    let (one_node, _) = scanned_apart_costs(r, s, table, 0.0, types)
+    if !always && one_node < 2 * STAGE_BYTES {
+        r.trace.push("fragments: scan of table $table: too small ($one_node bytes)")
+        return .None
+    }
+    let rows = rows_passing(mut r, asked.plan)
+    let splits: Vec<SplitScan> = []
+    for k in asked.keys {
+        let .Some(field) = fragment_field(asked.plan, k.id) else {
+            r.trace.push("fragments: scan of table $table: key column not from scan")
+            return .None
+        }
+        if k.values.len() == 0 {
+            splits.push(SplitScan { key: s.key, rows: "{} >= ${k.lo} AND {} <= ${k.hi}", column: .Some(k.id) })
+            continue
+        }
+        // With fewer keys than a table in their order has pages, one node reads only some of them.
+        if k.values.len().to_f64() * PAGE_ROWS < r.stats[table].rows && !always && file_ranges(r, s, field.1).1 {
+            r.trace.push("fragments: scan of table $table: ordered table has fewer keys (${k.values.len()}) than pages")
+            return .None
+        }
+        rows = rows * std.num.min(if k.share < 1.0 { k.share } else { k.values.len().to_f64() / key_values_most(r, asked.plan, k.id, table) }, 1.0)
+        splits.push(SplitScan { key: s.key, rows: "{} ${among_values(k.values)}", column: .Some(k.id) })
+    }
+    let (_, cost) = scanned_apart_costs(r, s, table, rows, types)
+    r.trace.push("fragments: scan of table $table: $one_node bytes (${s.download} downloaded) on one node, $cost (${s.busiest_download} downloaded) on workers with ${rounded(rows)} rows")
+    if !always && cost >= one_node - one_node / 8 { return .None }
+    let sql: Vec<str> = []
+    for b in s.batches {
+        let mine: Vec<SplitScan> = [SplitScan { key: s.key, rows: fragment_share(b) }]
+        mine.append_cloned(splits)
+        let .Some(body) = node_sql(r, asked.plan, mine) else { r.trace.push("fragments: no exact SQL for the scan"); return .None }
+        let text: str = "SELECT ${std.text.join(["s.c$i AS c$i" for i in 0..ids.len()], ", ")} FROM ($body) AS s"
+        if text.len() > WORKER_STATEMENT {
+            r.trace.push("fragments: scan of table $table: SQL exceeds limit (${text.len()} bytes)")
+            return .None
+        }
+        sql.push(move text)
+    }
+    let .Some(w) = r.distributed else { return .None }
+    let plain: WorkerPool = w.view().to_owned()
+    plain.typed_fragments = false
+    plain.native_fragments = false
+    let gathering = pool.trace.begin("scan on the workers")
+    // `b.rows` is an estimate when `even_batches` cuts a file by row groups; use full file row counts as a real upper bound.
+    let file_rows: Map<str, u64> = Map.new()
+    for f in r.stats[table].files { file_rows.insert(f.url.clone(), f.rows) }
+    let limits: Vec<u64> = []
+    for b in s.batches {
+        if b.cuts.len() == 0 {
+            limits.push(b.rows)
+        } else {
+            let bound: u64 = 0
+            for path in b.paths { bound = std.u64.saturating_add(bound, file_rows.lookup(path) ?? b.rows) }
+            limits.push(std.num.max(b.rows, bound))
+        }
+    }
+    let (t, bytes, n, retries) = stream_tables(mut r.ctx, plain, sql, limits, ids, types, std.u64.MAX, false, pool)?
+    pool.trace.end(gathering)
+    r.trace.push("fragments: ${sql.len()} workers scanned table $table, $n rows, $bytes IPC bytes, $retries retries")
+    r.fetched([table])
+    let steps: Vec<exec.Step> = if asked.rest.len() > 0 { p.steps[1..].to_vec() } else { p.steps.clone() }
+    .Some(Pipe { source: .Table(t), steps: move steps })
+}
+
+/// Keeps the coordinator from fetching ahead the columns of tables that workers may scan in parts: each would be downloaded twice.
+/// Footers stay, since the plan needs them either way.
+@cold
+priv fn leave_to_workers(mut r: Runner) {
+    if !(r.distributed is .Some(w) && w.view().replicas) { return }
+    let parted: Map<str, bool> = Map.new()
+    for st in r.stats {
+        let data: Vec<tabular.Entry> = [e.clone() for e in st.files if e.content == .Data]
+        let size: u64 = 0
+        for e in data { size = std.u64.saturating_add(size, e.size) }
+        if size >= STAGE_BYTES { for e in data { parted.insert(e.url.clone(), true) } }
+    }
+    let left: Vec<scan.Coming> = []
+    for c in r.ahead {
+        if !parted.contains(c.url) { left.push(c.clone()); continue }
+        if c.rest || c.again { continue }
+        left.push(scan.Coming { likely: [], wants: [], ..c.clone() })
+    }
+    r.ahead = move left
+}

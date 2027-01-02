@@ -1,0 +1,181 @@
+/// Drive discovery and shuffle control for every owner on one poller. A stalled
+/// handshake or ACK consumes the same budget as the other owners.
+namespace client
+
+priv struct CleanupPeer {
+    priv server: Server,
+    priv dial: Option<Dial> = .None,
+    priv started: u64 = 0,
+    priv next: u64 = 0,
+    priv post: ShufflePost,
+    priv discovered: bool = false,
+    priv waiting: bool = false,
+    priv done: bool = false,
+}
+
+priv fn cleanup_connect(mut p: CleanupPeer, mut poller: std.sys.Poller, d: u64) needs { client.Host } fails { Error } {
+    loop {
+        p.started = std.sys.Clock.now()
+        if p.started >= p.post.deadline { fail Error.new(.Timeout, "shuffle cleanup timed out") }
+        let dial = p.server.start(mut poller, d, p.server.addrs[p.next])
+        p.next += 1
+        match move dial {
+            .Failed { why } => { if p.next == p.server.addrs.len() { fail why } }
+            pending => {
+                if std.mem.replace<Option<Dial>>(mut p.dial, .Some(move pending)) is .Some(old) { drop_dial(mut poller, move old) }
+                return
+            }
+        }
+    }
+}
+
+priv fn cleanup_send(mut p: CleanupPeer, mut poller: std.sys.Poller, d: u64, token: str, stop: Option<Cancellation>)
+    needs { client.Host } fails { Error }
+{
+    let _ = query_wait(p.post.deadline, stop)?
+    let head = if p.discovered {
+        request_head_at(p.server.address, token, "POST", p.post.path, "Accept: text/plain\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n")
+    } else {
+        request_head_at(p.server.address, token, "GET", "/v1/server", "Accept: application/json, $ARROW_STREAM\r\n")
+    }
+    p.post.link.watch(mut poller, d)?
+    p.post.link.send(mut poller, "$head\r\n")
+}
+
+/// Try another address only during connection setup. A cleanup POST is
+/// never reissued after a lost reply.
+priv fn cleanup_step(mut p: CleanupPeer, mut poller: std.sys.Poller, mut scratch: Scratch, d: u64,
+                     token: str, version: str, stop: Option<Cancellation>) -> bool needs { client.Host } fails { Error }
+{
+    if std.mem.replace<Option<Dial>>(mut p.dial, .None) is .Some(dial) {
+        let next = p.server.step(mut poller, d, move dial, p.started)
+        match move next {
+            .Failed { why } => {
+                if p.next == p.server.addrs.len() { fail why }
+                cleanup_connect(mut p, mut poller, d)?
+            }
+            .Open { wire } => {
+                p.post.link.put(move wire)
+                cleanup_send(mut p, mut poller, d, token, stop)?
+            }
+            pending => {
+                if std.mem.replace<Option<Dial>>(mut p.dial, .Some(move pending)) is .Some(old) { drop_dial(mut poller, move old) }
+            }
+        }
+        return false
+    }
+    let limit: u64 = if p.discovered { SHUFFLE_REPLY } else { 1_048_576 }
+    if !read_shuffle_reply(mut p.post, mut poller, mut scratch, stop, limit)? { return false }
+    if !p.discovered {
+        if p.post.answer.status != 200 { fail read_error(p.post.answer.status, p.post.answer.body) }
+        let .Some(info) = server_info(p.post.answer.body) else { fail protocol("invalid shuffle worker discovery") }
+        if info.protocol != 1 || info.name != "iceblood" || info.version != version { fail protocol("different engine version at shuffle worker") }
+        p.discovered = true
+    } else if p.post.answer.status == 400 && p.post.path.ends_with("/heartbeat") {
+        // Older fronts reject unknown shuffle routes with 400. A readiness
+        // poll also refreshes their lease, even before the first begin.
+        // Use this peer's ordinal for buffered receivers and no real writer.
+        let route = p.post.path.split("/")
+        if route.len() != 5 { fail protocol("invalid shuffle heartbeat") }
+        let id: view str = route[3]
+        p.post.path = "/v1/shuffle/$id/ready/${std.u64.MAX}/$id/$d"
+    } else {
+        p.waiting = shuffle_answer(p.post.path, p.post.answer)? == "wait"
+        return true
+    }
+    p.post.answer = Answer { status: 0, body: [] }
+    if p.post.link.reusable() {
+        cleanup_send(mut p, mut poller, d, token, stop)?
+    } else {
+        p.post.link.close(mut poller)
+        p.next = 0
+        cleanup_connect(mut p, mut poller, d)?
+    }
+    false
+}
+
+/// Try every owner even after an individual failure. All must acknowledge
+/// before the caller can retry. Closing an aborted stage has its own budget.
+pub fn shuffle_cleanup(urls: Vec<str>, token: str, path: str, version: str, stop: Option<Cancellation> = .None,
+                       timeout_ns: u64 = FAREWELL_NS) needs { client.Host } fails { Error }
+{
+    let _ = shuffle_controls(urls, [], token, path, version, stop, timeout_ns)?
+}
+
+/// Capture the addresses and trust roots used to open the shuffle. Renewal
+/// and its shutdown never have to wait for DNS or load certificates again.
+pub fn Client.shuffle_owner(c: Client) -> Server { c.server.clone() }
+
+pub fn shuffle_heartbeat(opened: Vec<Server>, token: str, query: str, version: str, stop: Cancellation)
+    needs { client.Host } fails { Error }
+{
+    if query.len() != 32 { fail Error.new(.Invalid, "invalid shuffle query id") }
+    for b in std.bytes.of_str(query) {
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { fail Error.new(.Invalid, "invalid shuffle query id") }
+    }
+    let _ = shuffle_resolved(opened, token, "/v1/shuffle/$query/heartbeat", version, .Some(stop))?
+}
+
+/// Reuse the inventory captured before each open POST, even when that
+/// acknowledgement was lost. False means a receiver declined admission.
+pub fn shuffle_resolved(owners: Vec<Server>, token: str, path: str, version: str, stop: Option<Cancellation> = .None,
+                        timeout_ns: u64 = FAREWELL_NS) -> bool needs { client.Host } fails { Error }
+{
+    shuffle_controls([], owners, token, path, version, stop, timeout_ns)?
+}
+
+priv fn shuffle_controls(urls: Vec<str>, opened: Vec<Server>, token: str, path: str, version: str,
+                         stop: Option<Cancellation>, timeout_ns: u64) -> bool needs { client.Host } fails { Error }
+{
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.num.min(timeout_ns, FAREWELL_NS))
+    if timeout_ns == 0 { fail Error.new(.Timeout, "shuffle cleanup timed out") }
+    if !shuffle_path(path) { fail Error.new(.Invalid, "invalid shuffle cleanup path") }
+    validate_token(token)?
+    let poller = open_poller()?
+    let peers = Vec.new_linear<CleanupPeer>()
+    defer {
+        for p in move peers {
+            let CleanupPeer { dial, post, .. } = move p
+            if move dial is .Some(opening) { drop_dial(mut poller, move opening) }
+            drop_link(mut poller, move post.link)
+        }
+        std.sys.Poll.close(mut poller) ?? ()
+    }
+    let failed: Option<Error> = .None
+    let left: u64 = 0
+    let n = if opened.len() > 0 { opened.len() } else { urls.len() }
+    for i in 0..n {
+        let _ = query_wait(deadline, stop)?
+        let server = if opened.len() > 0 { opened[i].clone() }
+            else { resolve(urls[i], "") catch { e => { failed = .Some(e); continue } } }
+        let d = peers.len()
+        let post = ShufflePost { link: new_link(.Gone), path: path.clone(), deadline: deadline, answer: Answer { status: 0, body: [] } }
+        peers.push(CleanupPeer { server: move server, post: move post })
+        if (try cleanup_connect(mut peers[d], mut poller, d)) is .Err(e) {
+            failed = .Some(e.clone())
+            peers[d].done = true
+        } else { left += 1 }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let scratch = Scratch.new()
+    while left > 0 {
+        let wait = query_wait(deadline, stop)?
+        let _ = std.sys.Poll.wait(mut poller, mut events, wait) catch { _ => fail io("can't wait for the network") }
+        for event in events {
+            let d = event.token.raw
+            if d >= peers.len() || peers[d].done { continue }
+            let _ = query_wait(deadline, stop)?
+            match try cleanup_step(mut peers[d], mut poller, mut scratch, d, token, version, stop) {
+                .Ok(false) => continue
+                .Ok(true) => {}
+                .Err(e) => { failed = .Some(e.clone()) }
+            }
+            peers[d].post.link.close(mut poller)
+            peers[d].done = true
+            left -= 1
+        }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    for p in peers { if p.waiting { return false } }
+    true
+}

@@ -1,0 +1,139 @@
+/// Durable reads and writes share a lock on a file of their own in the table's directory, which expiry, orphan removal, DROP and RENAME
+/// take alone. Tables that no durable query has used don't have the file, and nothing is locked there. Commits and renames go on locking the
+/// directory above, see [[objstore.hold_place]], which therefore never waits for a durable query.
+///
+/// Global lock order across `pkg/ledger` and `pkg/engine` (no path takes them in reverse):
+/// 1. Object-store maintenance guard (`hold_object_maintenance` / `hold_object_write`, S3 only).
+/// 2. Local durable-query / maintenance lock (`protect_folder` shared, or `hold_maintenance` / `hold_definition` exclusive non-blocking on
+///    `objstore.LOCK_FILE`, in sorted `plain_place` order when locking two directories).
+/// 3. Structural parent directory lock (`objstore.hold_place` / `objstore.hold_new_place`).
+/// 4. Structural own directory lock (`hold_dir`).
+namespace ledger
+
+priv const PENDING_QUERY: str = ".iceblood-pending-"
+
+pub fn pending_write_path(dir: str, query: str) -> str {
+    "$dir/$PENDING_QUERY${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(query)))}"
+}
+
+/// A query can read from its own append target. Retiring either reservation
+/// must leave the other intact.
+pub fn pending_read_path(dir: str, query: str) -> str {
+    "$dir/${PENDING_QUERY}read-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(query)))}"
+}
+
+/// How long a durable query waits for maintenance of a table to end.
+priv const FOLDER_WAIT_MS: u64 = 30_000
+
+priv fn local_error(path: str, e: std.sys.IoError) -> LedgerError { store_error(.Local { path: path.clone(), kind: .Some(e.kind) }) }
+
+/// Locks [[objstore.LOCK_FILE]] in the directory `path`. `.None` if somebody has it, or if `alone` and there is none.
+priv fn lock_folder(path: str, alone: bool) -> Option<std.os.Fd> needs { std.sys.Fs } fails { LedgerError } {
+    let file = "$path/${objstore.LOCK_FILE}"
+    let fd = std.sys.Fs.open(file, if alone { .ReadWrite } else { .ReadWriteCreate }) catch { e => fail local_error(file, e) }
+    let locked = try std.sys.Fs.lock(fd, if alone { .ExclusiveNonBlocking } else { .SharedNonBlocking })
+    if locked is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind is .WouldBlock { return .None }
+        fail local_error(file, e)
+    }
+    // DROP can move the directory between open and lock. A lock on the old file gives no rights over the table that now has the name.
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(mine) && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(now) &&
+        (now.inode != 0 || now.inode_hi != 0) && now.dev == mine.dev && now.inode == mine.inode && now.inode_hi == mine.inode_hi {
+        return .Some(move fd)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail .Wrong { what: "the directory ${objstore.shown_url(path)} changed while it was being locked" }
+}
+
+/// Keeps maintenance out of the table in `dir` until `held` is closed. Nothing above `dir` is locked: whoever drops a schema or moves a directory
+/// looks at the locks of all tables in it. Where the file can't be made, as on a read-only file system, a query goes on without it. If files that it
+/// reads are removed meanwhile, it fails, as any other query does.
+pub fn protect_folder(dir: str, mut held: Vec<std.os.Fd>, wait_ms: u64 = FOLDER_WAIT_MS) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    if !objstore.is_local(dir) { return }
+    if std.os.windows() { fail .Unsupported { what: "durable queries without local directory locks" } }
+    let path = objstore.local_path(dir).clone()
+    let waited: u64 = 0
+    loop {
+        let got = lock_folder(path, false) catch {
+            LedgerError.Store { error: .Local { kind: .Some(.Denied), .. } } => return,
+            LedgerError.Store { error: .Local { kind: .Some(.Other { code }), .. } } if code == std.os.EROFS => return,
+            e => fail e,
+        }
+        if move got is .Some(fd) { held.push_linear(move fd); return }
+        if waited >= wait_ms { fail .Wrong { what: "maintenance of the table at ${objstore.shown_url(dir)} is still running" } }
+        std.sys.Clock.sleep(std.time.millis(50))
+        waited += 50
+    }
+}
+
+/// Keeps durable queries out of `dir` and an existing `to` before [[objstore.hold_place]] and [[hold_dir]] are taken.
+/// A durable CREATE can hold an empty destination before it has written anything there.
+priv fn hold_rename_maintenance(dir: str, to: str, mut held: Vec<std.os.Fd>) needs { std.sys.Fs } fails { LedgerError } {
+    if !objstore.is_local(to) { fail .Unsupported { what: "a rename across file systems" } }
+    let dirs: Vec<(str, str)> = [(objstore.plain_place(dir), dir.clone())]
+    let target = objstore.local_path(to).clone()
+    if std.sys.Fs.exists(target) catch { e => fail local_error(target, e) } {
+        let to_place = objstore.plain_place(to)
+        if to_place != dirs[0].0 { dirs.push((move to_place, to.clone())) }
+    }
+    if dirs.len() == 2 && dirs[1].0 < dirs[0].0 { dirs.reverse() }
+    for (_, p) in dirs { hold_maintenance(p, mut held, true)? }
+}
+
+/// A crashed coordinator leaves a create-only reservation in the table.
+/// Neither age nor a broken marker establishes that the query was abandoned.
+/// Only its journal owner can retire it after reconciliation.
+priv fn check_reservations(path: str, tree: bool, mut held: Vec<std.os.Fd>) needs { std.sys.Fs } fails { LedgerError } {
+    let entries = std.sys.Fs.list(path) catch { e => fail local_error(path, e) }
+    if path.ends_with("/metadata/.iceblood-create") && entries.len() > 0 {
+        fail .Wrong { what: "a durable query is pending at ${objstore.shown_url(path)}" }
+    }
+    for e in entries {
+        if e.name.starts_with(PENDING_QUERY) || e.name == ".iceblood-create" && !(e.kind is .Dir) {
+            fail .Wrong { what: "a durable query is pending at ${objstore.shown_url(path)}" }
+        }
+        if e.name == objstore.LOCK_FILE && !std.os.windows() {
+            let .Some(fd) = lock_folder(path, true)? else { fail .Wrong { what: "a durable query or other maintenance is using the table at ${objstore.shown_url(path)}" } }
+            held.push_linear(move fd)
+        }
+        // Opening a half-moved child would try to lock its parent again
+        // for rename recovery while CASCADE owns that same directory.
+        if tree && e.name == ".renamed" && path.ends_with("/metadata") {
+            fail .Wrong { what: "cannot change ${objstore.shown_url(path)} during rename recovery" }
+        }
+        // Only tables have any of this, and below a table's data there are none.
+        if tree && e.kind is .Dir && (e.name != "data" || (std.sys.Fs.exists("$path/data/metadata") ?? true)) {
+            check_reservations("$path/${e.name}", true, mut held)?
+        }
+    }
+    if !tree {
+        let at = "$path/metadata/.iceblood-create"
+        if std.sys.Fs.exists(at) catch { e => fail local_error(at, e) } { check_reservations(at, true, mut held)? }
+    }
+}
+
+/// Fails if a durable query uses a table that is `dir` or anywhere in it, or has still to finish there, which includes CREATEs that no listing of
+/// tables has yet. Each of the tables is locked again when it is dropped.
+pub fn check_folder_tree(dir: str) needs { std.sys.Fs } fails { LedgerError } {
+    let held = Vec.new_linear<std.os.Fd>()
+    defer let_folders(move held)
+    hold_maintenance(dir, mut held, true)?
+}
+
+pub fn let_folders(move held: Vec<std.os.Fd>) needs { std.sys.Fs } { held.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) }) }
+
+/// Keeps durable queries out of `dir`, and with `tree` of every table in it, until `held` is closed.
+pub fn hold_maintenance(dir: str, mut held: Vec<std.os.Fd>, tree: bool = false) needs { std.sys.Fs } fails { LedgerError } {
+    if objstore.is_local(dir) { check_reservations(objstore.local_path(dir).clone(), tree, mut held)? }
+}
+
+/// Take exclusion at publication, including COMMIT of a staged replacement.
+/// Durable publication uses publish_append under the owner's shared lock.
+priv fn hold_definition(dir: str, create: bool, replace: bool, mut held: Vec<std.os.Fd>) needs { std.sys.Fs } fails { LedgerError } {
+    if !objstore.is_local(dir) || !create && !replace { return }
+    let path = objstore.local_path(dir).clone()
+    if !(std.sys.Fs.exists(path) catch { e => fail local_error(path, e) }) { return }
+    // A new relation can hide an existing namespace under the same name.
+    hold_maintenance(dir, mut held, create)?
+}

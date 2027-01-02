@@ -1,0 +1,407 @@
+/// A materialized exchange. Readers see only winning attempts. Wildcards would expose incomplete or superseded runs to the next stage.
+namespace engine
+
+priv fn exchange_workers(r: Runner) -> Option<u64> {
+    let .Some(w) = r.distributed else { return .None }
+    // With replicated joins a query is split by fragments or runs here.
+    if w.view().replicas { return .None }
+    if w.view().exchange_dir.len() == 0 || r.ctx.memory() == std.u64.MAX { return .None }
+    .Some(w.view().urls.len())
+}
+
+priv fn producer_tasks(plan: ExchangePlan, quota: u64) -> Vec<ExchangeTask> {
+    let tasks: Vec<ExchangeTask> = []
+    for i in 0..plan.inputs.len() {
+        let side: view ExchangeInput = plan.inputs[i]
+        for j in 0..side.producers.len() {
+            let p: view Producer = side.producers[j]
+            tasks.push(ExchangeTask {
+                sql: p.sql.clone(), worker: j, max_rows: p.max_rows, types: side.types.clone(),
+                input: .Some(i), keep: p.keep,
+            })
+        }
+    }
+    divide_exchange_quota(mut tasks, quota)
+    move tasks
+}
+
+priv struct Destination {
+    priv files: Vec<str> = [],
+    priv rows: u64 = 0,
+}
+
+/// Preserve evidence for empty partitions as well. A missing producer cannot count as empty.
+priv fn destinations(tasks: Vec<ExchangeTask>, completed: Vec<ExchangeReply>, owners: u64, sides: u64, buckets: Vec<u64>, order: Option<ExchangeOrder> = .None) -> Vec<Vec<Destination>> fails { exec.Error } {
+    if completed.len() != tasks.len() { fail wrong("distributed exchange missing producer") }
+    let routes: Vec<Vec<Destination>> = [[Destination {} for _ in 0..sides] for _ in 0..owners]
+    for i in 0..tasks.len() {
+        let .Some(side) = tasks[i].input else { fail wrong("distributed exchange missing input") }
+        let .Some(s) = completed[i].spill else { fail wrong("distributed exchange missing spill") }
+        if !s.closed || s.order != order || s.buckets != buckets || s.rows.len() != owners || s.paths.len() != owners { fail wrong("invalid distributed exchange routing") }
+        let total: u64 = 0
+        for d in 0..owners {
+            if (s.rows[d] == 0) != (s.paths[d].len() == 0) { fail wrong("distributed exchange lost a partition") }
+            if !s.broadcast || d == 0 { total += s.rows[d] }
+            routes[d][side].files.append_cloned(s.paths[d])
+            routes[d][side].rows += s.rows[d]
+        }
+        if total != completed[i].rows { fail wrong("distributed exchange lost producer rows") }
+    }
+    move routes
+}
+
+priv fn partition_source(d: Destination, alias: str, types: Vec<exec.Type>) -> str {
+    if d.rows == 0 {
+        let cols: Vec<str> = ["CAST(NULL AS ${types[i].name()}) AS c$i" for i in 0..types.len()]
+        return "(SELECT ${std.text.join(cols, ", ")} WHERE false) AS $alias"
+    }
+    let files: Vec<str> = [quoted_text(path) for path in d.files]
+    "read_parquet([${std.text.join(files, ", ")}], hive_partitioning=false) AS $alias"
+}
+
+priv fn owner_statement(plan: ExchangePlan, from: str, rows: u64 = 0) -> str fails { exec.Error } {
+    let sql: str = "SELECT ${std.text.join(plan.items, ", ")} FROM $from"
+    if plan.reduction.len() > 0 {
+        let by: str = if plan.by == 0 { "" } else { " GROUP BY ${std.text.join(["${i + 1}" for i in 0..plan.by], ", ")}" }
+        sql = "SELECT ${std.text.join(plan.reduction, ", ")} FROM ($sql) AS j$by"
+    }
+    if plan.asks.len() > 0 { sql = "SELECT * FROM ($sql) AS j WHERE ${plan.asks}" }
+    if plan.top > 0 {
+        sql = "$sql ORDER BY ${plan.ranking} LIMIT ${plan.top}"
+    } else if (plan.kind == "group" || (plan.reduction.len() > 0 && plan.by > 0)) && rows > PARTIAL_GROUPS {
+        // Groups can leave a worker in hash order. On a long run of similar high
+        // hash bits, rebuilding a dictionary for one spill batch can be quadratic.
+        // Order by the first text key to break those runs before transmission.
+        for k in plan.check_keys {
+            if plan.types[k] == .Text { sql.push(" ORDER BY ${k + 1}"); break }
+        }
+    }
+    if sql.len() > WORKER_STATEMENT { fail wrong("distributed exchange owner SQL exceeds 12 MiB") }
+    move sql
+}
+
+/// With an empty right input, left and anti joins still emit unmatched rows.
+/// A full join can emit rows from either side. Only a proved-empty result can skip the owner.
+priv fn owner_tasks(plan: ExchangePlan, routes: Vec<Vec<Destination>>, build_null: bool = false, streamed: bool = false) -> Vec<ExchangeTask> fails { exec.Error } {
+    if plan.kind == "set" { return set_owner_tasks(plan, routes)? }
+    if plan.inputs.len() > 2 { return multi_owner_tasks(plan, routes, streamed)? }
+    let tasks: Vec<ExchangeTask> = []
+    // Every unmatched comparison with a null is unknown. With an empty build even a
+    // null probe survives. Otherwise a null probe must also be rejected on an empty shard.
+    if plan.null_aware && build_null { return [] }
+    let reject_null: bool = plan.null_aware && routes.any(|s: Vec<Destination>| -> bool { s[1].rows > 0 })
+    let where: str = if reject_null { " WHERE l.c0 IS NOT NULL" } else { "" }
+    for i in 0..routes.len() {
+        let sides: view Vec<Destination> = routes[i]
+        let rows = sides[0].rows
+        if rows == 0 && (plan.join != .Full || sides[1].rows == 0) { continue }
+        let from = input_source(sides[0], "l", plan.inputs[0])
+        if sides.len() == 2 {
+            let other = sides[1].rows
+            if other == 0 && (plan.join is .Inner | .Semi) { continue }
+            let op: str = match plan.join {
+                .Inner => "INNER", .Left => "LEFT", .Full => "FULL", .Semi => "SEMI", .Anti => "ANTI",
+                .Mark => fail wrong("unsupported distributed join"),
+            }
+            let build = if plan.owner_count is .Some(count) {
+                let source = input_source(sides[1], "s", plan.inputs[1])
+                "(${count_rows_sql(source, count)}) AS r"
+            } else {
+                let source = input_source(sides[1], "r", plan.inputs[1])
+                if plan.merge_counts { merged_counts(source) } else { move source }
+            }
+            from = "$from $op JOIN $build"
+            // Merging the build counts leaves exactly one joined row per probe.
+            if !counted_join(plan) && !(plan.join is .Semi | .Anti) {
+                let pairs = std.u64.saturating_mul(rows, other)
+                let singles: u64 = if plan.join == .Full { std.u64.saturating_add(rows, other) } else if plan.join == .Left { rows } else { 0 }
+                rows = std.u64.saturating_add(pairs, singles)
+            }
+        }
+        if plan.below.len() > 0 { from = plan.below.replace(RUNS, from) }
+        let sql = owner_statement(plan, "$from ${plan.tail}$where", rows)?
+        tasks.push(ExchangeTask { sql: move sql, worker: i, max_rows: rows, types: plan.types.clone() })
+    }
+    move tasks
+}
+
+/// Live IPC buffers, decoder input, column vectors and encoder scratch, plus pending partitions.
+priv fn exchange_memory(frame: u64) -> u64 {
+    std.u64.saturating_add(std.u64.saturating_mul(frame, 5), 24 * 1_048_576)
+}
+
+/// Decide before dispatch. Checks worker hash/join state against worker memory and one
+/// coordinator reply lane against coordinator free memory. Returns the reason when refused.
+priv fn exchange_fit_issue(cx: exec.Context, plan: ExchangePlan, worker_mem: u64, terminal: bool = true) -> Option<str> {
+    if terminal && exchange_gather_estimate(plan) is .Some(bytes) && bytes > EXCHANGE_GATHER_BYTES {
+        return .Some("gather needs $bytes bytes, limit $EXCHANGE_GATHER_BYTES")
+    }
+    let need = exchange_transition(plan)
+    if need > worker_mem {
+        return .Some("worker state needs $need bytes, only $worker_mem free")
+    }
+    let coord_free = std.u64.saturating_sub(cx.memory(), cx.held())
+    let coord_lane = if terminal { owner_lane_memory(plan.types, plan_owner_rows(plan)) } else { receipt_lane(false, 0) }
+    if coord_lane > coord_free {
+        return .Some("coordinator lane needs $coord_lane bytes, only $coord_free free")
+    }
+    .None
+}
+
+/// Decide before dispatch. A wider owner frame may not fit even if the scan does.
+priv fn exchange_fits(cx: exec.Context, plan: ExchangePlan, terminal: bool = true, worker_mem: Option<u64> = .None) -> bool {
+    let mem = worker_mem ?? std.u64.saturating_sub(cx.memory(), cx.held())
+    exchange_fit_issue(cx, plan, mem, terminal) is .None
+}
+
+/// The most threads that wait for workers at once.
+priv const WAITING: u64 = 128
+
+/// What `f` gives for each of `items`, all at once. Each waits for another machine, so they don't take turns on this one's cores as in
+/// `par_map_dynamic`: a coordinator with four cores would otherwise keep at most four workers busy.
+priv fn all_at_once<U: std.Portable>(items: Vec<u64>, f: |u64| -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    let cap: u64 = std.num.max(WAITING, 8 * std.tasks.Tasks.width())
+    let out: Vec<U> = []
+    while out.len() < items.len() {
+        let (from, to): (u64, u64) = (out.len(), std.num.min(out.len() + cap, items.len()))
+        let some: Vec<U> = scope {
+            let waits: Vec<std.tasks.Task<U, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<U, std.tasks.NoError>>()
+            for k in from..to { let item = items[k]; waits.push_linear(fork { f(item) }) }
+            let each: Vec<U> = []
+            for w in move waits { each.push(w.join_ok()) }
+            move each
+        }
+        out.append_move(move some)
+    }
+    move out
+}
+
+/// Coordinator lane size for the widest task in `tasks`.
+priv fn wave_lane(w: WorkerPool, tasks: Vec<ExchangeTask>, plan: ExchangePlan) -> u64 {
+    let lane: u64 = 0
+    for task in tasks { lane = std.num.max(lane, task_lane(w, task, plan)) }
+    lane
+}
+
+/// Number of `tasks` the coordinator can run concurrently within `free` bytes.
+priv fn wave_width(w: WorkerPool, tasks: Vec<ExchangeTask>, plan: ExchangePlan, free: u64) -> u64 {
+    if tasks.len() == 0 { return 0 }
+    let lane = wave_lane(w, tasks, plan)
+    if lane == 0 { return 0 }
+    std.num.min(tasks.len(), free / lane)
+}
+
+/// Limit the number of simultaneous live batches independently of cluster size. Workers share
+/// no mutable result state. A failed wave terminates the exchange before the next one starts.
+priv fn exchange_wave(w: WorkerPool, root: str, tasks: Vec<ExchangeTask>, plan: ExchangePlan, buckets: Vec<u64>, cx: exec.Context, pool: objstore.Pool,
+    progress: Option<LaneProgress> = .None, move done: Vec<ExchangeReply> = []) -> Vec<ExchangeReply>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    check_wave_quota(tasks, done, w.exchange_bytes)?
+    if tasks.len() == 0 { return move done }
+    let free: u64 = std.u64.saturating_sub(cx.memory(), cx.held())
+    let avail: u64 = if progress is .Some(p) { std.u64.saturating_sub(free, p.reserved) } else { free }
+    let width: u64 = wave_width(w, tasks, plan, avail)
+    if width == 0 { fail wrong("not enough memory for one distributed exchange batch") }
+    let load = exchange_load(w)
+    defer { let _ = load.into_inner() }
+    while done.len() < tasks.len() {
+        let indices: Vec<u64> = [i for i in done.len()..std.num.min(done.len() + width, tasks.len())]
+        let failed = std.sync.Atomic.new(false)
+        let stop = if progress is .Some(p) { p.stop } else { client.Cancellation { query: pool.halted(), stage: failed } }
+        let batch = all_at_once<Result<ExchangeReply, exec.Error>>(indices, |i: u64| -> Result<ExchangeReply, exec.Error> {
+            let got = try checked_task(w, root, i, tasks[i], plan, buckets, cx, stop, pool, load)
+            if got is .Err(_) { stop_exchange(stop.stage) }
+            if progress is .Some(p) { writer_done(p.pending) }
+            move got
+        })
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let failure: Option<exec.Error> = .None
+        for result in move batch {
+            match move result {
+                .Ok(reply) => done.push(move reply),
+                .Err(e) => { failure = exchange_failure(failure, e) },
+            }
+        }
+        if move failure is .Some(e) {
+            if w.retry_exchange {
+                for reply in move done { cx.discard_batch(move reply.chunks)? }
+            }
+            fail e
+        }
+    }
+    move done
+}
+
+priv fn exchange_stages(mut cx: exec.Context, w: WorkerPool, root: str, plan: ExchangePlan, pool: objstore.Pool, mut trace: Vec<str>, later: Vec<ExchangePlan>) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    cx.make_dir()?
+    if plan.graph { return .Some(run_remote_graph(mut cx, w, root, plan, later, pool, mut trace)?) }
+    let worker_room = pool_worker_memory(w, cx)
+    if w.adaptive_groups && !w.stream_shuffle && later.len() == 0 && partial_group_plan(plan) is .Some(states) && exchange_fits(cx, states, true, .Some(worker_room)) {
+        return .Some(adaptive_group_stages(mut cx, w, root, plan, states, pool, mut trace)?)
+    }
+    if w.pipelined && can_pipeline(cx, plan, later, .Some(worker_room)) {
+        return pipeline_stages(mut cx, w, root, plan, pool, mut trace, later)?
+    }
+    if w.pipelined { trace.push("exchange barrier: ${plan.kind}") }
+    let producers = producer_tasks(plan, w.exchange_bytes)
+    let buckets: Vec<u64> = exchange_buckets(w.urls.len())
+    let forming = pool.trace.begin("partition distributed ${plan.kind}")
+    let first = try produce_with_domains(w, root, mut producers, plan, buckets, cx, pool, mut trace)
+    pool.trace.end(forming)
+    let made = first?
+    if w.durable_id.len() > 0 { trace.push("durable producers: ${restored_count(made)} restored of ${made.len()}") }
+    let (source_owners, owners) = admitted_owners(w, plan, producers, made, buckets, worker_room, broadcast_limit_for(worker_room), later.len() == 0, mut trace)?
+    if source_owners != w.urls.len() { buckets = exchange_buckets(source_owners) }
+    let totals = exchange_totals(made)
+    let kinds: Vec<str> = [plan.kind.clone()]
+    if later.len() > 0 && plan.reduction.len() > 0 {
+        kinds.push("group")
+        trace.push("exchange colocated: join -> group, ${owners.len()} tasks")
+    }
+    for i in 0..later.len() {
+        let before: view ExchangePlan = if i == 0 { plan } else { later[i - 1] }
+        owners = relay_owners(w, root, move owners, before, later[i], source_owners, cx, pool, mut totals, mut trace)?
+        kinds.push(later[i].kind.clone())
+        buckets = exchange_buckets(w.urls.len())
+        // Only the first join can have a single owner after a broadcast fallback.
+        source_owners = w.urls.len()
+    }
+    if later.len() > 0 { trace.push("distributed chain: ${std.text.join(kinds, " -> ")}") }
+    let last: view ExchangePlan = if later.len() == 0 { plan } else { later[later.len() - 1] }
+    .Some(finish_owners(mut cx, w, root, last, buckets, owners, producers.len(), totals, pool, mut trace)?)
+}
+
+priv fn finish_owners(mut cx: exec.Context, w: WorkerPool, root: str, plan: ExchangePlan, buckets: Vec<u64>, owners: Vec<ExchangeTask>,
+    producers: u64, totals: ExchangeTotals, pool: objstore.Pool, mut trace: Vec<str>, live_bytes: Option<u64> = .None) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let checkpoints: u64 = if w.durable_id.len() > 0 { owners.len() } else { 0 }
+    let grant = checkpoint_allowance(w.exchange_bytes, live_bytes ?? totals.bytes, w.urls.len(), checkpoints)?
+    let reducing = pool.trace.begin("finish distributed ${plan.kind}")
+    let second = if w.durable_id.len() > 0 {
+        let checkpoint = WorkerPool { exchange_bytes: grant, ..w.clone() }
+        try exchange_wave(checkpoint, root, owners, plan, buckets, cx, pool)
+    } else { try exchange_wave(w, root, owners, plan, buckets, cx, pool) }
+    pool.trace.end(reducing)
+    let ready = second?
+    if w.durable_id.len() > 0 { trace.push("durable owners: ${restored_count(ready)} restored of ${ready.len()}") }
+    report_exchange(mut cx, w, plan, owners.len(), producers, totals, move ready, mut trace)
+}
+
+priv fn report_exchange(mut cx: exec.Context, w: WorkerPool, plan: ExchangePlan, owners: u64, producers: u64,
+    totals: ExchangeTotals, move final: Vec<ExchangeReply>, mut trace: Vec<str>) -> u64
+{
+    if plan.reduction.len() > 0 {
+        let joined: u64 = 0
+        for reply in final { joined = std.u64.saturating_add(joined, reply.accounted) }
+        let mode: str = if plan.combine is .Some(_) { "partial" } else { "complete" }
+        trace.push("exchange join aggregate: $joined joined rows, $mode groups")
+    }
+    if plan.top > 0 {
+        let complete: u64 = 0
+        for reply in final { complete = std.u64.saturating_add(complete, reply.before_top) }
+        trace.push("exchange top: $complete rows before ranking, at most ${plan.top} per owner")
+    }
+    let (table, received, output, again) = publish_exchange(mut cx, plan, move final)
+    let retries = totals.retries + again
+    trace.push("distributed exchange: $producers producers, $owners owners, ${totals.rows} input rows, ${totals.bytes} spill bytes, $output result rows (${plan.kind})")
+    if w.worker_writes { trace.push("exchange worker writes: ${totals.tasks} attempts, ${totals.bytes} bytes") }
+    if w.native_batches {
+        trace.push("exchange native: ${totals.batches} batches, ${totals.live_rows} live rows, ${totals.all_rows - totals.live_rows} tail rows, ${totals.in_flight} sent before end")
+    }
+    if w.stream_shuffle { trace.push("exchange stream: ${totals.blocks} blocks, ${totals.bytes - totals.retained_bytes} bytes") }
+    trace.push("exchange IPC: ${totals.ipc} producer bytes, $received owner bytes, $retries retries")
+    table
+}
+
+/// Join completed streams in task order. With range ownership this is the global sort order.
+priv fn publish_exchange(mut cx: exec.Context, plan: ExchangePlan, move final: Vec<ExchangeReply>) -> (u64, u64, u64, u64) {
+    let retries: u64 = 0
+    let chunks: Vec<exec.Chunk> = []
+    let output: u64 = 0
+    let received: u64 = 0
+    for reply in move final {
+        retries += reply.retries
+        output += reply.rows
+        received += reply.ipc
+        for chunk in move reply.chunks { chunks.push(move chunk) }
+    }
+    let cols: Vec<exec.Col> = [exec.Col.new(physical_type(plan.types[i]), 0) for i in 0..plan.ids.len()]
+    let empty = cx.add(exec.Rows.of(0, move cols), plan.ids)
+    let table: u64 = if output == 0 { empty } else { cx.disk_table(empty, output, move chunks) }
+    (table, received, output, retries)
+}
+
+priv fn run_exchange(mut r: Runner, plan: ExchangePlan, pool: objstore.Pool, later: Vec<ExchangePlan> = []) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(w) = r.distributed else { fail wrong("no exchange workers") }
+    let disk: WorkerPool = w.view().to_owned()
+    if needs_exchange_codec(disk) || movable_exchange(disk) {
+        if !disk.preflighted {
+            let (unavailable, folds) = exchange_capabilities(disk, pool)?
+            disk.unavailable = move unavailable
+            disk.folded_relays = folds
+        }
+        if disk.typed_fragments { r.trace.push("exchange fragments: v$EXCHANGE_CODEC, ${exchange_peers(disk).len() - disk.unavailable.len()} workers") }
+    }
+    disk.filters = disk.filters && r.opt.takes(.Keys)
+    // Only a consumptive inbox has no reusable boundary inside the
+    // exchange. Its single region closes before the sealed-run fallback.
+    match try exchange_attempt(mut r, disk, plan, pool, later) {
+        .Ok(.Some(table)) => return table,
+        .Ok(.None) => r.trace.push("exchange memory: capacity decline, retry on disk"),
+        .Err(.Retry(.Exchange)) if disk.retry_exchange && disk.receivers && disk.receiver_mb > 0 && later.len() == 0 => {
+            if pool.stopped() { fail .Scan { error: .Cancelled } }
+            r.trace.push("exchange recovery: transport loss, fresh exchange on disk")
+        }
+        .Err(e) => fail e,
+    }
+    disk.retry_exchange = false
+    disk.receiver_mb = 0
+    disk.receivers = false
+    exchange_attempt(mut r, disk, plan, pool, later)? ?? fail wrong("unexpected second receiver decline")
+}
+
+priv fn exchange_attempt(mut r: Runner, w: WorkerPool, plan: ExchangePlan, pool: objstore.Pool, later: Vec<ExchangePlan>) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if w.durable_id.len() > 0 {
+        if w.stream_shuffle || !w.worker_writes || !partition_id(w.generation) { fail wrong("invalid durable execution") }
+        return exchange_stages(mut r.ctx, w, w.checkpoint_root(), plan, pool, mut r.trace, later)?
+    }
+    let id: str = client.new_query_id() catch { e => fail remote_error(e) }
+    let root: str = "${w.exchange_dir}/iceblood-exchange-$id"
+    std.sys.Fs.create_dir_mode(root, 0o700) catch { e => fail .Disk { what: "cannot create distributed exchange $root: $e" } }
+    // SIGINT and the memory governor can stop the process before the CLI unwinds.
+    pool.spills_to(root)
+    let result: Result<Option<u64>, exec.Error> = if w.stream_shuffle {
+        try shuffled_stages(mut r.ctx, w, id, root, plan, pool, mut r.trace, later)
+    } else { try exchange_stages(mut r.ctx, w, root, plan, pool, mut r.trace, later) }
+    close_exchange(root, result.is_err())?
+    result?
+}
+
+/// Removes the files of an exchange. After a failure other workers may still write a
+/// run until they see the cancellation: wait for them briefly, and keep the first error.
+priv fn close_exchange(root: str, failed: bool) needs { std.sys.Fs, std.sys.Clock } fails { exec.Error } {
+    if failed {
+        for turn in 0..8 {
+            if (try std.sys.Fs.remove_tree(root)).is_ok() { return }
+            std.sys.Clock.sleep(std.time.millis((5 << turn).to_i64()))
+        }
+        return
+    }
+    std.sys.Fs.remove_tree(root) catch { e => fail .Disk { what: "cannot remove distributed exchange $root: $e" } }
+}
+
+priv fn exchange_table(mut r: Runner, plan: ExchangePlan, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let t = run_exchange(mut r, plan, pool)?
+    r.fetched([side.table for side in plan.inputs])
+    table_pipe(t)
+}

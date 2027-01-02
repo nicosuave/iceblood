@@ -38,6 +38,7 @@ Against `iceblood serve` over the tables that `make_tables.py` writes with PyIce
 
 | Script | What it checks |
 | --- | --- |
+| `check_results.py` | Decimal precision across batches, empty results, schema changes, missing rows and interruption after the first batch. Without a URL, runs only its own HTTP fixtures |
 | `check_server.py` | Every value of a table of 2 million rows, metadata, cancelling, threads, 1,500 queries in a row, Polars, pandas, DuckDB |
 | `check_parameters.py` | Parameters of every type there and back, in filters, limits and lists, and wrong ones |
 | `check_transactions.py` | Autocommit off: commit, rollback, conflicts, metadata inside a transaction, close, threads. Server with `--allow-writes` |

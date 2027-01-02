@@ -88,6 +88,7 @@ def main():
             serve = [os.path.abspath(chosen.iceblood), "serve", "--folder", folder / "warehouse", "--listen"]
             port = free_port()
             url = f"http://127.0.0.1:{start([*serve, f'127.0.0.1:{port}'], port)}"
+            run("check_results.py", url)
             run("check_server.py", url, folder)
             run("check_parameters.py", url, folder)
             (folder / "changing").mkdir()

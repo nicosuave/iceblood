@@ -1,0 +1,336 @@
+/// Direct uploads have a durable owner before the first byte reaches S3.
+/// Listing discovers candidates only. The journal decides which files won.
+namespace engine
+
+@derive(std.Json)
+priv struct WriterAttempt {
+    pub query: str,
+    pub root: str,
+    pub index: u64,
+    pub attempt: str,
+    pub owner: str,
+    pub sizes: Vec<u64>,
+}
+
+priv fn record_writer(p: PartitionRequest, sink: TableSink, id: str, files: Vec<iceberg.FileRecord>, pool: objstore.Pool)
+    -> str needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if files.len() == 0 { return "" }
+    let owner = client.new_query_id() catch { e => fail located("", remote_error(e)) }
+    let claim = WriterAttempt { query: p.query.clone(), root: sink.data_root.clone(), index: p.index,
+        attempt: id.clone(), owner: owner.clone(), sizes: [f.size.to_u64() for f in files] }
+    let body = std.json.encode(claim)
+    let key = "${p.store}/attempts/$id-${journal_hash(body)}"
+    let ok = pool.put_new(key, std.bytes.of_str(body)) catch { e => fail said(objstore.error_text(e)) }
+    if !ok { fail said("cannot reserve direct writer attempt") }
+    move owner
+}
+
+priv fn attempt_name(name: str) -> bool {
+    if name.len() != 97 || name.byte(32) != 45 { return false }
+    for i in 0..97 {
+        if i == 32 { continue }
+        let b = name.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv struct CleanupTarget {
+    priv query: str,
+    priv directory_hash: str,
+}
+
+priv fn decode_writer(name: str, body: str, d: CleanupTarget) -> WriterAttempt fails { Error } {
+    let claim = std.json.decode<WriterAttempt>(body) catch { _ => fail said("invalid writer attempt") }
+    if !partition_id(claim.attempt) || !partition_id(claim.owner) || claim.query != d.query ||
+        !recovery_prefix(claim.root) || !claim.root.ends_with("/data") || journal_hash(claim.root[0..claim.root.len() - 5]) != d.directory_hash ||
+        name != "${claim.attempt}-${journal_hash(body)}" || claim.sizes.len() == 0 || claim.sizes.len() > 8192 {
+        fail said("wrong writer attempt identity")
+    }
+    for size in claim.sizes { if size < 12 || size > std.i64.MAX.to_u64() { fail said("invalid writer attempt size") } }
+    move claim
+}
+
+priv fn load_writer(root: str, name: str, target: CleanupTarget, pool: objstore.Pool)
+    -> WriterAttempt needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !attempt_name(name) { fail said("invalid cleanup attempt name") }
+    let got = pool.read_object("$root/$name", 262144) catch { e => fail said(objstore.error_text(e)) }
+    let .Some(bytes) = move got else { fail said("missing cleanup attempt") }
+    let text = std.text.from_utf8(bytes) catch { _ => fail said("invalid cleanup attempt text") }
+    decode_writer(name, text, target)?
+}
+
+/// This prefix is private to the recovery store. A second write on the
+/// same table can finish a sweep interrupted by process or service failure.
+priv fn cleanup_queue(w: WorkerPool, dir: str) -> str fails { Error } {
+    queue_by_hash(w, journal_hash(dir))?
+}
+
+priv fn queue_by_hash(w: WorkerPool, digest: str) -> str fails { Error } {
+    let base = recovery_base(w) catch { e => fail located("", e) }
+    if digest.len() != 64 || !partition_id(digest[0..32]) || !partition_id(digest[32..64]) {
+        fail said("invalid cleanup table digest")
+    }
+    "$base/cleanup/$digest"
+}
+
+priv fn queue_cleanup(w: WorkerPool, dir: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let key = "${cleanup_queue(w, dir)?}/${w.durable_id}"
+    let ok = pool.put_new(key, std.bytes.of_str(w.durable_id)) catch { e => fail said(objstore.error_text(e)) }
+    if !ok { fail said("invalid cleanup marker") }
+}
+
+@derive(Copy)
+priv struct Sweep {
+    priv budget: Option<QuerySweepBudget> = .None,
+    priv deleted: u64 = 0,
+    priv aborted: u64 = 0,
+    priv deferred: u64 = 0,
+    priv checked: bool = false,
+}
+
+/// Reopen after listing, so any snapshots added during discovery are
+/// protected too. A replacement table must never inherit a pending sweep.
+priv fn protect_snapshots(dir: str, doc: ledger.Doc, minimum: u64, mut keep: Map<str, bool>, pool: objstore.Pool, budget: Option<QuerySweepBudget>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let o = ledger.open_folder([], dir, pool) catch { e => fail ledger_error(e) }
+    let .Folder { version, .. } = o.home else { fail said("expected a folder table") }
+    if version < minimum { fail said("older table during cleanup") }
+    let uuid = doc.text("table-uuid") ?? fail said("missing cleanup table UUID")
+    if uuid.len() == 0 || o.doc.text("table-uuid") != .Some(uuid) || o.table.location != dir ||
+        std.text.lower(o.prop("gc.enabled", "true")) != "true" || table_data_root(o)? != "$dir/data" {
+        fail said("cleanup disabled or table changed")
+    }
+    check_sweep_budget(pool, budget)?
+    let named = ledger.everything_named(o, pool, budget is .Some(_)) catch { e => fail ledger_error(e) }
+    for file in named { keep.insert(objstore.one_name(file), true) }
+}
+
+priv fn clean_attempt(w: WorkerPool, a: WriterAttempt, keep: Map<str, bool>, mut sweep: Sweep, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    for k in 0..a.sizes.len() {
+        check_sweep_budget(pool, sweep.budget)?
+        let url = table_object(a.root, a.query, a.index, a.attempt, k)
+        if keep.lookup(objstore.one_name(url)) is .Some(_) { continue }
+        if a.sizes[k] > objstore.SMALL_PART_BYTES {
+            let side = "${w.object_root}/uploads/${a.attempt}-$k"
+            let aborted = pool.abort_table_upload(url, a.owner, side) catch { e => fail said(objstore.error_text(e)) }
+            if aborted { sweep.aborted += 1 }
+        }
+        if !sweep.checked {
+            let probe = client.new_query_id() catch { e => fail located("", remote_error(e)) }
+            pool.probe_table_delete("${w.object_root}/delete-probe-$probe", probe) catch { e => fail said(objstore.error_text(e)) }
+            sweep.checked = true
+        }
+        check_sweep_budget(pool, sweep.budget)?
+        let removed = pool.remove_owned_table_file(url, a.sizes[k], a.owner) catch { e => fail said(objstore.error_text(e)) }
+        if removed { sweep.deleted += 1 }
+    }
+}
+
+/// Expiration of the replay CSV does not cancel a committed write.
+/// The two records are immutable across the result-retirement CAS.
+priv fn completed_write_head(h: JournalHead) -> bool {
+    if expired_head(h) { return result_expired(h) && record_digest(h, "result") is .None }
+    record_digest(h, "result") is .Some(_)
+}
+
+priv fn cleanup_decision(w: WorkerPool, h: JournalHead, pool: objstore.Pool)
+    -> WriteDecision needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !completed_write_head(h) { fail said("write still recoverable") }
+    if h.result_policy is .Some(policy) && policy.root != journal_hash(w.object_root) { fail said("wrong write cleanup root") }
+    let saved = observed_record(w, pool, h, "write-decision") catch { e => fail located("", e) }
+    let .Some(body) = move saved else { fail said("missing cleanup decision") }
+    let d = std.json.decode<WriteDecision>(body) catch { _ => fail said("invalid cleanup decision") }
+    let base = observed_record(w, pool, h, "write-base") catch { e => fail located("", e) }
+    validate_write_decision(w, d, base)?
+    let .Some(digest) = record_digest(h, "write-base") else { fail said("missing cleanup write base") }
+    let (hash, version, _) = cleanup_base(d.base, digest)?
+    if !recovery_prefix(d.dir) || journal_hash(d.dir) != hash || d.version != version { fail said("cleanup target mismatch") }
+    move d
+}
+
+/// Protect decision winners even if their snapshot has since been retired.
+priv fn sweep_decision(w: WorkerPool, d: WriteDecision, mut sweep: Sweep, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if d.version == 0 { retire_create(d.dir, d.query, pool)? }
+    let keep: Map<str, bool> = Map.new()
+    for f in d.files { keep.insert(objstore.one_name(f.path), true) }
+    let root = "${w.object_root}/attempts"
+    let names = sweep_names(root, pool, sweep.budget)?
+    let target = CleanupTarget { query: d.query.clone(), directory_hash: journal_hash(d.dir) }
+    let ready = false
+    for name in names {
+        check_sweep_budget(pool, sweep.budget)?
+        let a = load_writer(root, name, target, pool)?
+        // An attempt can win only as a whole. Avoid scanning the table's
+        // history on the common path where no worker had to retry.
+        if !ready && keep.lookup(table_object(a.root, a.query, a.index, a.attempt, 0)) is .Some(_) { continue }
+        if !ready {
+            if !version_present(d, pool)? { fail said("missing cleanup commit") }
+            let doc = ledger.Doc.parse(std.bytes.of_str(d.metadata)) catch { _ => fail said("invalid cleanup metadata") }
+            protect_snapshots(d.dir, doc, d.version + 1, mut keep, pool, sweep.budget)?
+            ready = true
+        }
+        clean_attempt(w, a, keep, mut sweep, pool)?
+    }
+}
+
+priv fn sweep_committed(w: WorkerPool, dir: str, mut sweep: Sweep, pool: objstore.Pool)
+    -> bool needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let got = observe_head(w, pool) catch { e => fail located("", e) }
+    let .Some(head) = move got else { fail said("missing cleanup journal") }
+    if !completed_write_head(head.state) { return false }
+    let d = cleanup_decision(w, head.state, pool)?
+    if d.dir != dir { fail said("cleanup table mismatch") }
+    sweep_decision(w, d, mut sweep, pool)?
+    true
+}
+
+/// The scheduled collector has no SQL or table name. Use only the target
+/// bound by both retained records and retire the exact table queue marker.
+priv fn reclaim_result_write(w: WorkerPool, h: JournalHead, pool: objstore.Pool, budget: Option<QuerySweepBudget>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let d = cleanup_decision(w, h, pool)?
+    let key = "${cleanup_queue(w, d.dir)?}/${w.durable_id}"
+    let sweep = Sweep { budget: budget }
+    sweep_decision(w, d, mut sweep, pool)?
+    pool.retire_cleanup_marker(key, w.durable_id) catch { e => fail said(objstore.error_text(e)) }
+}
+
+/// For an expired INSERT the bound base version proves which table owned
+/// the failed attempt. A new table at that location must never inherit it.
+priv fn protect_abandoned(dir: str, version: u64, state: str, mut keep: Map<str, bool>, pool: objstore.Pool, budget: Option<QuerySweepBudget>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if version == 0 {
+        // CTAS has no committed UUID. Any table at the path makes this
+        // destination ambiguous, as does failure to inspect its metadata.
+        match try ledger.open_folder([], dir, pool) {
+            .Err(.NoTable { .. }) => return,
+            .Err(e) => fail ledger_error(e),
+            .Ok(_) => fail said("abandoned create destination occupied"),
+        }
+    }
+    let root = "$dir/metadata/v$version"
+    for suffix in [".metadata.json", ".gz.metadata.json", ".metadata.json.gz"] {
+        let got = pool.read_object("$root$suffix", RECORD_LIMIT) catch { e => fail said(objstore.error_text(e)) }
+        let .Some(bytes) = move got else { continue }
+        let plain = iceberg.plain_metadata(bytes) catch { _ => fail said("invalid cleanup base metadata") }
+        let doc = ledger.Doc.parse(plain) catch { _ => fail said("invalid cleanup base document") }
+        if journal_hash(doc.encode()) != state { fail said("abandoned write base changed") }
+        protect_snapshots(dir, doc, version, mut keep, pool, budget)?
+        return
+    }
+    fail said("missing abandoned write base")
+}
+
+priv fn cleanup_base(text: str, digest: str) -> (str, u64, str) fails { Error } {
+    let parts = text.split("/")
+    if parts.len() != 3 || journal_hash(text) != digest { fail said("invalid cleanup write base") }
+    let n = std.text.parse_u64(parts[1]) catch { _ => fail said("invalid cleanup base version") }
+    let state = parts[2].clone()
+    if n == std.u64.MAX || "$n" != parts[1] ||
+        (n == 0 && state != "create") ||
+        (n > 0 && (state.len() != 64 || !partition_id(state[0..32]) || !partition_id(state[32..64]))) {
+        fail said("invalid cleanup base identity")
+    }
+    (parts[0].clone(), n, move state)
+}
+
+/// A sealed tombstone excludes every future decision, including in-flight
+/// CAS requests. Keep the small ownership records so a later sweep can
+/// collect worker PUTs that finish after this listing.
+priv fn reclaim_abandoned_write(w: WorkerPool, h: JournalHead, pool: objstore.Pool, budget: Option<QuerySweepBudget>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if !expired_head(h) || result_expired(h) || record_digest(h, "write-decision") is .Some(_) || record_digest(h, "result") is .Some(_) {
+        fail said("cannot reclaim a recoverable write")
+    }
+    let .Some(digest) = record_digest(h, "write-base") else { return }
+    let got = pool.read_object("${w.object_root}/records/$digest", 256) catch { e => fail said(objstore.error_text(e)) }
+    let .Some(bytes) = move got else { fail said("missing cleanup write base") }
+    let text = std.text.from_utf8(bytes) catch { _ => fail said("invalid cleanup base text") }
+    let (hash, version, state) = cleanup_base(text, digest)?
+    let key = "${queue_by_hash(w, hash)?}/${w.durable_id}"
+    if version == 0 {
+        let recorded = observed_record(w, pool, h, "create-target") catch { e => fail located("", e) }
+        if recorded is .Some(dir) {
+            if !recovery_prefix(dir) || journal_hash(dir) != hash { fail said("wrong abandoned create target") }
+            retire_create(dir, w.durable_id, pool)?
+        }
+    }
+    let target = CleanupTarget { query: w.durable_id.clone(), directory_hash: move hash }
+    let root = "${w.object_root}/attempts"
+    let names = sweep_names(root, pool, budget)?
+    let keep: Map<str, bool> = Map.new()
+    let sweep = Sweep { budget: budget }
+    let ready = false
+    for name in names {
+        check_sweep_budget(pool, sweep.budget)?
+        let a = load_writer(root, name, target, pool)?
+        if !ready {
+            protect_abandoned(a.root[0..a.root.len() - 5].clone(), version, state, mut keep, pool, budget)?
+            ready = true
+        }
+        clean_attempt(w, a, keep, mut sweep, pool)?
+    }
+    pool.retire_cleanup_marker(key, w.durable_id) catch { e => fail said(objstore.error_text(e)) }
+}
+
+priv fn cleanup_table(w: WorkerPool, dir: str, mut sweep: Sweep, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let queue = cleanup_queue(w, dir)?
+    let prior = sweep_names(queue, pool, sweep.budget)?
+    let queries: Vec<str> = [w.durable_id.clone()]
+    for id in prior {
+        if id != w.durable_id && partition_id(id) { queries.push(id.clone()) }
+    }
+    for id in queries {
+        check_sweep_budget(pool, sweep.budget)?
+        let other = w.clone()
+        other.durable_id = id.clone()
+        other.object_root = "${w.object_root[0..w.object_root.len() - 32]}$id"
+        match try sweep_committed(other, dir, mut sweep, pool) {
+            .Ok(true) => {
+                if prior.contains(id) {
+                    let marker = "$queue/$id"
+                    if (try pool.retire_cleanup_marker(marker, id)).is_err() { sweep.deferred += 1 }
+                }
+            },
+            .Ok(false) => {},
+            .Err(_) => { sweep.deferred += 1 },
+        }
+    }
+}
+
+/// Cleanup never changes the outcome of an already committed statement.
+pub fn WorkerPool.cleanup_writes(w: WorkerPool, text: str, lake: Lake, pool: objstore.Pool, stats: bool)
+    needs { std.sys.Fs, std.sys.Stdio, objstore.Host }
+{
+    if !w.on_objects() || !w.distributed_writes { return }
+    let .Ok((s, 0)) = try sql.parse_statement(text) else { return }
+    let name = match s {
+        .Insert { name, .. } => name.clone(),
+        .CreateTable { make } => make.name.clone(),
+        _ => return,
+    }
+    let dir = lake.dir_of(name)
+    let start = pool.stats()
+    let sweep = Sweep { budget: .Some(QuerySweepBudget { started: std.sys.Clock.now(), requests: start.requests, bytes: start.bytes }) }
+    if !recovery_prefix(dir) || !dir.starts_with("${lake.root}/") ||
+        (try cleanup_table(w, dir, mut sweep, pool)).is_err() { sweep.deferred += 1 }
+    if sweep.deferred > 0 { std.sys.Stdio.eprintln("S3 cleanup deferred for ${sweep.deferred} write(s)") }
+    if stats { std.sys.Stdio.eprintln("S3 cleanup: ${sweep.deleted} files removed, ${sweep.aborted} multipart uploads aborted") }
+}

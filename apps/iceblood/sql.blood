@@ -19,12 +19,125 @@ priv fn run_sql(a: Args, out: Option<view otlp.Exporter>, stops: Stops) -> u8
     } }
     // Alone, it is run as it was written.
     if parts.len() < 2 { parts = [(0, text.clone())] }
+    if a.distributed is .Some(pool_box) && pool_box.view().checkpoint_root().len() > 0 {
+        if parts.len() != 1 { fail BadArg { msg: "durable mode accepts one statement" } }
+        let w: engine.WorkerPool = pool_box.view().to_owned()
+        w.validate_query(text)?
+        if !w.on_objects() {
+            let held = w.claim_query()?
+            defer std.sys.Fs.close_quiet(move held)
+            let pending = w.begin_query(text, a.start, pool, .Some(lake))?
+            return run_durable(w, pending, a, text, mut lake, pool, pool, out, stops)?
+        }
+        let pending = w.begin_query(text, a.start, pool)?
+        let scratch = w.checkpoint_root()
+        defer { std.sys.Fs.remove_tree(scratch) ?? () }
+        if pending.len() == 0 { return run_durable(w, pending, a, text, mut lake, pool, pool, out, stops)? }
+        // Renew independently of the data pool. A blocked scan or worker RPC
+        // must not hold up the coordinator's S3 connection.
+        let control = open_pool(a, lake.grants())?
+        defer control.close()
+        let done = std.sync.WaitFlag.new()
+        let fenced = std.sync.Atomic.new(false)
+        return scope {
+            let watch: std.tasks.Task<(), std.tasks.NoError> = fork { w.renew_until(control, done, pool, fenced) }
+            defer watch.join_ok()
+            defer done.notify_all()
+            run_durable(w, pending, a, text, mut lake, pool, control, out, stops) catch { e => {
+                if fenced.load(.Acquire) && stops.code.load(.Acquire) == 0 {
+                    fail engine.Error.Query { line: 0, column: 0, what: "stale exchange leader" }
+                }
+                fail e
+            } }
+        }
+    }
+
     run_all(a, text, parts, mut lake, mut pool, out, stops) catch { e => {
         end_turn(mut lake, pool)
         fail e
     } }
     end_turn(mut lake, pool)
     0
+}
+
+/// SIGINT and administrative SIGTERM request cancellation. SIGHUP only
+/// detaches this client. A worker or transport error never sets stops.code.
+priv fn durable_signal(w: engine.WorkerPool, done: std.sync.WaitFlag, pool: objstore.Pool, control: objstore.Pool,
+    stops: Stops, text: str, out: Option<view otlp.Exporter>, tell: Telling, watch: Watch,
+    writing: std.sync.Atomic<bool>, replay: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, objstore.Host }
+{
+    while stops.code.load(.Acquire) == 0 && !done.wait_timeout(LOOK_NS) {}
+    let code = stops.code.load(.Acquire)
+    if code == 0 { return }
+    pool.stop()
+    if replay || writing.load(.Acquire) {
+        // A replay can stop its GET but never cancel the published query.
+        // After the pin is gone a full stdout pipe must not hold up exit.
+        if code is 130 | 143 { complain("durable result already published") }
+        if writing.load(.Acquire) { stops.busy.store(false, .Release) }
+        return
+    }
+    tell_cut(tell, text, pool, out, watch)
+    if !(code is 130 | 143) { return }
+    // Only S3 can fence an in-flight publisher. On disk the foreground
+    // owns the lock until this task joins and cannot publish after done.
+    if !w.on_objects() && !done.wait_timeout(TELL_NS - 100_000_000) {
+        complain("durable cancellation unconfirmed, retry with the same --durable-id")
+        return
+    }
+    match try w.cancel_query(control) {
+        .Ok(.Cancelled) => complain("durable query cancelled"),
+        .Ok(.Published) => complain("durable result already published"),
+        .Ok(.WriteDecided) => complain("durable write already decided, resume with the same --durable-id for its outcome"),
+        .Err(e) => complain("durable cancellation unconfirmed, retry with the same --durable-id: ${engine.reason(e)}"),
+    }
+}
+
+priv fn run_durable(w: engine.WorkerPool, pending: str, a: Args, text: str, mut lake: engine.Lake, pool: objstore.Pool,
+    control: objstore.Pool, out: Option<view otlp.Exporter>, stops: Stops) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory }
+    fails { engine.Error, std.sys.IoError }
+{
+    // A signal waits through publication and retirement of any reader pin.
+    stops.busy.store(stops.watched, .Release)
+    defer stops.busy.store(false, .Release)
+    let replay = pending.len() == 0
+    let watch = watcher(a)
+    let tell = Telling.new(watch, out, true)
+    let done = std.sync.WaitFlag.new()
+    let capacity = w.claim_result()?
+    defer capacity.close()
+    let writing = capacity.output_flag()
+    if !replay {
+        watch.shown.path = pending.clone()
+        watch.shown.result = .Some(capacity.writer())
+    }
+    scope {
+        defer w.discard_pending(pending)
+        let signal: std.tasks.Task<(), std.tasks.NoError> = fork {
+            durable_signal(w, done, pool, control, stops, text, out, tell, watch, writing, replay)
+        }
+        defer signal.join_ok()
+        defer done.notify_all()
+        if stops.code.load(.Acquire) != 0 { fail engine.Error.Scan { error: .Cancelled } }
+        if replay {
+            if a.stats { std.sys.Stdio.eprintln("durable result: already committed") }
+        } else {
+            let memory = whole_memory(a)
+            let limits = engine.Limits { distributed: .Some(Box.new(w.clone())), scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }
+            pool.limit_pages(memory)
+            let r = run_watched(a, text, limits, mut lake, pool, out, watch, tell, true)?
+            if a.stats { print_stats(a, r, pool) }
+            r.close()
+            if pool.stopped() || stops.code.load(.Acquire) != 0 { fail engine.Error.Scan { error: .Cancelled } }
+        }
+        w.finish_query(pending, pool, capacity)?
+    }
+    stops.busy.store(false, .Release)
+    w.cleanup_writes(text, lake, pool, a.stats)
+    w.cleanup_queries(pool, a.stats)
+    return 0
 }
 
 /// Takes back what a transaction without its COMMIT did.
@@ -81,19 +194,21 @@ priv fn run_one(a: Args, text: str, mut lake: engine.Lake, mut pool: objstore.Po
     for k in 0..a.repeat {
         if a.cold && k > 0 { renew_pool(a, mut lake, mut pool) catch { e => fail store_error(e) } }
         pool.limit_pages(memory)
-        let r: engine.Answer = run_interruptible(stops, a, text, engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }, mut lake, pool, out, watch, k == 0, k + 1 == a.repeat)?
+        let r: engine.Answer = run_interruptible(stops, a, text, engine.Limits { distributed: a.distributed.clone(), scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }, mut lake, pool, out, watch, k == 0, k + 1 == a.repeat)?
         defer r.close()
-        if a.stats && k + 1 == a.repeat {
-            for line in r.trace() { std.sys.Stdio.eprintln(line) }
-            for (name, s) in r.scans() { std.sys.Stdio.eprintln("$name: $s") }
-            std.sys.Stdio.eprintln("${pool.stats()}")
-            let limits: str = pool.limits()
-            if limits.len() > 0 { std.sys.Stdio.eprintln("request limit, ms:connections/in flight/MB/s:$limits") }
-            if a.disk.len() > 0 {
-                let (ends, data) = (pool.cache.disk_traffic(), pool.data.disk_traffic())
-                std.sys.Stdio.eprintln("disk cache: read ${ends.0 + data.0} bytes, wrote ${ends.1 + data.1}")
-            }
-        }
+        if a.stats && k + 1 == a.repeat { print_stats(a, r, pool) }
+    }
+}
+
+priv fn print_stats(a: Args, r: engine.Answer, pool: objstore.Pool) needs { std.sys.Stdio } {
+    for line in r.trace() { std.sys.Stdio.eprintln(line) }
+    for (name, s) in r.scans() { std.sys.Stdio.eprintln("$name: $s") }
+    std.sys.Stdio.eprintln("${pool.stats()}")
+    let limits: str = pool.limits()
+    if limits.len() > 0 { std.sys.Stdio.eprintln("request limit, ms:connections/in flight/MB/s:$limits") }
+    if a.disk.len() > 0 {
+        let (ends, data) = (pool.cache.disk_traffic(), pool.data.disk_traffic())
+        std.sys.Stdio.eprintln("disk cache: read ${ends.0 + data.0} bytes, wrote ${ends.1 + data.1}")
     }
 }
 

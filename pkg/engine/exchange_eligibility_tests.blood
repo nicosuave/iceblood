@@ -1,0 +1,121 @@
+namespace engine
+
+test "worker placement follows the visible order at the small table boundary" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let scan = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+        let s = Statement { plan: scan.clone(), output: [0, 1], names: ["id", "k"], columns: r.columns.clone(), shared: [], params: [] }
+        r.stats[0].rows = 100_000.0
+        let .Some(ordered) = with_small_order(s, r.stats) else { assert false; return }
+        assert !can_distribute(ordered, r, false)
+        r.stats[0].rows = 100_001.0
+        assert with_small_order(s, r.stats) is .None
+        assert can_distribute(s, r, false)
+        s.plan = .Sort { input: scan.clone(), keys: [], offset: 95_000, limit: .Some(1) }
+        assert !can_distribute(s, r, false)
+        r.opt.table_order = false
+        assert can_distribute(s, r, false)
+        assert !can_distribute(s, r, true)
+        r.opt.table_order = true
+        let k = exec.SortKey { id: 1, descending: false, nulls_first: false }
+        s.plan = .Sort { input: move scan, keys: [k], offset: 95_000, limit: .Some(1) }
+        assert can_distribute(s, r, false)
+        assert !can_distribute(s, r, true)
+        s.shared = [s.plan.clone()]
+        s.plan = .Shared { query: 0, ids: [2, 3], from: [0, 1] }
+        s.output = [2, 3]
+        assert !can_distribute(s, r, false)
+        s.shared = [graph_customer_counts(0, JoinInfo { kind: .Left, on: [level(0, 1, .Int)] })]
+        s.plan = .Shared { query: 0, ids: [0, 1], from: [8, 9] }
+        s.output = [0, 1]
+        assert can_distribute(s, r, true)
+    }
+}
+
+test "a replayed window may rank peers or number groups with a unique order" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let scan = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+        let key = exec.SortKey { id: 1, descending: false, nulls_first: false }
+        let number = exec.WindowCall { id: 2, kind: .RowNumber, args: [], partition: [0], order: [key], from: .Start, to: .Peers }
+        let s = Statement { plan: .Window { input: scan.clone(), calls: [number.clone()] }, output: [2], names: ["n"], columns: r.columns.clone(), shared: [], params: [] }
+        assert can_distribute(s, r, false)
+        assert !can_distribute(s, r, true)
+        s.plan = .Window { input: scan.clone(), calls: [exec.WindowCall { kind: .Rank, ..number.clone() }] }
+        assert can_distribute(s, r, true)
+        s.plan = .Aggregate { input: scan.clone(), agg: AggInfo {
+            keys: [], aggs: [exec.Agg { id: 2, kind: .First, arg: [exec.Ex.col(1, .Int)] }],
+        } }
+        assert !can_distribute(s, r, true)
+        let groups = Plan.Aggregate { input: move scan, agg: AggInfo {
+            keys: [(3, exec.Ex.col(1, .Int))], aggs: [exec.Agg { id: 4, kind: .Count, arg: [] }],
+        } }
+        number.partition = [4]
+        number.order[0].id = 3
+        s.plan = .Window { input: move groups, calls: [move number] }
+        assert can_distribute(s, r, true)
+    }
+}
+
+priv fn placed_answer(text: str, mut lake: Lake, pool: objstore.Pool, limits: Limits) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let a = execute(text, [], mut lake, pool, limits)?
+    defer a.close()
+    assert !a.trace().any(|line: str| -> bool { line.starts_with("distributed ") })
+    std.text.join([std.text.join([a.show(i, c) for c in 0..a.names.len()], ",") for i in 0..a.rows()], ";")
+}
+
+test "local placement keeps inherited order, a single shared choice and global sample sizes" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.folder(dir)
+        defer lake.close()
+        let _ = rows_of("create table t as select i from range(5) r(i)", mut lake, pool)?
+        let _ = rows_of("insert into t select i from range(5,10) r(i)", mut lake, pool)?
+        let t = "'$dir/t/metadata/v2.metadata.json'"
+        let w = WorkerPool { urls: ["http://127.0.0.1:1", "http://127.0.0.1:2"], token: "" }
+        let limits = Limits { distributed: .Some(Box.new(w.clone())) }
+        for (text, expected) in [
+            ("select i from $t where i >= 2 limit 2 offset 3", "5;6"),
+            ("select list(i) from $t", "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]"),
+            ("select i, lag(i) over () from $t order by i limit 3", "0,NULL;1,0;2,1"),
+            ("select a.i, b.i from $t a positional join $t b order by a.i limit 2", "0,0;1,1"),
+            ("select count(*) from (select i from $t limit 10%)", "1"),
+            ("select count(*) from $t tablesample reservoir(20%) repeatable (7)", "2"),
+            ("with d as materialized (select i, random() x from $t) select count(*) from d a join d b on a.i=b.i and a.x=b.x", "10"),
+            ("with d as materialized (select i from $t order by i%2 limit 1) select count(*) from d a join d b on a.i=b.i", "1"),
+        ] { assert placed_answer(text, mut lake, pool, limits)? == expected }
+        let retry = Limits { distributed: .Some(Box.new(WorkerPool { retry_exchange: true, ..w.clone() })) }
+        let nested = "select i, lag(i) over () from (select i from $t order by i desc limit 3)"
+        assert placed_answer(nested, mut lake, pool, retry)? == "9,NULL;8,9;7,8"
+        let seeded = "select a.i, b.i from $t a join $t b on a.i=b.i using sample reservoir(3 rows) repeatable (7) order by a.i"
+        let chosen = placed_answer(seeded, mut lake, pool, limits)?
+        assert chosen.split(";").len() == 3 && chosen == rows_of(seeded, mut lake, pool)?
+
+        let _ = rows_of("create secure view safe_rows as select i from t where i < 3", mut lake, pool)?
+        let hidden = "select (select sum(i) from safe_rows)"
+        assert placed_answer(hidden, mut lake, pool, limits)? == "3"
+        w.worker_writes = true
+        w.durable_id = "ffeeddccbbaa99887766554433221100"
+        let durable = Limits { distributed: .Some(Box.new(move w)) }
+        for (text, reason) in [
+            (hidden, "cannot cross a secure view"),
+            ("select i from $t limit 2 offset 3", "requires inherited table order"),
+            ("select i from $t order by i%2 limit 1", "cannot replay a limit or offset without a unique order"),
+            ("select i from $t using sample 2 rows", "cannot replay an unseeded sample"),
+            ("select sum(i) from $t tablesample bernoulli(50%) repeatable (7)", "requires stable source row positions"),
+        ] {
+            assert (try placed_answer(text, mut lake, pool, durable)) is .Err(.Query { what, .. }) && what == "durable query $reason"
+        }
+        let _ = rows_of("begin", mut lake, pool)?
+        let _ = rows_of("insert into t values (10)", mut lake, pool)?
+        assert placed_answer("select max(i) from t", mut lake, pool, limits)? == "10"
+        assert (try placed_answer("select max(i) from t", mut lake, pool, durable)) is .Err(.Query { what: "durable query cannot read an open transaction", .. })
+        let _ = rows_of("rollback", mut lake, pool)?
+    }
+}

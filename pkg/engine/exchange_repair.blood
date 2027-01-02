@@ -1,0 +1,96 @@
+/// Repair only the data named by an elected producer. A consumer's task
+/// identity includes its input paths, so a fresh attempt cannot replace the
+/// winner, even when it computes exactly the same bytes.
+namespace engine
+
+@derive(Copy)
+priv struct DamagedRun {
+    priv owner: u64,
+    priv run: u64,
+    priv file: u64,
+}
+
+priv fn shared_run_matches(path: str, f: SavedFile) -> bool needs { std.sys.Fs } fails { exec.Error } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail .Disk { what: "cannot stat checkpoint run: $e" },
+    }
+    st.len == f.bytes && file_sum(path, f.bytes)? == f.digest
+}
+
+/// restore_spill or checkpoint_inventory already checked all lengths and
+/// ordinals. Never turn a permissions, transport or cancellation error into
+/// a request to dispatch a worker.
+priv fn damaged_runs(s: ExchangeSpill, m: TaskWinner, objects: bool, pool: objstore.Pool, stop: client.Cancellation)
+    -> Vec<DamagedRun> needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let bad: Vec<DamagedRun> = []
+    let at: u64 = 0
+    for d in 0..s.paths.len() {
+        for k in 0..s.paths[d].len() {
+            if stop.stopped() { fail .Scan { error: .Cancelled } }
+            let path = s.paths[d][k].clone()
+            let ok = if objects { checkpoint_matches(pool, path, "", m.files[at])? }
+                else { shared_run_matches(path, m.files[at])? }
+            if !ok { bad.push(DamagedRun { owner: d, run: k, file: at }) }
+            at += 1
+        }
+    }
+    move bad
+}
+
+priv fn repair_directory(path: str) needs { std.sys.Fs } fails { exec.Error } {
+    if !(std.sys.Fs.exists(path) catch { e => fail .Disk { what: "cannot inspect checkpoint directory: $e" } }) {
+        std.sys.Fs.create_dir_mode(path, 0o700) catch { e => fail .Disk { what: "cannot recreate checkpoint directory: $e" } }
+    }
+}
+
+/// The shared coordinator holds the exclusive lock. The candidate files
+/// have already been fsynced. Rename each intact file atomically. A crash
+/// partway through leaves a strictly smaller set to repair next time.
+priv fn repair_shared_runs(root: str, m: TaskWinner, s: ExchangeSpill, fresh: ExchangeSpill, bad: Vec<DamagedRun>,
+    stop: client.Cancellation) needs { std.sys.Fs } fails { exec.Error }
+{
+    let dir = "$root/p${m.index}-${m.attempt}"
+    repair_directory(dir)?
+    repair_directory("$dir/runs")?
+    for item in bad {
+        if stop.stopped() { fail .Scan { error: .Cancelled } }
+        let from: str = fresh.paths[item.owner][item.run].clone()
+        let path: str = s.paths[item.owner][item.run].clone()
+        std.sys.Fs.rename(from, path) catch { e => fail .Disk { what: "cannot restore checkpoint run: $e" } }
+        verify_saved(m.files[item.file], path, m.files[item.file].bytes)?
+    }
+    sync_checkpoint("$dir/runs")?
+    sync_checkpoint(dir)?
+    sync_checkpoint(root)?
+}
+
+/// Only generation and attempt may differ. In particular equal row totals
+/// say nothing about file order, grouped multiplicities or filter domains.
+priv fn repair_producer(w: WorkerPool, m: TaskWinner, s: ExchangeSpill, bad: Vec<DamagedRun>, mut reply: ExchangeReply,
+    task: ExchangeTask, pool: objstore.Pool, stop: client.Cancellation) needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let root = w.checkpoint_root()
+    exchange_going(stop)?
+    let candidate = checkpoint_inventory(w, root, m.key, m.index, mut reply, task.table_sink, pool)?
+    if candidate.attempt == m.attempt { fail wrong("repeated checkpoint attempt") }
+    let dir = "$root/p${m.index}-${candidate.attempt}"
+    // The S3 attempt is private until the usual closed-query sweep.
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    candidate.attempt = m.attempt.clone()
+    candidate.generation = m.generation.clone()
+    if candidate != m { fail wrong("recomputed producer differs from elected checkpoint") }
+    let .Some(fresh) = reply.spill else { fail wrong("missing recomputed spill") }
+    if w.on_objects() {
+        // A worker inventory alone does not prove the uploaded bytes.
+        if damaged_runs(fresh, m, true, pool, stop)?.len() != 0 { fail wrong("damaged recomputed producer") }
+        for item in bad {
+            exchange_going(stop)?
+            repair_object_run(w, pool, fresh.paths[item.owner][item.run], s.paths[item.owner][item.run], m.files[item.file])?
+        }
+    } else {
+        repair_shared_runs(root, m, s, fresh, bad, stop)?
+    }
+    ensure_leader(w, pool)?
+}

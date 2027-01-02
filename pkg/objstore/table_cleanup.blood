@@ -1,0 +1,128 @@
+/// A candidate key is never evidence of ownership. The caller first proves
+/// the attempt lost and the table no longer refers to this data file.
+namespace objstore
+
+priv fn owner_token(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for b in std.bytes.of_str(s) {
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+/// Read size, validator and worker nonce together from the same uncached HEAD.
+priv fn owned_tag(p: Pool, url: str, size: u64, owner: str) -> Option<str>
+    needs { objstore.Host, std.sys.Fs } fails { StoreError }
+{
+    if !url.starts_with("s3://") || !owner_token(owner) || size == 0 { fail .BadUrl { url: url.clone() } }
+    let head = table_head(p, url) catch { e => {
+        if is_absent(e) { return .None }
+        fail e
+    } }
+    if head.size != size || head.bytes != std.bytes.of_str(owner) { return .None }
+    if !object_validator(head.tag) { fail .Http { url: url.clone(), status: FAULT_PROTOCOL } }
+    .Some(move head.tag)
+}
+
+priv fn delete_match(p: Pool, url: str, tag: str) -> i64
+    needs { objstore.Host, std.sys.Fs } fails { StoreError }
+{
+    let requests: Vec<Request> = [Request {
+        act: .RemoveMatch, url: url.clone(), headers: [("If-Match", tag.clone())], once: true,
+    }]
+    p.call(requests)?[0].status
+}
+
+/// A store accepting conditional PUTs may still ignore conditional DELETE.
+/// The caller supplies a fresh probe key outside the table.
+pub fn Pool.probe_table_delete(p: Pool, url: str, owner: str)
+    needs { objstore.Host, std.sys.Fs } fails { StoreError }
+{
+    if !url.starts_with("s3://") || !owner_token(owner) { fail .BadUrl { url: url.clone() } }
+    let replies = p.call([Request { act: .PutNew, url: url.clone(), table_owner: owner.clone(), body: [1], once: true }])?
+    if replies[0].status != 200 { fail turned_away(p, url, replies[0].status) }
+    let bad = StoreError.Http { url: url.clone(), status: FAULT_PROTOCOL }
+    let .Some(tag) = owned_tag(p, url, 1, owner)? else { fail bad.clone() }
+    let stale = "\"00000000000000000000000000000000\""
+    if tag != replies[0].tag || tag == stale || delete_match(p, url, stale)? != 412 ||
+        owned_tag(p, url, 1, owner)? != .Some(tag.clone()) { fail bad.clone() }
+    let code = delete_match(p, url, tag)?
+    if code != 204 && code != 200 { fail turned_away(p, url, code) }
+    match try table_head(p, url) {
+        .Err(e) if is_absent(e) => {}
+        .Err(e) => fail e.clone(),
+        .Ok(_) => fail bad,
+    }
+}
+
+/// False means absent, foreign or changed. Never fall back to a plain DELETE.
+pub fn Pool.remove_owned_table_file(p: Pool, url: str, size: u64, owner: str, tag: str = "") -> bool
+    needs { objstore.Host, std.sys.Fs } fails { StoreError }
+{
+    let .Some(current) = owned_tag(p, url, size, owner)? else { return false }
+    if tag.len() > 0 && tag != current { return false }
+    let code = delete_match(p, url, current)?
+    if code == 404 || code == 412 { return false }
+    if code != 204 && code != 200 { fail turned_away(p, url, code) }
+    true
+}
+
+@derive(std.Json)
+priv struct UploadRecord {
+    pub id: str,
+    pub seal: str,
+}
+
+priv struct UploadIntent {
+    priv path: str,
+    priv owner: str,
+}
+
+priv fn upload_seal(intent: UploadIntent, url: str, id: str) -> str {
+    let fields: Vec<str> = [intent.path.clone(), url.clone(), intent.owner.clone(), id.clone()]
+    hex(std.crypto.sha256(std.json.encode(fields)))
+}
+
+/// Record the exact upload ID before sending the first part. A crash before
+/// this write can leave a partless upload for the bucket lifecycle policy.
+priv fn save_upload(p: Pool, intent: UploadIntent, url: str, id: str)
+    needs { objstore.Host, std.sys.Fs } fails { StoreError }
+{
+    let record = UploadRecord { id: id.clone(), seal: upload_seal(intent, url, id) }
+    let body = std.bytes.of_str(std.json.encode(record))
+    if body.len() > 16_384 || !p.compare_object(intent.path, "", body)? {
+        fail .Http { url: intent.path.clone(), status: FAULT_PROTOCOL }
+    }
+}
+
+/// A malformed or transplanted record never authorizes an abort. An absent
+/// upload is expected when the worker completed or aborted it already.
+pub fn Pool.abort_table_upload(p: Pool, url: str, owner: str, intent: str) -> bool
+    needs { objstore.Host, std.sys.Fs } fails { StoreError }
+{
+    if !url.starts_with("s3://") || !owner_token(owner) || !intent.starts_with("s3://") || intent == url {
+        fail .BadUrl { url: url.clone() }
+    }
+    let .Some(bytes) = p.read_object(intent, 16_384)? else { return false }
+    let bad = StoreError.Http { url: intent.clone(), status: FAULT_PROTOCOL }
+    let text = std.text.from_utf8(bytes) catch { _ => fail bad.clone() }
+    let record = std.json.decode<UploadRecord>(text) catch { _ => fail bad.clone() }
+    let claim = UploadIntent { path: intent.clone(), owner: owner.clone() }
+    if record.id.trim().len() == 0 || record.seal != upload_seal(claim, url, record.id) { fail bad }
+    let code = p.call([Request { act: .Abandon, url: url.clone(), ask: "uploadId=${encode_part(record.id)}" }])?[0].status
+    if code == 404 { return false }
+    if code != 204 && code != 200 { fail turned_away(p, url, code) }
+    true
+}
+
+/// The queue is a private recovery namespace. Only retire the exact marker
+/// observed in this read. A changed validator defers retirement to a new sweep.
+pub fn Pool.retire_cleanup_marker(p: Pool, url: str, query: str)
+    needs { objstore.Host, std.sys.Fs } fails { StoreError }
+{
+    if !owner_token(query) || !url.ends_with("/$query") { fail .BadUrl { url: url.clone() } }
+    let .Some(marker) = p.tagged_object(url, 32)? else { return }
+    if marker.body != std.bytes.of_str(query) { fail .Http { url: url.clone(), status: FAULT_CHANGED } }
+    let code = delete_match(p, url, marker.tag)?
+    if code != 200 && code != 204 && code != 404 { fail turned_away(p, url, code) }
+}

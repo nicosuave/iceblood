@@ -56,6 +56,7 @@ pub fn missing_table(e: objstore.StoreError) -> Option<str> {
 
 priv fn located(text: str, e: exec.Error) -> Error {
     match e {
+        .Retry(.Exchange) => .Query { line: 0, column: 0, what: "distributed worker: exchange transport failed" },
         .Retry(.WideKey) => .Unsupported { what: exec.LARGE_KEY },
         .Retry(.Quantile) => .Query { line: 0, column: 0, what: exec.NO_ROOM },
         .Retry(.TextId) => .Value { what: exec.NO_ID },
@@ -186,6 +187,8 @@ pub struct Lake {
     priv lent_writes: bool = false,
     /// Reusable immutable hash join builds across queries: see join_cache.blood.
     priv join_cache: Option<Box<JoinCache>> = .None,
+    /// Rows that went to other workers, the latest last: see exchange_kept.blood.
+    priv sent: Vec<KeptRows> = [],
     /// Active PL/pgSQL block variable frames while a DO block runs (innermost last).
     priv pl_vars: Vec<PlFrame> = [],
     /// Typed parameter values bound for PL/pgSQL `EXECUTE ... USING` or cast helpers.
@@ -698,6 +701,9 @@ priv fn open_each(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> 
 
 /// A bound and rewritten statement with the tables it reads, each at one snapshot.
 pub struct Prepared {
+    priv distributed: Option<Box<WorkerPool>> = .None,
+    /// Bound session dependencies can disappear when the optimizer folds an expression.
+    priv local_only: bool = false,
     pub statement: Statement,
     pub tables: Vec<TableInfo>,
     /// Join build caching metadata when the query is deterministic and reads cacheable tables.
@@ -779,6 +785,14 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     let drew: bool = s.sown || s.luck != luck
     if lake.recalls { lake.recall_query(names, text, known, tables, drew) }
     let volatile: bool = volatility_reason(names, tables, s, drew, lake, regclasses, false, false) is .Some(_)
+    let secure = tables.any(|t: TableInfo| -> bool { t.view.any(|v: ViewInfo| -> bool { v.secure }) })
+    let local_only = volatile || s.used_caller || lake.in_turn() || secure
+    if local_only && limits.distributed is .Some(w) && w.view().durable_id.len() > 0 {
+        if lake.in_turn() { fail said("durable query cannot read an open transaction") }
+        if secure { fail said("durable query cannot cross a secure view") }
+        if names.unsown_sample { fail said("durable query cannot replay an unseeded sample") }
+        fail said("durable query has volatile or session-specific inputs")
+    }
     lake.sow(s)
     s.numbers = lake.numbering()
     pool.trace.end(binding)
@@ -796,7 +810,7 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     } else { .None }
     let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut opt_stmt, tables, mut lake, pool, opt.workers)?
     if !keep_rows { clear_row_open_jobs(mut tables) }
-    let p = Prepared { statement: move opt_stmt, tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys), elements_on: opt.takes(.EarlyGroups) && opt.takes(.Share), remotes: move remotes, matviews: move matviews }
+    let p = Prepared { local_only: local_only, statement: move opt_stmt, tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys), elements_on: opt.takes(.EarlyGroups) && opt.takes(.Share), remotes: move remotes, matviews: move matviews }
     pool.trace.end(better)
     check_stopped(pool)?
     if resolve { lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) } }
@@ -1063,9 +1077,11 @@ priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, poo
     if !opt.table_order { settled = .Some(without_places(settled ?? p.statement)) }
     else if with_small_order(settled ?? p.statement, stats) is .Some(x) { settled = .Some(move x) }
     pool.trace.end(applying)
+    let local: Option<Box<WorkerPool>> = .None
+    let workers: view Option<Box<WorkerPool>> = if p.local_only { local } else { p.distributed }
     match settled {
-        .Some(s) => run_bound(s, p.tables, p.join_meta, p.remotes, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?,
-        .None => run_bound(p.statement, p.tables, p.join_meta, p.remotes, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?,
+        .Some(s) => run_bound(s, p.tables, p.join_meta, p.remotes, workers, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?,
+        .None => run_bound(p.statement, p.tables, p.join_meta, p.remotes, workers, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?,
     }
 }
 
@@ -1075,13 +1091,13 @@ priv const LEAST_FETCHED: u64 = 67_108_864
 /// About what two encoded row groups take, which is how many may wait for each worker.
 priv const ENCODED_BYTES: u64 = 16_777_216
 
-priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<JoinMeta>>, remotes: Vec<RemoteEndpoint>, mut cache: Option<Box<JoinCache>>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None, bucket_rows: f64 = 0.0, max_result: u64 = 0) -> Answer
+priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<JoinMeta>>, remotes: Vec<RemoteEndpoint>, distributed: Option<Box<WorkerPool>>, mut cache: Option<Box<JoinCache>>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None, bucket_rows: f64 = 0.0, max_result: u64 = 0) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     if has_pending_sheets(tables) {
         let ts: Vec<TableInfo> = tables.clone()
         materialize_sheets(s, mut ts, memory, pool)?
-        return run_bound(s, ts, join_meta, remotes, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?
+        return run_bound(s, ts, join_meta, remotes, distributed, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?
     }
     let setting: u64 = pool.trace.begin("set up")
     let ctx: exec.Context = exec.Context.new(opt.workers)
@@ -1101,7 +1117,30 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<Jo
         pool.spills_to(ctx.temporary())
     }
     let r: Runner = new_runner(s, tables, move stats, move ctx, within, remotes)
+    let held: Vec<std.os.Fd> = []
+    defer release_write_locks(move held)
     if bucket_rows > 0.0 { r.min_bucket_rows = bucket_rows }
+    if distributed is .Some(w) {
+        let durable = w.view().durable_id.len() > 0
+        let named = std.mem.replace<Vec<TableInfo>>(mut r.tables, by_metadata(tables))
+        if !numbered && outlet is .None && can_distribute(s, r, durable || w.view().retry_exchange) {
+            let probed: WorkerPool = w.view().to_owned()
+            discover_workers(mut probed, r.ctx.memory(), r.opt.workers, pool)
+            r.distributed = .Some(Box.new(move probed))
+            if durable {
+                hold_exchange_inputs(r.tables, pool, mut held) catch { e => { r.ctx.close(); fail e } }
+                pin_exchange_inputs(w.view(), r.tables, pool) catch { e => { r.ctx.close(); fail located("", e) } }
+            }
+            r.worker_groups = worker_groups(s, r, w.view().urls.len(), pool)
+        } else if durable {
+            let why = worker_operator_issue(s, r, true) ?? "requires pinned Iceberg metadata paths"
+            r.ctx.close()
+            fail said("durable query $why")
+        } else {
+            r.trace.push("local: ${worker_operator_issue(s, r, w.view().retry_exchange) ?? local_table(r, named) ?? "the statement or its settings can't be split"}")
+            r.tables = move named
+        }
+    }
     init_join_run(mut r, join_meta, mut cache, opt)
     if watched {
         r.ctx.measure = true
@@ -1110,11 +1149,13 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<Jo
     }
     pool.trace.end(setting)
     if opt.takes(.Ahead) { r.ahead = footers_ahead(s, tables, mut r.stats, opt.takes(.Counts), pool) }
+    if r.distributed is .Some(w) && w.view().replicas { leave_to_workers(mut r) }
     let order: Option<Order> = .None
     let running: u64 = pool.trace.begin("run steps")
     let heading: Option<exec.Heading> = if flow is .Some(x) && outlet is .None { heading_of(s, tables, x.with(|y: exec.Flow| -> bool { y.is_upload() })) } else { .None }
     let done: Result<(u64, Vec<u64>), exec.Error> = if flow is .Some(f) && heading is .Some(h) { try run_flowing(s, mut r, pool, whole, f, h, mut order, max_result) } else { try run_statement(s, mut r, pool, whole, outlet, mut order, max_result) }
     pool.trace.end(running)
+    r.distributed = .None
     finish_join_run(mut r, mut cache)
     // Numbers that were taken stay so, whatever became of the statement.
     if numbered { pool.sequences.with(|mut s: Vec<sequence.Sequence>| { s = r.ctx.lent() }) }
@@ -1214,6 +1255,15 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
     if plan is .Project { input: .Sort { input, keys, limit, offset }, items } && all_columns(items) {
         for i in 0..ids.len() { for (id, e) in items { if id == s.output[i] && e.op == .Col { ids[i] = e.v.to_u64() } } }
         plan = Plan.Sort { input: input.clone(), keys: keys.clone(), limit: limit, offset: offset }
+    }
+    if !r.placement_set && r.distributed is .Some(w) && w.view().auto_placement { select_placement(mut r, plan, pool.stats()) }
+    // The CLI can consume a full sort in ranges, without visiting lower_sort.
+    if !whole && outlet is .None && plan is .Sort { input, keys, limit: .None, offset: 0 } && !has_twice(ids) &&
+        exchange_workers(r) is .Some(n) && exchange_sort(r, input, keys, n) is .Some(sorted) && exchange_fits(r.ctx, sorted, true, .Some(worker_free_memory(r))) {
+        let t = run_exchange(mut r, sorted, pool)?
+        r.fetched([sorted.inputs[0].table])
+        finish_statement(mut r, t)
+        return (t, move ids)
     }
     if plan is .Sort { input, keys, limit: .None, offset: 0 } && keys.len() > 0 && !has_twice(ids) && r.opt.takes(.SortElim) {
         if sort_elim(mut r, input, keys, .None, 0, pool)? is .Some(t) {

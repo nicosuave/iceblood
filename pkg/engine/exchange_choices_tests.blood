@@ -1,0 +1,92 @@
+namespace engine
+
+test "placement checks join flags before and after region formation" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let left = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+        let right = Plan.Scan { table: 1, ids: [1], fields: [0], filter: [], extra: [] }
+        let s = Statement { plan: .One, output: [0], names: ["id"], columns: r.columns.clone(), shared: [], params: [] }
+        let eq = level(0, 1, .Int)
+        let near = exec.Ex.call2(.LessEq, .Bool, exec.Ex.col(1, .Int), exec.Ex.col(0, .Int))
+        let draw = exec.Ex { op: .Call(.Draw(.Real)), typ: .Double, args: [exec.Ex.int(1)] }
+        let random = exec.Ex.call2(.Less, .Bool, draw.clone(), draw.clone())
+        for (j, once, replay) in [
+            (JoinInfo { kind: .Full, on: [], positional: true }, false, false),
+            (JoinInfo { kind: .Left, on: [near.clone()], nearest: true }, false, false),
+            (JoinInfo { kind: .Left, on: [near.clone()], nearest: true, lone: true }, false, false),
+            (JoinInfo { kind: .Left, on: [eq.clone()], depend: true }, false, false),
+            (JoinInfo { kind: .Left, on: [eq.clone()], single: true }, true, false),
+            (JoinInfo { kind: .Mark, on: [eq.clone()], mark: 2, null_aware: true }, true, false),
+            (JoinInfo { kind: .Anti, on: [eq.clone()], null_aware: true }, true, true),
+            (JoinInfo { kind: .Left, on: [eq.clone()] }, true, true),
+            (JoinInfo { kind: .Left, on: [random.clone()] }, false, false),
+            (JoinInfo { kind: .Left, on: [near.clone()], latest: .Some(Latest { below: true, until: [random.clone()] }) }, false, false),
+        ] {
+            s.plan = .Join { left: left.clone(), right: right.clone(), join: j.clone() }
+            assert can_distribute(s, r, false) == once
+            assert can_distribute(s, r, true) == replay
+            s.plan = .Region { inner: Region { parts: [left.clone()], all: [], ids: [0], hung: [Hung { plan: right.clone(), join: j.clone() }] } }
+            assert can_distribute(s, r, false) == once
+            assert can_distribute(s, r, true) == replay
+            s.params = [Param { plan: s.plan.clone(), id: .None, typ: .Bool }]
+            s.plan = .One
+            assert can_distribute(s, r, false) == replay
+            s.params = []
+        }
+        s.params = [Param { plan: move left, id: .Some(0), typ: .Int, inner: true }]
+        assert worker_operator_issue(s, r, false) == .Some("requires a correlated scalar input")
+    }
+}
+
+test "replay requires an unambiguous aggregate choice even inside a shared definition" {
+    provide { std.tasks.PoolTasks } {
+        let r = exchange_runner()
+        let scan = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+        let s = Statement { plan: .One, output: [2], names: ["chosen"], columns: r.columns.clone(), shared: [], params: [] }
+        for kind in [exec.AggKind.Any, .First, .LeastBy, .MostBy, .FirstBy(false), .LastBy(true), .Near(std.f64.to_bits(0.5).to_i64())] {
+            let a = exec.Agg { id: 2, kind: kind, arg: [exec.Ex.col(0, .Int)] }
+            if kind.is_by() { a.arg.push(exec.Ex.col(1, .Int)) }
+            s.plan = .Aggregate { input: scan.clone(), agg: AggInfo { keys: [], aggs: [move a] } }
+            assert can_distribute(s, r, false)
+            assert !can_distribute(s, r, true)
+            s.shared = [s.plan.clone()]
+            s.plan = .Shared { query: 0, ids: [3], from: [2] }
+            s.output = [3]
+            assert !can_distribute(s, r, false)
+            s.shared = []
+            s.output = [2]
+        }
+        let groups = Plan.Aggregate { input: move scan, agg: AggInfo {
+            keys: [(3, exec.Ex.col(1, .Int))], aggs: [exec.Agg { id: 4, kind: .Count, arg: [] }],
+        } }
+        let a = exec.Agg { id: 2, kind: .MostBy, arg: [exec.Ex.col(4, .Int), exec.Ex.col(3, .Int)] }
+        s.plan = .Aggregate { input: move groups, agg: AggInfo { keys: [], aggs: [move a] } }
+        assert can_distribute(s, r, true)
+    }
+}
+
+test "local ASOF and retried NEAREST see all files before choosing a match" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = objstore.slashed(tmp.path())
+        let pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake = Lake.folder(dir)
+        defer lake.close()
+        let _ = rows_of("create table t as select i from range(5) r(i)", mut lake, pool)?
+        let _ = rows_of("insert into t select i from range(5,10) r(i)", mut lake, pool)?
+        let t = "'$dir/t/metadata/v2.metadata.json'"
+        let w = WorkerPool { urls: ["http://127.0.0.1:1", "http://127.0.0.1:2"], token: "", retry_exchange: true }
+        let limits = Limits { distributed: .Some(Box.new(w.clone())), scan: scan.ScanOptions { table_order: false } }
+        let asof = "select sum(b.i) from $t a asof left join $t b on a.i >= b.i"
+        let nearest = "select sum(b.i) from $t a join $t b nearest by distance abs(a.i-b.i)"
+        assert placed_answer(asof, mut lake, pool, limits)? == "45"
+        assert placed_answer(nearest, mut lake, pool, limits)? == "45"
+        w.worker_writes = true
+        w.durable_id = "ffeeddccbbaa99887766554433221100"
+        let durable = Limits { distributed: .Some(Box.new(move w)), scan: scan.ScanOptions { table_order: false } }
+        assert (try placed_answer(asof, mut lake, pool, durable)) is .Err(.Query { what: "durable query requires local ASOF join inputs", .. })
+        assert (try placed_answer(nearest, mut lake, pool, durable)) is .Err(.Query { what, .. }) && what.starts_with("durable query cannot replay")
+    }
+}

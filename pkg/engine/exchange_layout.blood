@@ -1,0 +1,147 @@
+/// A consumer names columns by bound ID. Producers, hash keys and SQL
+/// validation use physical positions, even after a reordering projection.
+namespace engine
+
+/// Keep wire order. A projection that needs two names for a single slot
+/// needs its own physical operator. Never infer equality across a cast.
+priv fn owner_aliases(input: Plan, previous: ExchangePlan) -> Option<Vec<u64>> {
+    let .Project { input: below, items } = input else { return .Some(previous.ids.clone()) }
+    let ids = owner_aliases(below, previous)?
+    let named = ids.clone()
+    let visible = below.outputs()
+    let used: Vec<u64> = []
+    for (id, e) in items {
+        if e.op != .Col || !visible.contains(e.v.to_u64()) { return .None }
+        let pos = place_in(ids, e.v.to_u64())?
+        if used.contains(pos) || previous.types[pos] != e.typ { return .None }
+        used.push(pos)
+        named[pos] = id
+    }
+    if has_twice(named) { return .None }
+    .Some(move named)
+}
+
+/// Retain all visible wire slots, excluding trailing validation columns.
+/// A join can reduce in place before its output needs to fit a relay.
+priv fn owner_columns(previous: ExchangePlan, input: Plan) -> Option<ExchangeInput> {
+    if previous.ids.len() == 0 || previous.ids.len() > previous.types.len() || has_twice(previous.ids) { return .None }
+    let ids = owner_aliases(input, previous)?
+    .Some(ExchangeInput {
+        producers: [], table: 0, stats: scan.ScanStats {}, ids: move ids,
+        types: [previous.types[i] for i in 0..previous.ids.len()], keys: [],
+    })
+}
+
+priv fn owner_group_positions(side: ExchangeInput, input: Plan, agg: AggInfo) -> Option<Vec<u64>> {
+    // A dropped slot still travels to keep the original wire positions.
+    // It must never be read by the consumer, even as an aggregate argument.
+    let visible = input.outputs()
+    for a in agg.aggs {
+        for e in a.arg { if !e.within(visible) { return .None } }
+        for e in a.filter { if !e.within(visible) { return .None } }
+    }
+    let positions: Vec<u64> = []
+    for (_, e) in agg.keys {
+        if e.op != .Col || !e.within(visible) { return .None }
+        let pos = place_in(side.ids, e.v.to_u64())?
+        if side.types[pos] != e.typ || positions.contains(pos) { return .None }
+        positions.push(pos)
+    }
+    .Some(move positions)
+}
+
+/// The first two inputs carry the routing equality, even in a multiway
+/// join with broadcast dimensions. Only an inner join preserves both
+/// sides. A null-extended key can be NULL on every owner. A full join's
+/// COALESCE check columns are hidden, so neither input key suffices.
+priv fn join_group_keys(plan: ExchangePlan, keys: Vec<u64>) -> Vec<u64> {
+    if plan.join is .Full | .Mark || plan.inputs.len() < 2 { return [] }
+    let left: view ExchangeInput = plan.inputs[0]
+    let right: view ExchangeInput = plan.inputs[1]
+    if left.keys.len() != plan.check_keys.len() || left.keys.len() != right.keys.len() { return [] }
+    let check: Vec<u64> = []
+    for i in 0..plan.check_keys.len() {
+        let l = left.keys[i]
+        let r = right.keys[i]
+        let at = plan.check_keys[i]
+        if l >= left.ids.len() || r >= right.ids.len() || at >= plan.ids.len() ||
+            l >= left.types.len() || r >= right.types.len() || at >= plan.types.len() ||
+            left.types[l] != right.types[r] || left.types[l] != plan.types[at] { return [] }
+        let id = plan.ids[at]
+        if id != left.ids[l] && !(plan.join == .Inner && id == right.ids[r]) { return [] }
+        let pos = place_in(keys, id)
+        if pos is .None && plan.join == .Inner {
+            pos = place_in(keys, if id == left.ids[l] { right.ids[r] } else { left.ids[l] })
+        }
+        let .Some(k) = pos else { return [] }
+        if check.contains(k) { return [] }
+        check.push(k)
+    }
+    move check
+}
+
+/// A run mixes buckets with the same remainder modulo the writer count.
+/// Fold that remainder, never the original hash, when resizing the reader.
+/// For divisors this is exactly exchange_buckets(owners).
+priv fn remote_buckets(writers: u64, owners: u64) -> Vec<u64> requires writers > 0 && owners > 0 {
+    if writers % owners == 0 { return exchange_buckets(owners) }
+    [b % writers % owners for b in 0..EXCHANGE_BUCKETS]
+}
+
+/// Prove that no occupied run needs splitting under the reader's bucket
+/// map. The producer barrier checked every spill against exchange_buckets.
+/// A sealed empty run imposes no constraint and contributes no files.
+priv fn remote_partition_map(t: ExchangeTable, width: u64, buckets: Vec<u64>) -> Option<Vec<u64>> {
+    let n = t.parts.len()
+    if width == 0 || width > n || buckets.len() != EXCHANGE_BUCKETS || !valid_remote_table(t) { return .None }
+    let owners = Vec.filled<u64>(n, width)
+    for b in 0..EXCHANGE_BUCKETS {
+        let owner = buckets[b]
+        if owner >= width { return .None }
+        let slot = b % n
+        if owners[slot] != width && owners[slot] != owner && t.parts[slot].rows != 0 { return .None }
+        owners[slot] = owner
+    }
+    .Some(move owners)
+}
+
+/// A hash on a subset or permutation of the equality keys still colocates
+/// equal rows. Every nonempty input must use the same ordered subset of
+/// equality positions, after resolving its own projection. SQL continues
+/// to compare all keys, including those omitted from the hash.
+priv fn remote_hash_order(plan: ExchangePlan, tables: Vec<ExchangeTable>) -> Option<Vec<u64>> {
+    if plan.inputs.len() != tables.len() || plan.check_keys.len() == 0 || plan.order is .Some(_) ||
+        !(plan.kind is "group" | "window" | "join" | "joined_group" | "set") { return .None }
+    let order: Vec<u64> = []
+    for i in 0..tables.len() {
+        let t: view ExchangeTable = tables[i]
+        let side: view ExchangeInput = plan.inputs[i]
+        let .Ok(keys) = try physical_keys(side) else { return .None }
+        if keys.len() != plan.check_keys.len() || !valid_remote_table(t) || has_twice(keys) { return .None }
+        for j in 0..keys.len() {
+            let k = plan.check_keys[j]
+            if k >= plan.types.len() || keys[j] >= t.types.len() || side.keys[j] >= side.types.len() ||
+                t.types[keys[j]] != plan.types[k] || side.types[side.keys[j]] != plan.types[k] { return .None }
+        }
+        if t.rows == 0 { continue }
+        let slots: Vec<u64> = []
+        for key in t.keys { slots.push(place_in(keys, key)?) }
+        if order.len() == 0 { order = move slots } else if order != slots { return .None }
+    }
+    if order.len() == 0 || order == [i for i in 0..plan.check_keys.len()] { return .None }
+    .Some(move order)
+}
+
+/// Keep the output proof in physical hash order as well. This includes
+/// the hidden COALESCE columns of a full join and excludes group counts.
+priv fn bind_remote_hash(original: ExchangePlan, tables: Vec<ExchangeTable>) -> Option<ExchangePlan> {
+    let order = remote_hash_order(original, tables)?
+    let plan = original.clone()
+    for side in mut plan.inputs {
+        let keys = [side.keys[i] for i in order]
+        side.keys = move keys
+    }
+    let check = [plan.check_keys[i] for i in order]
+    plan.check_keys = move check
+    .Some(move plan)
+}
