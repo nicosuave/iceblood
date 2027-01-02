@@ -371,6 +371,8 @@ history/metadata.py
 history/listed_counts.py
 history/branches.py 1 30
 history/changes.py 1 30
+history/schema_changes.py 1 6 30
+fts/twins.py 1 20
 writes/overwrites.py 1 8
 writes/small_copies.py 1 6
 writes/waiting_texts.py 1 12
