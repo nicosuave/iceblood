@@ -15,7 +15,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | DML | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `SHOW CREATE [TABLE \| VIEW \| MATERIALIZED VIEW]`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version`, `PRAGMA enable_profiling`, `PRAGMA disable_profiling` |
-| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `pg_matviews`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_triggers()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_secrets()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
+| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `pg_matviews`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_triggers()`, `duckdb_indexes()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_secrets()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `duckdb_temporary_files()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM`, [`COPY FROM DATABASE`](storage.md#copying-a-database-copy-from-database), [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database), [`iceblood_upload('NAME')`](protocol.md#uploads) (table function over Arrow IPC uploads staged in the current server transaction; usable in `SELECT`, `JOIN`, `INSERT`, `CREATE TABLE AS`, and `MERGE`, refused in views, materialized views, and stored macros), [`adbc_query(catalog, sql)`](#adbc-pass-through-queries-adbc_query) (read-only raw SQL against an attached `TYPE adbc` database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)`. `CHECKPOINT`, `VACUUM`, and `ANALYZE` are accepted for scripts written for DuckDB and do nothing: every commit is durable, and the procedures compact files and collect statistics |
@@ -97,9 +97,9 @@ EXECUTE recent(region := 'eu');
 | `enable_logging`, `logging_level`, `logging_mode`, `logging_sink`, `enabled_log_types`, `disabled_log_types` | `false`, `INFO`, `LEVEL_ONLY`, `memory`, none, none | [Logging](tracing.md#sql-logging) of statements, file reads and requests, as in DuckDB |
 | `enable_profiling`, `profiling_output`, `profiling_mode`, `profiling_coverage`, `tracked_metrics` | none, none, `standard`, `SELECT`, `[*]` | [Profiles](tracing.md#sql-profiling) of queries in DuckDB's formats |
 
-`SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. `RESET` of `default_order`, `default_null_order`, `default_collation`, and `immediate_transaction_mode` goes back to the default instead, as in DuckDB. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, `search_path`, and the lockdown options have one value for both.
+`SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. `RESET` of `default_order`, `default_null_order`, `default_collation`, and `immediate_transaction_mode` goes back to the default instead, as in DuckDB. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `max_temp_directory_size`, `schema`, `search_path`, and the lockdown options have one value for both.
 
-Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW` returns one for `timezone`, `memory_limit`, `search_path`, `temp_directory`, `default_null_order`, the six lockdown options, and the logging and profiling options. `SHOW` followed by any other name describes a table. All other options are errors.
+`enable_progress_bar` and `progress_bar_time` control the interactive shell's progress bar. Options about DuckDB's caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW` returns one for `timezone`, `memory_limit`, `search_path`, `temp_directory`, `default_null_order`, the six lockdown options, and the logging and profiling options. `SHOW` followed by any other name describes a table. All other options are errors.
 
 ## Dynamic SQL
 
@@ -165,7 +165,7 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | `JSON` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `ENUM(...)` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `BIT` | Yes | `VARCHAR`, declared | `VARCHAR` |
-| `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` | Yes | Same type | Same type |
+| `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS` | Yes | Same type | Same type |
 | `TIMESTAMP_S`, `TIMESTAMP_MS` (`TIMESTAMP(0)`, `TIMESTAMP(3)`) | Yes | `TIMESTAMP`, declared | `TIMESTAMP` |
 | `TIME_NS` | Yes | `VARCHAR`, declared | Same type |
 | `TIMETZ` | Yes | `VARCHAR`, declared | Same type, at `+00` |
