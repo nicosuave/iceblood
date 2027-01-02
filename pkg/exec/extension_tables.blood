@@ -1,0 +1,292 @@
+/// A cursor over a native table function, feeding the same chunk reader as a table on disk.
+namespace exec
+
+pub struct ExtensionScan {
+    pub name: str,
+    pub address: u64,
+    pub args: Vec<Ex>,
+    /// Each retained column's number, place in the declared schema and register type.
+    pub columns: Vec<(u64, u64, Type)>,
+    /// A slice inside LATERAL, per cursor after its local predicate.
+    pub limit: Option<u64> = .None,
+    pub offset: u64 = 0,
+}
+
+/// Even a scalar extension in an argument only runs once the scan starts.
+priv fn open_source(cx: Context, x: ExtensionScan, most: u64) -> u64 fails { Error } {
+    let left: u64 = extension_room(most)
+    let args: Vec<extension.Column> = []
+    for e in x.args {
+        let a: Ex = constant_with_shapes(e, cx.shapes, most)?
+        let c = extension.Column { kind: extension.arg_kind(x.address, args.len()) }
+        if a.typ.is_bytes() {
+            let bytes: Vec<u8> = if a.op == .Null { [] } else { bytes_of(a.typ, a.s) }
+            reserve_argument(mut left, bytes.len())?
+            extension_push(mut c, a.op != .Null, Wide.of(0), bytes)
+        } else { extension_push(mut c, a.op != .Null, a.value(), []) }
+        args.push(move c)
+    }
+    extension.open_table(x.address, args, most - 3 * (extension_room(most) - left)) catch { e => fail aggregate_error(e) }
+}
+
+/// A fresh dictionary per column and chunk. A count with no columns still gets all the rows.
+priv fn table_chunk(x: ExtensionScan, batch: Vec<extension.Column>, n: u64, most: u64) -> (Rows, Vec<parquet.StrTable>) fails { Error } {
+    let cols: Vec<Col> = []
+    let names: Vec<parquet.StrTable> = []
+    let size: u64 = 0
+    for (_, field, t) in x.columns {
+        let values: view extension.Column = batch[field]
+        let c = Col { typ: t, vals: Vec.filled<i64>(n, 0) }
+        let words: parquet.StrTable = parquet.StrTable.new()
+        for i in 0..n {
+            if values.valid[i] == 0 { c.put_null(i) }
+            else if t.is_bytes() {
+                if values.texts[i].len() > LONGEST { fail wrong("a table function would give a value of more than 512 MB") }
+                c.vals[i] = words.intern(values.texts[i]).to_i64()
+            } else { c.put(i, extension_number(values, i)) }
+        }
+        size += words.size() + c.bytes()
+        if size > most { fail wrong("a batch from ${x.name} needs more than ${most >> 20} MB. More of --memory allows more") }
+        cols.push(move c)
+        names.push(move words)
+    }
+    (Rows.of(n, move cols), move names)
+}
+
+/// Apply an unordered slice to the rows that survived the whole pipeline.
+priv fn take_cursor_rows(mut w: Worker, p: Prog, rows: u64) -> u64 {
+    let skip: u64 = std.num.min(rows, w.skip_rows)
+    w.skip_rows -= skip
+    let n: u64 = std.num.min(rows - skip, w.take_rows)
+    w.take_rows -= n
+    if skip > 0 && n > 0 {
+        for i in 0..n { w.idx[i] = (skip + i).to_u32() }
+        let done: Vec<u32> = []
+        for r in p.outs {
+            if done.contains(r) { continue }
+            w.regs[r.to_u64()].keep(w.idx, n)
+            done.push(r)
+        }
+    }
+    n
+}
+
+/// A single worker owns this cursor. It can stop after a plain LIMIT, including one after a filter.
+priv fn run_extension(cx: Context, x: ExtensionScan, branch: u64, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet>) -> Vec<Worker> needs { std.sys.Fs } fails { Error } {
+    if is_set(flags.halt) { fail .Scan { error: .Cancelled } }
+    let most: u64 = cx.disk.memory
+    let state: u64 = open_source(cx, x, most)?
+    defer extension.destroy(x.address, state)
+    let p: view Prog = cx.progs[branch]
+    let drops: bool = p.ins.any(|ins: Ins| -> bool { drops_rows(ins.op) })
+    let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    let w: Worker = Worker.new(cx, branch)
+    while w.error is .None && w.take_rows > 0 {
+        if is_set(flags.halt) { fail .Scan { error: .Cancelled } }
+        let capacity: u64 = if drops { BATCH } else { std.num.min(BATCH, std.u64.saturating_add(w.take_rows, w.skip_rows)) }
+        let batch: Vec<extension.Column> = extension.next_table(x.address, state, capacity, most) catch { e => fail aggregate_error(e) }
+        if is_set(flags.halt) { fail .Scan { error: .Cancelled } }
+        let n: u64 = batch[0].valid.len()
+        if n == 0 { break }
+        let (rows, names) = table_chunk(x, batch, n, most)?
+        w.chunk = move rows
+        w.renumbered(cx)
+        w.run_rows(cx, flags.halt, flags.tight, sets, none, names, [], 0, n, outlet)
+        w.stretch += 1
+        if outlet is .Some(o) && o.lines_up(p) {
+            w.leave_run(cx, o)
+            if !o.settle(branch, w.stretch, cx.workers, false) { w.stop(.Disk { what: "the rows can't be written" }) }
+        }
+    }
+    let done: Vec<Worker> = [move w]
+    cx.end_line(outlet, branch, mut done)
+    move done
+}
+
+/// Instructions between the spread and its continuation run in two scopes.
+/// Arguments see one outer row, ON sees a batch of pairs from its cursor.
+priv struct TableCursor {
+    priv address: u64,
+    priv fields: Vec<u64>,
+    priv args: Vec<u32>,
+    priv start: u64,
+    priv predicate_at: u64,
+    priv limit: Option<u64>,
+    priv offset: u64,
+}
+
+priv fn bind_table_fields(mut c: Compiler, scan: ExtensionScan, k: u64, loose: bool) {
+    let s: view Spread = c.p.spreads[k]
+    for i in 0..scan.columns.len() {
+        let (id, _, t) = scan.columns[i]
+        let names: Names = if t.is_bytes() { .Own(s.into[i]) } else { .None }
+        c.binds.push(Bind { id: id, typ: t, names: names, reg: .None, from: .Spread(k), col: i, at: s.row, up: false, loose: loose })
+    }
+}
+
+/// Like a join's residual, read outer columns through the pair register.
+/// Neither one row's arguments nor a predicate on its matches can be reused
+/// for the following rows, especially the null row of a left join.
+pub fn Compiler.apply_table(mut c: Compiler, scan: ExtensionScan, on: Vec<Ex>, keep: bool) fails { Error } {
+    let pair: u32 = c.reg(.Int, .None)
+    let row: u32 = c.reg(.Int, .None)
+    let k: u64 = c.p.spreads.len()
+    let s = Spread { lists: [], types: [], into: [], pair: pair, row: row, keep: keep, place: false }
+    for (_, _, t) in scan.columns {
+        s.types.push(t)
+        s.into.push(c.p.owns)
+        if t.is_bytes() { c.p.owns += 1 }
+    }
+    c.p.spreads.push(move s)
+    let at: u64 = c.step(.Spread(k), [], row)
+    let outer: Vec<Bind> = c.binds.clone()
+    let known: Vec<u64> = std.mem.take(mut c.known)
+    c.through(pair)
+    let args: Vec<u32> = []
+    for e in scan.args { args.push(c.expr(e)?) }
+    let predicate_at: u64 = c.p.ins.len()
+    if on.len() > 0 {
+        c.known.clear()
+        c.binds = outer.clone()
+        c.through(pair)
+        bind_table_fields(mut c, scan, k, false)
+        let r: u32 = c.conditions(on, [])?
+        c.p.ins[at].cond = .Some(r)
+    }
+    c.p.spreads[k].cursor = .Some(TableCursor { address: scan.address, fields: [field for (_, field, _) in scan.columns], args: move args, start: at + 1, predicate_at: predicate_at, limit: scan.limit, offset: scan.offset })
+    c.p.ins[at].end = c.p.ins.len()
+    c.binds = move outer
+    c.known = move known
+    for b in mut c.binds { b.up = false }
+    bind_table_fields(mut c, scan, k, keep)
+}
+
+priv fn reserve_argument(mut left: u64, size: u64) fails { Error } {
+    if size > left { fail wrong("extension table arguments exceed memory limit") }
+    left -= size
+}
+
+priv fn open_cursor(w: Worker, cx: Context, names: [parquet.StrTable], t: TableCursor) -> u64 fails { Error } {
+    let args: Vec<extension.Column> = []
+    let most: u64 = std.num.min(w.most, cx.disk.memory)
+    let left: u64 = extension_room(most)
+    for r in t.args {
+        let g: view Reg = w.regs[r.to_u64()]
+        let m: Meta = cx.progs[w.branch].meta[r.to_u64()]
+        let valid: bool = !g.nulls || bit(g.valid, 0)
+        let text: [u8] = if valid && m.typ.is_bytes() { string_of(w.own, cx.dicts, names, m.names, g.vals[0]) } else { "" }
+        let col = extension.Column { kind: extension.arg_kind(t.address, args.len()) }
+        reserve_argument(mut left, text.len())?
+        extension_push(mut col, valid, g.at(0), text)
+        args.push(move col)
+    }
+    extension.open_table(t.address, args, most - 3 * (extension_room(most) - left)) catch { e => fail aggregate_error(e) }
+}
+
+/// The ABI has checked the entire batch, including pruned fields.
+priv fn cursor_columns(mut w: Worker, k: u64, s: Spread, t: TableCursor, batch: Vec<extension.Column>, n: u64) {
+    w.clear_spread(s, k)
+    for i in 0..t.fields.len() {
+        let values: view extension.Column = batch[t.fields[i]]
+        let col = Col { typ: s.types[i], vals: Vec.filled<i64>(n, 0) }
+        for j in 0..n {
+            if values.valid[j] == 0 { col.put_null(j) }
+            else if s.types[i].is_bytes() {
+                let text: [u8] = values.texts[j]
+                if text.len() > LARGE && !w.fits(text.len()) { return }
+                col.vals[j] = w.store_value(s.into[i], text)
+            } else { col.put(j, extension_number(values, j)) }
+        }
+        w.spreads[k][i] = move col
+    }
+}
+
+priv fn cursor_rows_left(w: Worker, p: Prog) -> u64 {
+    if p.sink is .Top && p.order.len() == 0 { return std.u64.saturating_sub(std.u64.saturating_add(p.limit, p.offset), w.fed) }
+    std.u64.saturating_add(w.take_rows, w.skip_rows)
+}
+
+priv fn run_cursors(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, k: u64, s: Spread, t: TableCursor, mut room: PairRoom, n: u64, end: u64) {
+    let p: view Prog = cx.progs[w.branch]
+    let drops: bool = x.cond is .Some(_) || p.ins[x.end..end].any(|ins: Ins| -> bool { drops_rows(ins.op) })
+    for i in 0..n {
+        if w.error is .Some(_) || cursor_rows_left(w, p) == 0 { return }
+        if is_set(halt) { return w.stop(.Scan { error: .Cancelled }) }
+        w.regs[s.pair.to_u64()].reset()
+        w.regs[s.pair.to_u64()].vals[0] = i.to_i64()
+        let _ = w.exec_only(cx, halt, b, names, t.start, t.predicate_at, 1)
+        for r in t.args { w.check(r, 1) }
+        if w.error is .Some(_) { return }
+        if is_set(halt) { return w.stop(.Scan { error: .Cancelled }) }
+        let state: u64 = open_cursor(w, cx, names, t) catch { e => return w.stop(e.clone()) }
+        defer extension.destroy(t.address, state)
+        read_cursor(mut w, cx, halt, b, names, x, k, s, t, mut room, i, end, state, drops)
+    }
+}
+
+/// Match status is per cursor, independent of any filters after the join.
+priv fn read_cursor(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, k: u64, s: Spread, t: TableCursor, mut room: PairRoom, i: u64, end: u64, state: u64, drops: bool) {
+    let p: view Prog = cx.progs[w.branch]
+    let pr: u64 = s.pair.to_u64()
+    let rr: u64 = s.row.to_u64()
+    let matched: bool = false
+    let skip: u64 = t.offset
+    let take: u64 = t.limit ?? std.u64.MAX
+    while w.error is .None && cursor_rows_left(w, p) > 0 {
+        if is_set(halt) { return w.stop(.Scan { error: .Cancelled }) }
+        let want: u64 = if drops { take } else { std.num.min(take, cursor_rows_left(w, p)) }
+        if take == 0 { break }
+        let capacity: u64 = if x.cond is .Some(_) { BATCH } else { std.num.min(BATCH, std.u64.saturating_add(skip, want)) }
+        let batch: Vec<extension.Column> = extension.next_table(t.address, state, capacity, std.num.min(w.most, cx.disk.memory)) catch { e => return w.stop(aggregate_error(e)) }
+        if is_set(halt) { return w.stop(.Scan { error: .Cancelled }) }
+        let n: u64 = batch[0].valid.len()
+        if n == 0 { break }
+        if x.cond is .None && skip >= n { skip -= n; continue }
+        cursor_columns(mut w, k, s, t, batch, n)
+        if w.error is .Some(_) { return }
+        if x.cond is .Some(r) {
+            w.regs[pr].reset()
+            w.regs[rr].reset()
+            std.slice.fill<i64>(mut w.regs[pr].vals.slice_mut(0, n), i.to_i64())
+            fill_run(mut w.regs[rr].vals.slice_mut(0, n), 0)
+            let _ = w.exec_only(cx, halt, b, names, t.predicate_at, x.end, n)
+            w.check(r, n)
+            if w.error is .Some(_) { return }
+        }
+        for j in 0..n {
+            if take == 0 { break }
+            if x.cond is .Some(r) && w.regs[r.to_u64()].vals[j] == 0 { continue }
+            if skip > 0 { skip -= 1; continue }
+            take -= 1
+            room.pair.push(i.to_i64())
+            room.row.push(j.to_i64())
+        }
+        if room.pair.len() > 0 {
+            matched = true
+            w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end)
+        }
+        release_cursor_batch(mut w, cx, p, t)
+    }
+    if !matched && s.keep && w.error is .None && cursor_rows_left(w, p) > 0 {
+        w.clear_spread(s, k)
+        for c in mut w.spreads[k] { c.add_one(.None) }
+        room.pair.push(i.to_i64())
+        room.row.push(0)
+        w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end)
+    }
+    release_cursor_batch(mut w, cx, p, t)
+}
+
+/// Outer registers still refer to their dictionaries. The cursor no longer
+/// needs its arguments or this batch, even when the first fetch returned EOF.
+priv fn release_cursor_batch(mut w: Worker, cx: Context, p: Prog, t: TableCursor) {
+    if w.error is .Some(_) { return }
+    if w.own.len() > 0 { w.drop_made(cx, t.start - 1) }
+    if w.most == std.u64.MAX { return }
+    let bytes: u64 = w.gathered(p)
+    if cx.cursor_writer is .Some(k) && !w.in_run && bytes > std.num.max(std.num.max(p.room, 1 << 20), 2 * w.floor) && spills_cursor(p) {
+        spill_cursor(mut w, cx, p, t.start - 1, k)
+    } else if bytes > w.most {
+        w.stop(wrong("a correlated table function gathered more than ${w.most >> 20} MB in one batch. More of --memory allows more"))
+    }
+}

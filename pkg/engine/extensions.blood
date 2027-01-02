@@ -1,0 +1,152 @@
+/// Resolve overloads before the binder erases the distinction between INTEGER and BIGINT.
+namespace engine
+
+/// The generated function list covers DuckDB's names. Also protect the aliases, macros and
+/// special forms that the parser and binder handle before ordinary function lookup.
+pub fn extension_conflict(name: str) -> bool {
+    let n: str = std.text.lower(name)
+    if n == COLLATE_NAME || n == "bignum_of_all" { return true }
+    for item in functions() { if same_name(n, item) { return true } }
+    for item in table_functions() { if same_name(n, item) { return true } }
+    if is_file_view(n) || is_json_reader(n) || catalog_view(n) is .Some(_) || n is "duckdb_functions" | "parquet_bloom_probe" { return true }
+    if shape_called(n, 0, .Null) is .Some(_) || macro_named(n) is .Some(_) || list_statistic(n) is .Some(_) || metric_named(n) is .Some(_) { return true }
+    if is_aggregate(sql.Call { name: n.clone(), at: 0, args: [] }) || is_user(n) || sql.takes_lambda(n) { return true }
+    for s in exec.SPREADS { if n == "array_$s" || n == "list_$s" { return true } }
+    n is "coalesce" | "ifnull" | "nvl" | "iff" | "grouping" | "grouping_id" | "percentile_cont" | "percentile_disc" | "invoke" | "try" | "cast" | "try_cast" | "construct_array" | "list_length"
+        | "current_schema" | "current_schemas" | "current_database" | "current_catalog" | "current_query" | "current_setting" | "getvariable"
+        | "nextval" | "currval" | "setval" | "pg_get_constraintdef" | "pg_get_viewdef" | "format_pg_type" | "pg_typeof" | "txid_current" | "alias"
+        | "current_time" | "current_timestamp" | "get_current_time" | "get_current_timestamp" | "date" | "localtime" | "localtimestamp"
+        | "cast_to_type" | "constant_or_null" | "decimal_division" | "parse_duckdb_log_message" | "replace_type" | "timetz_byte_comparable"
+        | "st_geometrytype" | "st_geomfromtext" | "vertex_extract" | "parse_json" | "variant_of_pairs" | "variant_typeof" | "is_histogram_other_bin"
+        | "bm25" | "bm25f" | "hastoken" | "hasanytokens" | "hasalltokens" | "hasphrase" | "hastokenprefix" | "hastokenfuzzy"
+        | "lttb_x" | "lttb_y" | "lttb_points" | "bits_of_all" | "bits_of_numbers" | "classifier" | "match_number" | "prev" | "next" | "running" | "final"
+        | "iceblood_hash_with" | "iceblood_bin_is_value" | "iceblood_even_mean" | "iceblood_json_entry" | "iceblood_json_known" | "iceblood_json_file" | "iceblood_geo_box"
+}
+
+/// All overloads of a name are of the same kind. Aggregates bind their arguments in a different scope.
+@derive(Copy, Eq)
+priv enum ExtensionKind {
+    Absent
+    Scalar
+    Aggregate
+}
+
+priv fn extension_kind(extensions: Vec<extension.Function>, name: str) -> ExtensionKind {
+    for f in extensions { if f.fields.len() == 0 && same_name(f.name, name) { return if f.aggregate { .Aggregate } else { .Scalar } } }
+    .Absent
+}
+
+priv fn check_extension_call(c: sql.Call, kind: ExtensionKind) fails { exec.Error } {
+    if c.over.len() > 0 || c.bare { fail at_error(c.at, "${c.name} isn't a window function") }
+    if c.named.len() > 0 || c.star { fail at_error(c.at, "${c.name} takes positional arguments only") }
+    if c.distinct || c.order.len() > 0 || c.ignore is .Some(_) { fail at_error(c.at, "${c.name} takes no DISTINCT, ORDER BY, IGNORE NULLS or RESPECT NULLS") }
+    if kind == .Scalar && c.filter.len() > 0 { fail at_error(c.at, "FILTER needs an aggregate and ${c.name} isn't one") }
+}
+
+/// Prefer exact types, then widening or a fitting whole literal, before conversion
+/// to DOUBLE. An untyped NULL gives no preference. A cast selects an exact signature.
+priv fn extension_cast_cost(x: exec.Ex, t: exec.Type) -> Option<u64> {
+    if x.typ == t || x.typ == .Null || t == .Text && is_collated(x.typ) { return .Some(0) }
+    if (t.is_whole() || t == .Vast) && x.typ.is_whole() {
+        if (t == .Vast && !has_sign(x.typ)) || (t.is_whole() && exec.holds_all(t, x.typ)) {
+            // Keep INTEGER and BIGINT's relative costs and prefer the narrower widening.
+            return .Some(match t.bits() { 16 => 1, 32 => 2, 64 => 4, _ => 5 })
+        }
+        if is_literal(x) && takes(t, x) { return .Some(6) }
+    }
+    if t is .Decimal { precision, scale } {
+        let whole: u32 = precision - scale
+        if x.typ is .Decimal { .. } && x.typ.scale() <= scale && whole_digits(x.typ) <= whole {
+            return .Some(if x.typ.scale() == scale { 1 } else { 2 })
+        }
+        if x.typ.is_whole() {
+            if x.typ.digits() <= whole { return .Some(7) }
+            if is_literal(x) && x.value().abs()?.cmp(exec.Wide.pow10(whole)?) == .Less { return .Some(7) }
+        }
+    }
+    if t == .Double && x.typ.is_number() { return .Some(8) }
+    .None
+}
+
+/// Even at 16 arguments of 4096 parts each, all their decimal precisions together
+/// break ties between widenings without counting for a single cast.
+priv fn extension_value_cost(x: exec.Ex, kind: u64) -> Option<u64> {
+    let t: exec.Type = exec.extension_type(kind)
+    let step: u64 = extension_cast_cost(x, t)?
+    let precision: u64 = if step > 0 && t is .Decimal { precision: p, .. } { p.to_u64() } else { 0 }
+    .Some((step << 32) + precision)
+}
+
+priv fn extension_cost(b: Binder, args: Vec<exec.Ex>, f: extension.Function) -> Option<u64> {
+    if args.len() != f.args.len() { return .None }
+    let cost: u64 = 0
+    for i in 0..args.len() {
+        if args[i].typ == .Null { continue }
+        let kind: u64 = f.args[i]
+        if kind < extension.NESTED {
+            cost += extension_value_cost(args[i], kind)?
+        } else {
+            let .Nested(k) = args[i].typ else { return .None }
+            cost += extension_part_cost(b.shapes[k.to_u64()], 0, f.shapes, kind)?
+        }
+    }
+    .Some(cost)
+}
+
+/// Returns the descriptor's index, converting the arguments only once the overload is known.
+priv fn resolve_extension(mut b: Binder, name: str, at: u64, table: bool, mut args: Vec<exec.Ex>) -> u64 fails { exec.Error } {
+    let best: Option<u64> = .None
+    let least: u64 = std.u64.MAX
+    let tied: bool = false
+    for i in 0..b.extensions.len() {
+        let f: view extension.Function = b.extensions[i]
+        if table != (f.fields.len() > 0) || !same_name(name, f.name) { continue }
+        let .Some(cost) = extension_cost(b, args, f) else { continue }
+        if cost == least { tied = true }
+        if cost < least { best = .Some(i); least = cost; tied = false }
+    }
+    let .Some(k) = best else {
+        let types: Vec<str> = [type_text(b, x.typ) for x in args]
+        fail at_error(at, "no overload of $name takes (${std.text.join(types, ", ")})")
+    }
+    if tied { fail at_error(at, "ambiguous call to $name, cast its arguments to select an overload") }
+    for i in 0..args.len() {
+        let kind: u64 = b.extensions[k].args[i]
+        if kind < extension.NESTED { args[i] = cast(args[i].clone(), exec.extension_type(kind))? }
+        else {
+            let parts: Vec<tabular.Part> = extension_parts(b.extensions[k].shapes, kind)?
+            args[i] = become(mut b, args[i], parts)?
+        }
+    }
+    k
+}
+
+priv fn extension_scalar(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
+    let collation = collation_of(args)?
+    let k: u64 = resolve_extension(mut b, c.name, c.at, false, mut args)?
+    let seed: i64 = if b.extensions[k].flags & 2 != 0 { seed_at(mut b, c.at) } else { 0 }
+    let t: exec.Type = extension_result(mut b, k, collation)?
+    let f: view extension.Function = b.extensions[k]
+    // The last argument is the row mask for CASE and COALESCE, outside the SQL signature.
+    args.push(exec.Ex.truth(true))
+    exec.Ex { op: .Call(.Extension { address: f.address, flags: f.flags }), typ: t, args: move args, v: seed, s: c.name.clone() }
+}
+
+priv fn extension_group(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    let top: u64 = b.calls.len() - 1
+    if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "${c.name} can't be used in ${b.calls[top].refuse}") }
+    let args: Vec<exec.Ex> = bind_inner(mut b, c.args)?
+    let collation = collation_of(args)?
+    let k: u64 = resolve_extension(mut b, c.name, c.at, false, mut args)?
+    let filter: Vec<exec.Ex> = []
+    for e in bind_inner(mut b, c.filter)? { truth(mut b, e)?.conjuncts(mut filter) }
+    let t: exec.Type = extension_result(mut b, k, collation)?
+    let kind: exec.AggKind = .Extension((b.extensions[k].address, t))
+    if b.extensions[k].flags & 2 == 0 {
+        for a in b.calls[top].aggs { if a.kind == kind && a.arg == args && a.filter == filter { return exec.Ex.col(a.id, t) } }
+    }
+    let id: u64 = new_column(mut b, c.name, t)
+    b.calls[top].aggs.push(exec.Agg { id: id, kind: kind, arg: move args, distinct: false, filter: move filter })
+    exec.Ex.col(id, t)
+}

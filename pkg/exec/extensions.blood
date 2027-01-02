@@ -1,0 +1,234 @@
+/// Calls over the flat vectors of iceblood_extension.h.
+namespace exec
+
+/// Primitive SQL types at binding time. Nested types need the module's shapes and a query-local index.
+pub fn extension_type(kind: u64) -> Type {
+    match kind {
+        1 => .Bool,
+        2 => .Int,
+        3 => .Double,
+        4 => .Text,
+        5 => .Whole(.I32),
+        6 => .Whole(.U64),
+        7 => .Blob,
+        8 => .Whole(.I8),
+        9 => .Whole(.I16),
+        10 => .Whole(.U8),
+        11 => .Whole(.U16),
+        12 => .Whole(.U32),
+        13 => .Single,
+        14 => .Date,
+        15 => .Time,
+        16 => .Timestamp,
+        17 => .TimestampTz,
+        18 => .TimestampNs,
+        19 => .TimestampTzNs,
+        20 => .Uuid,
+        21 => .Whole(.I128),
+        22 => .Vast,
+        23 => .Interval,
+        _ if kind >> 16 == 1 => .Decimal { precision: (kind >> 8 & 255).to_u32(), scale: (kind & 255).to_u32() },
+        _ => .Null,
+    }
+}
+
+/// Each input is live in the engine, the dispatch request and the native frame.
+/// Leave room for validation and for copying a result into a dictionary.
+priv fn extension_room(most: u64) -> u64 { most / 5 }
+
+/// Split large inputs even without a memory limit. A single row may use the full input budget.
+priv fn extension_fits(used: u64, row: u64, most: u64) -> bool {
+    let limit: u64 = extension_room(most)
+    row <= limit - used && (used == 0 || used + row <= 8 * 1024 * 1024)
+}
+
+/// Nulls have slots too. The ABI uses unsigned words for UHUGEINT and independent
+/// signed fields for INTERVAL, where registers use the order-preserving encodings.
+/// A nested value already has its packed representation. Copy it out of its dictionary
+/// before the scan advances, just like a string.
+pub fn extension_push(mut col: extension.Column, valid: bool, v: Wide, text: [u8]) {
+    col.valid.push(if valid { 1 } else { 0 })
+    if extension.string_slot(col.kind) {
+        col.texts.push(if valid { text.to_vec() } else { [] })
+        return
+    }
+    col.bits.push(if valid { v.lo.to_i64() } else { 0 })
+    if extension.wide_slot(col.kind) {
+        let hi: i64 = if !valid { 0 } else {
+            match col.kind {
+                22 => vast_words(v).hi.to_i64(),
+                23 => {
+                    let s: Span = Span.of(v)
+                    (s.months << 32) | s.days.to_u32().to_i64()
+                }
+                _ => v.hi,
+            }
+        }
+        col.high.push(hi)
+    }
+}
+
+/// Undo [[extension_push]], keeping all 64 bits of UBIGINT and one representation of zero and NaN.
+pub fn extension_number(col: extension.Column, row: u64) -> Wide {
+    let v: i64 = col.bits[row]
+    match col.kind {
+        6 => Wide { hi: 0, lo: v.to_u64() },
+        3 | 13 => Wide.of(unreal(real(v))),
+        22 => vast_from(std.u64.Wide { hi: col.high[row].to_u64(), lo: v.to_u64() }),
+        23 => {
+            let hi: i64 = col.high[row]
+            Span { micros: v, days: hi.to_i32().to_i64(), months: hi >> 32 }.wide()
+        }
+        _ if extension.wide_slot(col.kind) => words(col.high[row], v),
+        _ => Wide.of(v),
+    }
+}
+
+priv fn has_scalar(e: Ex) -> bool {
+    if e.op is .Call(.Extension { .. }) { return true }
+    for a in e.args { if has_scalar(a) { return true } }
+    false
+}
+
+/// CASE and COALESCE usually run all arms and mask errors afterwards. For a callback that can
+/// have side effects or refuse a whole batch, pass it only the rows that choose that arm.
+priv fn select_scalar(mut c: Compiler, rows: u32) {
+    let r: u32 = if c.active is .Some(outer) { c.emit(.And, [outer, rows], .Bool, .None) } else { rows }
+    c.active = .Some(r)
+}
+
+/// Even a constant has a register. The last one drives the call, including one with no SQL arguments.
+priv fn compile_scalar(mut c: Compiler, e: Ex) -> u32 fails { Error } {
+    let rs: Vec<u32> = []
+    let args: Vec<TextArg> = []
+    let last: u64 = e.args.len() - 1
+    for a in e.args[0..last] {
+        let r: u32 = c.expr(a)?
+        let m: Meta = c.p.meta[r.to_u64()]
+        args.push(TextArg { reg: .Some(r), s: [], v: 0, typ: m.typ, names: m.names })
+        rs.push(r)
+    }
+    rs.push(if c.active is .Some(r) { r } else { c.expr(e.args[last])? })
+    let call = TextCall { op: .Plain(e.op), args: move args, typ: e.typ, v: e.v, w: if c.row_errors { 1 } else { 0 }, s: [], out: 0 }
+    c.add_call(move call, rs)
+}
+
+priv fn eval_scalar(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, call: TextCall, address: u64, flags: u64, mut d: Reg, n: u64) {
+    for r in x.args {
+        let arg: view Reg = w.regs[r.to_u64()]
+        d.blame(arg)
+        if flags & 1 == 0 { d.share_nulls(arg, n) }
+    }
+    let active: view Reg = w.regs[x.args[call.args.len()].to_u64()]
+    let rows: Vec<u64> = []
+    for i in 0..n {
+        if d.bad && bit(d.err, i) { d.vals[i] = 0; continue }
+        if active.vals[i] == 0 || d.nulls && !bit(d.valid, i) || w.full { d.set_null(i) }
+        else { rows.push(i) }
+    }
+    if rows.len() == 0 { return }
+    // TRY, AND and OR can forgive an error on one row. The ABI reports one failure per
+    // call and a volatile call can't be retried, so keep those rows separate from the start.
+    let from: u64 = 0
+    while from < rows.len() && !w.full {
+        let most: u64 = std.num.min(w.most, cx.disk.memory)
+        for dict in w.own { most = std.u64.saturating_sub(most, dict.size()) }
+        let (to, bytes) = scalar_end(w, cx, names, call, rows, from, most)
+        if to == from {
+            w.stop(wrong("extension arguments exceed the memory limit for one row. More of --memory allows more"))
+            w.full = true
+            return
+        }
+        scalar_batch(mut w, cx, names, x, call, address, mut d, rows[from..to], (most - 3 * bytes) / 2)
+        from = to
+    }
+}
+
+/// A dictionary entry can occur on every row. Count each copy before allocating
+/// it, with room for the vector slot, validity and allocation overhead.
+priv fn scalar_end(w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, rows: [u64], from: u64, most: u64) -> (u64, u64) {
+    let bytes: u64 = 0
+    for k in from..rows.len() {
+        let i: u64 = rows[k]
+        let row: u64 = 64 * (1 + call.args.len())
+        for g in call.args {
+            if !g.typ.is_bytes() { continue }
+            let .Some(r) = g.reg else { continue }
+            let arg: view Reg = w.regs[r.to_u64()]
+            if !arg.nulls || bit(arg.valid, i) { row += w.arg_text(cx, names, g, i).len() }
+        }
+        if !extension_fits(bytes, row, most) { return (k, bytes) }
+        bytes += row
+        if call.w != 0 { return (k + 1, bytes) }
+    }
+    (rows.len(), bytes)
+}
+
+priv fn scalar_batch(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, call: TextCall, address: u64, mut d: Reg, rows: [u64], most: u64) {
+    let args: Vec<extension.Column> = []
+    for k in 0..call.args.len() {
+        let col = extension.Column { kind: extension.arg_kind(address, k) }
+        let g: view TextArg = call.args[k]
+        let r: view Reg = w.regs[x.args[k].to_u64()]
+        for i in rows {
+            let valid: bool = !r.nulls || bit(r.valid, i)
+            let text: [u8] = if valid && g.typ.is_bytes() { w.arg_text(cx, names, g, i) } else { "" }
+            extension_push(mut col, valid, r.at(i), text)
+        }
+        args.push(move col)
+    }
+    let out: extension.Column = extension.scalar(address, args, rows.len(), most) catch {
+        extension.Error.Message { what } => {
+            w.why = what.clone()
+            for i in rows { d.fail_for(i, Why.Said.bit() | w.note_why(site_of(x.dst.to_u64()), i)) }
+            return
+        }
+    }
+    for k in 0..rows.len() {
+        let i: u64 = rows[k]
+        if out.valid[k] == 0 { d.set_null(i) }
+        else if call.typ.is_bytes() {
+            let text: [u8] = out.texts[k]
+            if text.len() > LARGE && !w.fits(text.len()) { return }
+            d.vals[i] = w.store_value(call.out, text)
+        } else { d.put(i, .Some(extension_number(out, k))) }
+    }
+}
+
+/// A computed wide key can restart an entire group of pipelines, including
+/// branches that had already run. Never replay a volatile callback.
+priv fn volatile_callback(e: Ex) -> bool {
+    if e.op is .Call(.Extension { flags, .. }) && flags & 2 != 0 { return true }
+    for a in e.args { if volatile_callback(a) { return true } }
+    false
+}
+
+priv fn calls_volatile(p: Pipeline) -> bool {
+    if p.source is .Extension(_) { return true }
+    for s in p.steps {
+        match s {
+            .Filter { all } => { if all.any(volatile_callback) { return true } }
+            .Compute { items } => { for (_, e) in items { if volatile_callback(e) { return true } } }
+            .Join { join } => {
+                if join.probe.any(volatile_callback) || join.residual.any(volatile_callback) { return true }
+                if join.nearest is .Some(n) && volatile_callback(n.probe) { return true }
+            }
+            .Apply { .. } => { return true }
+            .Unnest { lists, .. } => { if lists.any(volatile_callback) { return true } }
+        }
+    }
+    if p.finish is .Aggregate { aggs, .. } {
+        for a in aggs { if a.arg.any(volatile_callback) || a.filter.any(volatile_callback) { return true } }
+    }
+    false
+}
+
+/// ASOF and very long keys may need the single-word implementation, even
+/// when the plan contains a volatile expression.
+priv fn can_widen(p: Pipeline) -> bool {
+    if p.finish is .Aggregate { keys, .. } && keys.len() > MAX_KEYS / 2 { return false }
+    for s in p.steps {
+        if s is .Join { join } && (join.nearest is .Some(_) || join.probe.len() > MAX_KEYS / 2) { return false }
+    }
+    true
+}
