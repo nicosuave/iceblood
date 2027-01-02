@@ -710,7 +710,10 @@ def test_postgres_driver(binary: str, drv_path: str, pg_uri: str, tmp: Path, see
     with pg_dbapi.connect(pg_uri) as c:
         with c.cursor() as cur:
             for stmt in [
-                "DROP TABLE IF EXISTS pg_types, pg_empty, pg_nulls, pg_s",
+                "DROP TABLE IF EXISTS pg_types, pg_empty, pg_nulls, pg_s, pg_moods",
+                "DROP TYPE IF EXISTS mood",
+                "CREATE TYPE mood AS ENUM ('ok', 'sad')",
+                "CREATE TABLE pg_moods AS SELECT 1 AS id, 'ok'::mood AS m",
                 """CREATE TABLE pg_types (
                     id INTEGER,
                     big BIGINT,
@@ -763,6 +766,11 @@ def test_postgres_driver(binary: str, drv_path: str, pg_uri: str, tmp: Path, see
         str(folder),
     )
     check("postgres: float > 1.0 keeps NaN row", rc == 0 and parse_csv_rows(out) == [["1"], ["2"]], err or out)
+
+    # An enum arrives as text. PostgreSQL refuses to compare it with a text that isn't one of its values.
+    for query, want in [("WHERE m = 'zz'", []), ("WHERE m IN ('zz', 'ok')", [["1"]]), ("JOIN (VALUES ('zz'), ('ok')) v(k) ON m = k", [["1"]])]:
+        rc, out, err = run_iceblood(binary, attach + f"\nSELECT id FROM pg.pg_moods {query};", str(folder))
+        check(f"postgres: an enum compared with any text, {query}", rc == 0 and parse_csv_rows(out) == want, f"out={out!r} err={err!r}")
 
     # 4. Empty table + all-NULL table + 0-row filter
     rc, out, err = run_iceblood(binary, attach + "\nSELECT count(*), count(txt) FROM pg.pg_empty;", str(folder))
@@ -895,6 +903,8 @@ def test_duckdb_driver(binary: str, drv_info: dict, tmp: Path, seed: int, diff_c
         INSERT INTO d_types VALUES
             (1, '2024-03-31 02:30:00+02', ['1969-12-31 23:59:59.999999+00', NULL], '0101', '123456789012345678901234567890123456789012345', '12:00:00+02', 42, ['1', '00'], [1.5, 2, -3]),
             (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        CREATE TABLE d_dec38 AS SELECT unnest([1, 2, 3]) AS id, unnest(['.12345678901234567890123456789012345677', '.12345678901234567890123456789012345678', '.12345678901234567890123456789012345679'])::DECIMAL(38, 38) AS a;
+        CREATE TABLE d_uuid AS SELECT 1 AS id, '550e8400-e29b-41d4-a716-446655440000'::UUID AS u;
         CREATE TABLE d_huge AS SELECT 1 AS id, 340282366920938463463374607431768211455::UHUGEINT AS u;
     """)
     con.close()
@@ -977,6 +987,26 @@ def test_duckdb_driver(binary: str, drv_info: dict, tmp: Path, seed: int, diff_c
     check("duckdb: filters on such columns", rc == 0 and parse_csv_rows(out) == [["1"]], f"out={out!r} err={err!r}")
     rc, out, err = run_iceblood(binary, attach + "\nSELECT u FROM ddb.d_huge;", str(folder), env_extra=env_extra)
     check("duckdb: an UHUGEINT over 38 digits is refused", rc != 0 and "-1" not in out, f"out={out!r} err={err!r}")
+
+    # DuckDB reads 0.ddd with 38 decimals as DOUBLE.
+    for cond, want in [("<", "1"), (">", "3"), ("=", "2")]:
+        rc, out, err = run_iceblood(
+            binary,
+            attach + f"\nSELECT id FROM ddb.d_dec38 WHERE a {cond} '0.12345678901234567890123456789012345678'::DECIMAL(38, 38);",
+            str(folder),
+            env_extra=env_extra,
+        )
+        check(f"duckdb: DECIMAL(38,38) {cond} a literal", rc == 0 and parse_csv_rows(out) == [[want]], f"out={out!r} err={err!r}")
+
+    # A UUID arrives as text. DuckDB refuses to compare it with a text that isn't one.
+    rc, out, err = run_iceblood(
+        binary,
+        attach + "\nSELECT count(*) FILTER (u = 'zz'), count(*) FILTER (u = '550e8400-e29b-41d4-a716-446655440000') FROM ddb.d_uuid;"
+        "\nSELECT id FROM ddb.d_uuid WHERE u = 'zz';\nSELECT id FROM ddb.d_uuid WHERE u IN ('zz', '550e8400-e29b-41d4-a716-446655440000');",
+        str(folder),
+        env_extra=env_extra,
+    )
+    check("duckdb: a UUID compared with any text", rc == 0 and out.split()[-1] == "1", f"out={out!r} err={err!r}")
 
     # EXPLAIN ANALYZE runs the statement that it explains, so a DELETE in it would empty the table.
     rc, out, err = run_iceblood(
