@@ -219,20 +219,21 @@ Read at 4cdf0da. Ordinary tables and SQL.
 
 ### Rankings beside Lucene
 
-`tests/fts/lucene.py`, 31 December 2026, main at 81103068: the same 4 million comments, now in Lucene 10.6.1 on Java 25 (128-bit vectors), in an arm64 Docker VM with 8 cores. Lucene splits texts by a copy of our word rule and has the same k1 and b, counts no hits, and reads the ids of the best rows from doc values. Medians of 90 warm runs in ms, 3 rounds in turns, one query at a time. "4 threads" is Lucene's better way to use them, one segment cut in four.
+`tests/fts/lucene.py`, 1 January 2027, at #2199: the same 4 million comments, now in Lucene 10.6.1 on Java 25 (128-bit vectors), in a Linux container with 8 CPUs on an Apple M5 Max. Lucene splits texts by a copy of our word rule and has the same k1 and b, counts no hits, and reads the ids of the best rows from doc values. Medians of 90 warm runs in ms, 3 rounds in turns, one query at a time. "4 threads" is Lucene's better way to use them, one segment cut in four.
 
 | Query | Top | Lucene, 1 thread | 4 threads | iceblood, 1 worker | 4 workers |
 |---|---:|---:|---:|---:|---:|
-| `the` | 10 | 0.15 | 0.20 | 5.5 | 2.9 |
-| `garbage collector` | 10 | 0.03 | 0.04 | 3.4 | 2.6 |
-| `the best database` | 10 | 0.22 | 0.22 | 11.5 | 4.9 |
-| `what is the best way to store time series data` | 10 | 4.1 | 1.8 | 32 | 12 |
-| 23 words | 10 | 11.6 | 4.7 | 60 | 24 |
-| geometric mean of 9 queries | 10 | 0.35 | 0.29 | 11.9 | 5.6 |
-| geometric mean of 9 queries | 100 | 0.71 | 0.53 | 17.6 | 8.2 |
+| `the` | 10 | 0.14 | 0.15 | 0.78 | 0.86 |
+| `python` | 10 | 0.03 | 0.05 | 0.66 | 0.78 |
+| `garbage collector` | 10 | 0.04 | 0.05 | 0.99 | 1.03 |
+| `the best database` | 10 | 0.22 | 0.19 | 1.96 | 1.41 |
+| `what is the best way to store time series data` | 10 | 4.20 | 1.61 | 6.09 | 3.47 |
+| 23 words | 10 | 10.45 | 4.12 | 16.58 | 8.85 |
+| geometric mean of 9 queries | 10 | 0.34 | 0.27 | 2.20 | 1.77 |
+| geometric mean of 9 queries | 100 | 0.69 | 0.48 | 3.20 | 2.36 |
 
-- **Lucene is much faster on a warm index:** 34 and 19 times for the top 10 with one thread and with four, 25 and 15 times for the top 100. For the longest query it is 5 times. Ours includes the whole statement, but planning isn't the reason: with one worker, parsing, opening the table, binding and optimizing take 1 ms of 13 for `the best database`, reading the ten rows 0.7, and nearly all of the rest goes to choosing them from the index.
-- **Segments:** Lucene's default merging left 4 segments, 0.36 ms on one thread for the top 10 against 0.35 with one segment. Its own threads work on whole segments, so they don't help with one segment (0.35 ms). Our index had 4 parts.
+- **Lucene is faster on a warm index:** 6.5 times for the top 10, with one thread and with four, and 4.6 and 4.9 times for the top 100. For one rare word it is over 20 times, for the longest query 1.6 times. Ours includes the whole statement with parsing, planning and reading the rows from the table, of which Lucene's has only the ids. Before #2196 to #2199 iceblood took 8.9 ms with one worker and 4.2 with four for the top 10.
+- **Segments:** Lucene's default merging left 4 segments, 0.43 ms on one thread for the top 10 against 0.34 with one segment. Its own threads work on whole segments, so they don't help with one segment (0.34 ms). Our index had 4 parts.
 - **The best rows differ, and why is known.** Of the top 100, 83 to 99 are in both, of the top 10 at least 8. Lucene stores a text's length in one byte, so lengths from 41 words on are rounded down, to within an eighth; ours are exact. The formula computed again in Python gives our scores to 1e-9 with exact lengths and Lucene's to 1e-5 with rounded ones, and each system's rows are the best by its own. Lucene also leaves the 625,136 texts without a word out of its average length and number of texts, which we count.
 - **Index:** 520 MB in one segment against 493 MB, both with positions. Ours took 2.9 s to build. Lucene's 14.4 s, and 5.4 s more for one segment, include sending it the texts through Python.
 
