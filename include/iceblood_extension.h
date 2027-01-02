@@ -5,6 +5,8 @@
 extern "C" {
 #endif
 
+/* Experimental. Kinds, layouts and flags can change in any release. An incompatible change raises this
+   number, and the loader refuses a library compiled with another one. Rebuild libraries with each release. */
 #define IB_ABI_V1 1
 #define IB_BOOL 1
 #define IB_BIGINT 2
