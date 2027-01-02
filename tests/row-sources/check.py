@@ -1083,14 +1083,17 @@ def gen_random_topn_query(rng: random.Random, rs_expr: str, pq_expr: str):
         c0, k0 = chosen_keys[0]
         d0 = rng.choice(["asc", "desc"])
         nl0 = rng.choice(["nulls first", "nulls last"])
-        # Add id as tie-breaker or compare tie-aware by returning c0 via subquery? Keep direct non-projected with id tie-breaker!
-        q_tpl = f"select name, price from __S__{where_sql} order by {c0} {d0} {nl0}, id asc nulls last limit {lim}{off_sql}"
+        # id is NULL in several rows, so the selected columns come last to leave one right answer.
+        q_tpl = f"select name, price from __S__{where_sql} order by {c0} {d0} {nl0}, id asc nulls last, name, price limit {lim}{off_sql}"
         return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", None
     if shape == 7:
         # Negative shape: SELECT DISTINCT / GROUP BY / aggregates
         if rng.randrange(2) == 0:
-            c0, _ = chosen_keys[0]
+            # Equal values may differ as text (0.0 and -0.0, 30 days and 1 month), and any may stand for the group.
+            c0, k0 = chosen_keys[0]
             q_tpl = f"select distinct {c0} from __S__{where_sql} order by {c0} desc nulls last limit {lim}{off_sql}"
+            pool_sql = f"select {c0} from ({pq_expr}){where_sql}"
+            return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), pool_sql, [k0]
         else:
             q_tpl = f"select tag, count(*), min(id), max(u64_col) from __S__{where_sql} group by tag order by tag asc nulls last limit {lim}"
         return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", None
@@ -1100,7 +1103,7 @@ def gen_random_topn_query(rng: random.Random, rs_expr: str, pq_expr: str):
         if jkind == 0:
             q_tpl = f"select a.tag, a.id, b.price from __S__ a join __S__ b on a.id = b.id{where_sql.replace(' where ', ' where a.').replace(' and ', ' and a.') if where_sql and ' and ' not in where_sql and ' or ' not in where_sql and '(' not in where_sql else ''} order by a.tag asc nulls last, a.id asc nulls last limit {lim}{off_sql}"
         elif jkind == 1:
-            q_tpl = f"select a.tag, a.id, b.price from __S__ a left join __S__ b on a.id = b.id and b.tag = 'beta' order by b.price desc nulls last, a.id asc nulls last limit {lim}{off_sql}"
+            q_tpl = f"select a.tag, a.id, b.price from __S__ a left join __S__ b on a.id = b.id and b.tag = 'beta' order by b.price desc nulls last, a.id asc nulls last, a.tag limit {lim}{off_sql}"
         elif jkind == 2:
             q_tpl = f"select id, tag from __S__ where id in (select id from __S__ where tag = 'gamma') order by tag asc nulls last, id asc nulls last limit {lim}"
         else:
@@ -1119,9 +1122,9 @@ def gen_random_topn_query(rng: random.Random, rs_expr: str, pq_expr: str):
         if sub == 0:
             q_tpl = f"select id, tag from __S__ where tag = 'alpha' union all select id, tag from __S__ where tag = 'beta' order by tag asc nulls last, id asc nulls last limit {lim}{off_sql}"
         elif sub == 1:
-            q_tpl = f"select id, tag from __S__ where tag = 'alpha' union select id, tag from __S__ where tag = 'beta' order by id desc nulls last limit {lim}"
+            q_tpl = f"select id, tag from __S__ where tag = 'alpha' union select id, tag from __S__ where tag = 'beta' order by id desc nulls last, tag limit {lim}"
         else:
-            q_tpl = f"select id, tag from (select id, tag, price from __S__ order by price desc nulls last, id asc nulls last limit {lim + 10}) order by tag asc nulls last, id asc nulls last limit {lim}"
+            q_tpl = f"select id, tag from (select id, tag, price from __S__ order by price desc nulls last, id asc nulls last, tag limit {lim + 10}) order by tag asc nulls last, id asc nulls last limit {lim}"
         return q_tpl.replace("__S__", f"({rs_expr})"), q_tpl.replace("__S__", f"({pq_expr})"), "", None
     # shape == 11: LIMIT 0 / PERCENT / huge n+m overflow / COLLATE
     edge = rng.randrange(4)
@@ -1129,7 +1132,7 @@ def gen_random_topn_query(rng: random.Random, rs_expr: str, pq_expr: str):
         q_tpl = "select id, tag from __S__ order by tag asc nulls last, id asc nulls last limit 0"
     elif edge == 1:
         pct = rng.choice([1, 5, 15, 50])
-        q_tpl = f"select id, tag from __S__ order by id asc nulls last limit {pct} percent"
+        q_tpl = f"select id, tag from __S__ order by id asc nulls last, tag limit {pct} percent"
     elif edge == 2:
         q_tpl = "select id, tag from __S__ order by id asc nulls last limit 10 offset 9223372036854775800"
     else:
