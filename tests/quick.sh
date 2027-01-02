@@ -49,6 +49,7 @@ logic/suite.py
 sql-compare/layouts.py 1 6
 sql-compare/settings.py 2 2
 shell/check.py
+extensions/check.py
 logic/selftest.py
 notebook/check.py
 mcp/check.py
