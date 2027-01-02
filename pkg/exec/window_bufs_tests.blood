@@ -1,0 +1,124 @@
+/// Tests for window and sort buffer reuse, memory accounting, and release on spill/close.
+namespace exec
+
+test "window buffers reuse matching capacity and account for bytes" {
+    let b = WindowBufs { budget: 16 << 20 }
+    let a: Vec<u64> = Vec.filled<u64>(70_000, 7)
+    let cap_a: u64 = a.cap()
+    b.give_u64(move a)
+    assert b.bytes() == cap_a * 8
+    // Taking a matching size reuses the buffer without dropping capacity.
+    let reused: Vec<u64> = b.take_u64(68_000)
+    assert reused.len() == 68_000
+    assert reused.cap() == cap_a
+    assert b.bytes() == 0
+    // Small buffers below KEPT_BUF_MIN are not retained.
+    let small: Vec<u32> = Vec.filled<u32>(1_000, 1)
+    b.give_u32(move small)
+    assert b.bytes() == 0
+    // Trimming drops held buffers to stay within the budget.
+    b.give_u64(move reused)
+    assert b.bytes() == cap_a * 8
+    b.trim(0)
+    assert b.bytes() == 0
+}
+
+test "context counts kept window buffers against memory and clears on settle or close" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx = Context.new(2)
+        cx.disk.memory = 64 << 20
+        cx.windows_left = 1
+        let b: WindowBufs = cx.take_window_bufs()
+        let big: Vec<u32> = Vec.filled<u32>(200_000, 0)
+        let want: u64 = big.cap() * 4
+        b.give_u32(move big)
+        cx.keep_window_bufs(move b)
+        assert cx.window_bufs.bytes() == want
+        assert cx.held_loose() >= want
+        // Under plenty of headroom, settle preserves reusable buffers.
+        cx.settle([])?
+        assert cx.window_bufs.bytes() == want
+        // Under memory pressure, settle releases kept buffers before spilling tables.
+        cx.settle([], 40 << 20)?
+        assert cx.window_bufs.bytes() == 0
+        let b2: WindowBufs = cx.take_window_bufs()
+        b2.give_u32(Vec.filled<u32>(200_000, 0))
+        cx.keep_window_bufs(move b2)
+        assert cx.window_bufs.bytes() >= 200_000 * 4
+        cx.close()
+        assert cx.window_bufs.bytes() == 0
+        // When no more windows/sorts follow, keep_window_bufs drops buffers immediately.
+        cx.windows_left = 0
+        let b3: WindowBufs = cx.take_window_bufs()
+        b3.give_u32(Vec.filled<u32>(200_000, 0))
+        cx.keep_window_bufs(move b3)
+        assert cx.window_bufs.bytes() == 0
+    }
+}
+
+test "sort_rows and sort_marks reuse buffers across repeated multi-key sorts" {
+    let n: u64 = 10_000
+    let c0: Vec<i64> = [(i * 37 % 500).to_i64() for i in 0..n]
+    let c1: Vec<i64> = [((n - i) * 13 % 200).to_i64() for i in 0..n]
+    let c2: Vec<i64> = [i.to_i64() for i in 0..n]
+    let r = Rows {
+        n: n,
+        cols: [
+            Col { typ: .Int, vals: move c0 },
+            Col { typ: .Int, vals: move c1 },
+            Col { typ: .Int, vals: move c2 },
+        ],
+    }
+    let keys: Vec<SortKey> = [
+        SortKey { id: 0, descending: false, nulls_first: true },
+        SortKey { id: 1, descending: true, nulls_first: false },
+        SortKey { id: 2, descending: false, nulls_first: true },
+    ]
+    let bufs = WindowBufs {}
+    let o1: Vec<u32> = sort_rows_with(r, keys, [0, 1, 2], [], [], [.None, .None, .None], std.u64.MAX, 0, mut bufs)
+    let o2: Vec<u32> = sort_rows_with(r, keys, [0, 1, 2], [], [], [.None, .None, .None], std.u64.MAX, 0, mut bufs)
+    assert o1 == o2
+    assert o1.len() == n
+    for i in 1..n {
+        let a: u64 = o1[i - 1].to_u64()
+        let b: u64 = o1[i].to_u64()
+        let a0: i64 = r.cols[0].vals[a]
+        let b0: i64 = r.cols[0].vals[b]
+        assert a0 < b0 || (a0 == b0 && (r.cols[1].vals[a] > r.cols[1].vals[b] || (r.cols[1].vals[a] == r.cols[1].vals[b] && r.cols[2].vals[a] <= r.cols[2].vals[b])))
+    }
+    let top: Vec<u32> = sort_rows_with(r, keys, [0, 1, 2], [], [], [.None, .None, .None], 25, 10, mut bufs)
+    assert top == o1[10..35].to_vec()
+}
+
+test "multi-lane window_rows matches single-lane calls with and without peers" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx = Context.new(2)
+        let n: u64 = 70_000
+        let k0: Vec<i64> = [(i * 29 % 300).to_i64() for i in 0..n]
+        let k1: Vec<i64> = [(i * 17 % 7).to_i64() for i in 0..n]
+        let ord: Vec<i64> = [((i * 53) % 1000).to_i64() for i in 0..n]
+        let id: Vec<i64> = [i.to_i64() for i in 0..n]
+        let t: u64 = cx.add(Rows {
+            n: n,
+            cols: [
+                Col { typ: .Int, vals: move k0 },
+                Col { typ: .Int, vals: move k1 },
+                Col { typ: .Int, vals: move ord },
+                Col { typ: .Int, vals: move id },
+            ],
+        }, [0, 1, 2, 3])
+        let c_rn1 = WindowCall { id: 10, kind: .RowNumber, args: [], partition: [0], order: [SortKey { id: 2, descending: false, nulls_first: true }, SortKey { id: 3, descending: false, nulls_first: true }], from: .Start, to: .End }
+        let c_rn2 = WindowCall { id: 11, kind: .RowNumber, args: [], partition: [0, 1], order: [SortKey { id: 2, descending: false, nulls_first: true }, SortKey { id: 3, descending: false, nulls_first: true }], from: .Start, to: .End }
+        let c_rank = WindowCall { id: 12, kind: .Rank, args: [], partition: [0], order: [SortKey { id: 2, descending: false, nulls_first: true }], from: .Start, to: .End }
+        let c_fv = WindowCall { id: 13, kind: .FirstValue, args: [3], partition: [0], order: [SortKey { id: 2, descending: false, nulls_first: true }], from: .Start, to: .Peers }
+        let both: u64 = window(mut cx, t, [c_rn1.clone(), c_rn2.clone(), c_rank.clone(), c_fv.clone()])?
+        let one1: u64 = window(mut cx, t, [c_rn1])?
+        let one2: u64 = window(mut cx, t, [c_rn2])?
+        let one3: u64 = window(mut cx, t, [c_rank])?
+        let one4: u64 = window(mut cx, t, [c_fv])?
+        assert cx.stored(both, 10).vals == cx.stored(one1, 10).vals
+        assert cx.stored(both, 11).vals == cx.stored(one2, 11).vals
+        assert cx.stored(both, 12).vals == cx.stored(one3, 12).vals
+        assert cx.stored(both, 13).vals == cx.stored(one4, 13).vals
+    }
+}

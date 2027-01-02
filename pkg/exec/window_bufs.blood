@@ -1,0 +1,203 @@
+/// Reusable large buffers for sorts and window lanes, owned by a statement's [[Context]].
+/// Kept buffers count against `--memory` in [[Context.held_loose]] and are released on spill,
+/// before non-collect pipelines, or when the statement ends.
+namespace exec
+
+/// Only buffers at least this large (matching Windows' segment heap large-block threshold) are kept.
+priv const KEPT_BUF_MIN: u64 = 520_192
+
+/// Maximum kept buffers per kind so one statement cannot hoard unbounded scratch.
+priv const MAX_U64_BUFS: u64 = 4
+priv const MAX_U32_BUFS: u64 = 5
+priv const MAX_U8_BUFS: u64 = 1
+priv const MAX_I64_BUFS: u64 = 8
+
+/// Default byte cap for kept window/sort buffers when `--memory` is unlimited.
+priv const DEFAULT_BUF_CAP: u64 = 128 << 20
+
+/// Reusable scratch buffers for sort keys, radix scatter, lane boundaries, and large window spans.
+pub struct WindowBufs {
+    priv u64s: Vec<Vec<u64>> = [],
+    priv worker_u64s: Vec<Vec<u64>> = [],
+    priv u32s: Vec<Vec<u32>> = [],
+    priv u8s: Vec<Vec<u8>> = [],
+    priv i64s: Vec<Vec<i64>> = [],
+    priv budget: u64 = DEFAULT_BUF_CAP,
+}
+
+/// Total capacity bytes currently held in `b`.
+pub fn WindowBufs.bytes(b: WindowBufs) -> u64 {
+    let out: u64 = 0
+    for v in b.u64s { out += v.cap() * 8 }
+    for v in b.worker_u64s { out += v.cap() * 8 }
+    for v in b.u32s { out += v.cap() * 4 }
+    for v in b.u8s { out += v.cap() }
+    for v in b.i64s { out += v.cap() * 8 }
+    out
+}
+
+/// Releases every kept buffer.
+pub fn WindowBufs.clear(mut b: WindowBufs) {
+    b.u64s = []
+    b.worker_u64s = []
+    b.u32s = []
+    b.u8s = []
+    b.i64s = []
+}
+
+/// Byte cap for buffers retained between separate window/sort operators in one statement.
+priv const BETWEEN_OP_CAP: u64 = 12 << 20
+
+/// Trims `b` to a compact set of lane buffers safe to retain between operators without raising peak RSS.
+pub fn WindowBufs.trim_between(mut b: WindowBufs, limit: u64) {
+    b.worker_u64s = []
+    b.i64s = []
+    b.u64s = []
+    b.u8s = []
+    while b.u32s.len() > 3 { let _ = b.u32s.try_pop() }
+    b.trim(std.num.min(limit, BETWEEN_OP_CAP))
+}
+
+/// Drops buffers until total held bytes fit within `limit`.
+pub fn WindowBufs.trim(mut b: WindowBufs, limit: u64) {
+    b.budget = limit
+    while b.bytes() > limit {
+        if b.i64s.len() > 0 { let _ = b.i64s.try_pop(); continue }
+        if b.worker_u64s.len() > 0 { let _ = b.worker_u64s.try_pop(); continue }
+        if b.u64s.len() > 0 { let _ = b.u64s.try_pop(); continue }
+        if b.u32s.len() > 0 { let _ = b.u32s.try_pop(); continue }
+        if b.u8s.len() > 0 { let _ = b.u8s.try_pop(); continue }
+        break
+    }
+}
+
+/// Adjusts `v` to length `n`, reusing existing capacity and filling any newly added tail with `fill`.
+priv fn fit_len<T: Copy + std.Storable>(mut v: Vec<T>, n: u64, fill: T) {
+    if v.len() >= n {
+        v.truncate(n)
+        return
+    }
+    if n > v.cap() { v.reserve(n - v.len()) }
+    let block: [T; 64] = [fill; 64]
+    while v.len() < n {
+        let at: u64 = v.len()
+        let take: u64 = std.num.min(64, n - at)
+        v.items.copy_from_slice(at, block[0..take], 0, take)
+    }
+}
+
+/// Removes element `i` from `pool` in O(1) by moving the last element into its slot.
+priv fn pop_at<T: Copy + std.Storable>(mut pool: Vec<Vec<T>>, i: u64) -> Vec<T> {
+    let last: Vec<T> = pool.try_pop() ?? []
+    if i < pool.len() { std.mem.replace<Vec<T>>(mut pool[i], move last) } else { move last }
+}
+
+/// Picks a buffer with `cap >= n` that isn't grossly oversized, or drops the smallest unusable one before allocating.
+priv fn take_window_buf<T: Copy + std.Storable>(mut pool: Vec<Vec<T>>, n: u64, fill: T) -> Vec<T> {
+    let max_cap: u64 = std.num.max(n * 2, 131_072)
+    let best: Option<u64> = .None
+    let best_cap: u64 = std.u64.MAX
+    for i in 0..pool.len() {
+        let cap: u64 = pool[i].cap()
+        if cap >= n && cap <= max_cap && cap < best_cap {
+            best = .Some(i)
+            best_cap = cap
+        }
+    }
+    if best is .Some(i) {
+        let out: Vec<T> = pop_at<T>(mut pool, i)
+        fit_len<T>(mut out, n, fill)
+        return move out
+    }
+    // Drop one too-small buffer before allocating a larger one so peak memory does not grow.
+    let drop_i: Option<u64> = .None
+    let smallest: u64 = std.u64.MAX
+    for i in 0..pool.len() {
+        let cap: u64 = pool[i].cap()
+        if cap < n && cap < smallest {
+            drop_i = .Some(i)
+            smallest = cap
+        }
+    }
+    if drop_i is .Some(i) { let _ = pop_at<T>(mut pool, i) }
+    Vec.filled<T>(n, fill)
+}
+
+priv fn give_window_buf<T: Copy + std.Storable>(mut pool: Vec<Vec<T>>, move v: Vec<T>, width: u64, max_count: u64, held: u64, budget: u64) {
+    let size: u64 = v.cap() * width
+    if size < KEPT_BUF_MIN || pool.len() >= max_count || held + size > budget { return }
+    pool.push(move v)
+}
+
+pub fn WindowBufs.take_u64(mut b: WindowBufs, n: u64) -> Vec<u64> { take_window_buf<u64>(mut b.u64s, n, 0) }
+
+pub fn WindowBufs.give_u64(mut b: WindowBufs, move v: Vec<u64>) {
+    let held: u64 = b.bytes()
+    give_window_buf<u64>(mut b.u64s, move v, 8, MAX_U64_BUFS, held, b.budget)
+}
+
+pub fn WindowBufs.take_worker_u64(mut b: WindowBufs) -> Vec<u64> { b.worker_u64s.try_pop() ?? [] }
+
+pub fn WindowBufs.give_worker_u64(mut b: WindowBufs, move v: Vec<u64>, max_count: u64) {
+    let held: u64 = b.bytes()
+    give_window_buf<u64>(mut b.worker_u64s, move v, 8, max_count, held, b.budget)
+}
+
+pub fn WindowBufs.take_u32(mut b: WindowBufs, n: u64) -> Vec<u32> { take_window_buf<u32>(mut b.u32s, n, 0) }
+
+pub fn WindowBufs.give_u32(mut b: WindowBufs, move v: Vec<u32>) {
+    let held: u64 = b.bytes()
+    give_window_buf<u32>(mut b.u32s, move v, 4, MAX_U32_BUFS, held, b.budget)
+}
+
+pub fn WindowBufs.take_u8(mut b: WindowBufs, n: u64) -> Vec<u8> { take_window_buf<u8>(mut b.u8s, n, 0) }
+
+pub fn WindowBufs.give_u8(mut b: WindowBufs, move v: Vec<u8>) {
+    let held: u64 = b.bytes()
+    give_window_buf<u8>(mut b.u8s, move v, 1, MAX_U8_BUFS, held, b.budget)
+}
+
+pub fn WindowBufs.take_i64(mut b: WindowBufs, n: u64) -> Vec<i64> { take_window_buf<i64>(mut b.i64s, n, 0) }
+
+pub fn WindowBufs.give_i64(mut b: WindowBufs, move v: Vec<i64>) {
+    let held: u64 = b.bytes()
+    give_window_buf<i64>(mut b.i64s, move v, 8, MAX_I64_BUFS, held, b.budget)
+}
+
+/// Returns a finished [[Lane]]'s large index arrays to `b` for the next lane or window.
+pub fn WindowBufs.recycle_lane(mut b: WindowBufs, move l: Lane) {
+    b.give_u32(move l.order)
+    b.give_u32(move l.part)
+    b.give_u32(move l.part_end)
+    b.give_u32(move l.peer)
+    b.give_u32(move l.peer_end)
+}
+
+/// Returns finished piece value arrays to `b` after [[put_back]] or [[end_to_end]].
+pub fn WindowBufs.recycle_pieces(mut b: WindowBufs, move pieces: Vec<(Col, parquet.StrTable)>) {
+    for p in move pieces { b.give_i64(move p.0.vals) }
+}
+
+/// Maximum bytes of window/sort scratch `cx` may retain between operators.
+pub fn Context.window_buf_budget(cx: Context) -> u64 {
+    if cx.disk.memory == std.u64.MAX { return DEFAULT_BUF_CAP }
+    let half: u64 = cx.disk.memory / 2
+    let held: u64 = cx.held()
+    std.num.min(cx.disk.memory / 8, std.u64.saturating_sub(half, held))
+}
+
+/// Takes `cx.window_bufs` out for an operator to use, updated to the current budget.
+pub fn Context.take_window_bufs(mut cx: Context) -> WindowBufs {
+    let b: WindowBufs = std.mem.replace<WindowBufs>(mut cx.window_bufs, WindowBufs {})
+    b.budget = cx.window_buf_budget()
+    b
+}
+
+/// Stores `b` back on `cx`, trimmed to the remaining memory budget, or drops it if no more windows/sorts follow.
+pub fn Context.keep_window_bufs(mut cx: Context, move b: WindowBufs) {
+    if cx.windows_left == 0 { return }
+    let limit: u64 = cx.window_buf_budget()
+    let cap: u64 = if cx.disk.memory == std.u64.MAX { BETWEEN_OP_CAP } else { std.num.min(BETWEEN_OP_CAP, cx.disk.memory / 64) }
+    b.trim_between(std.num.min(limit, cap))
+    cx.window_bufs = move b
+}
