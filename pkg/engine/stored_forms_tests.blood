@@ -1,0 +1,289 @@
+/// Unit and integration tests for `stored-forms`: filter and sort rewrites over monotonic
+/// conversions of stored columns, proof by type and by statistics, and every refusal.
+namespace engine
+
+/// Runs `sql` in folder `d` and returns `(rows, trace)` with `opt`.
+priv fn run_sf(d: str, sql: str, opt: scan.ScanOptions = scan.ScanOptions { workers: 2 }) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError }
+{
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(d)
+    let a: Answer = execute(sql, [], mut lake, pool, Limits { scan: opt })?
+    let out: Vec<str> = [std.text.join([a.show(row, col) for col in 0..a.names.len()], "|") for row in 0..a.rows()]
+    let trace: Vec<str> = a.trace()
+    a.close()
+    (move out, move trace)
+}
+
+/// Runs `sql` in `d` and returns the error string (empty if it succeeded).
+priv fn fail_sf(d: str, sql: str, opt: scan.ScanOptions = scan.ScanOptions { workers: 2 }) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { objstore.StoreError }
+{
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(d)
+    match (try execute(sql, [], mut lake, pool, Limits { scan: opt })) {
+        .Ok(a) => { a.close(); "" }
+        .Err(e) => "$e",
+    }
+}
+
+priv fn without_sf() -> scan.ScanOptions {
+    let opt = scan.ScanOptions { workers: 2 }
+    let _ = opt.disable("stored-forms")
+    opt
+}
+
+priv fn has_trace(trace: Vec<str>, needle: str) -> bool { trace.any(|line: str| -> bool { line.contains(needle) }) }
+
+priv fn make_sf_table(name: str, field: tabular.Field) -> TableInfo {
+    TableInfo { path: [name.clone()], table: mock_table([field.clone()]) }
+}
+
+priv fn make_sf_entry(field_id: i32, typ: tabular.Type, lo: i64, hi: i64, rows: u64 = 1000) -> tabular.Entry {
+    make_entry("mem://f0.parquet", 0, [], [int_bounds(field_id, typ, lo, hi)], [], rows)
+}
+
+test "strict allow list accepts exact monotonic ops and refuses rounding or double" {
+    let x = exec.Ex.col(1, .Int)
+    let d = exec.Ex.col(2, .Date)
+    let ts = exec.Ex.col(3, .Timestamp)
+    let dbl = exec.Ex.col(4, .Double)
+    let dec = exec.Ex.col(5, .Decimal { precision: 9, scale: 2 })
+    // Allowed strict forms and compositions:
+    assert strict(x)
+    assert strict(exec.Ex.call1(.Neg, .Int, x.clone()))
+    assert strict(exec.Ex.call2(.Add, .Int, x.clone(), exec.Ex.int(7)))
+    assert strict(exec.Ex.call2(.Sub, .Int, exec.Ex.int(100), x.clone()))
+    assert strict(exec.Ex.call2(.Mul, .Int, x.clone(), exec.Ex.int(-3)))
+    assert strict(exec.Ex.call2(.Add, .Date, constant(.Date, 0), x.clone()))
+    assert strict(exec.Ex.call1(.Cast, .Timestamp, d.clone()))
+    assert strict(exec.Ex.call1(.Call(.Moment(.OfMillis)), .Timestamp, exec.Ex.call2(.Mul, .Int, x.clone(), exec.Ex.int(1000))))
+    assert strict(exec.Ex.call1(.Call(.Moment(.OfNumber)), .Timestamp, x.clone()))
+    assert strict(exec.Ex.call1(.Call(.Moment(.Same)), .Date, x.clone()))
+    assert strict(exec.Ex { op: .Call(.Maths(.Within)), typ: .Int, args: [x.clone(), exec.Ex.int(2)] })
+    // Refused non-strict / rounding / double / decimal / zero-mul / wide forms:
+    assert !strict(exec.Ex.call2(.Mul, .Int, x.clone(), exec.Ex.int(0)))
+    assert !strict(exec.Ex.call2(.IntDiv, .Int, x.clone(), exec.Ex.int(10)))
+    assert !strict(exec.Ex.call1(.Cast, .Date, ts.clone()))
+    assert !strict(exec.Ex.call1(.Call(.TruncMonth), .Date, d.clone()))
+    assert !strict(exec.Ex.call1(.Call(.Year), .Int, d.clone()))
+    assert !strict(exec.Ex.call1(.Call(.Moment(.Start(.Day))), .Timestamp, ts.clone()))
+    assert !strict(dbl)
+    assert !strict(exec.Ex.call2(.Add, .Double, dbl, exec.Ex.call1(.Cast, .Double, exec.Ex.int(1))))
+    assert !strict(dec)
+    assert !strict(exec.Ex { op: .Call(.Maths(.Within)), typ: .Int, args: [x.clone(), exec.Ex.int(4)] })
+    assert !strict(exec.Ex { op: .Call(.Maths(.Within)), typ: .Int, args: [x.clone(), exec.Ex.int(8)] })
+}
+
+test "proof by type succeeds without file stats and proof by stats refuses incomplete metadata" {
+    // USMALLINT (0..65535): DATE '1970-01-01' + day is proven by type alone even with empty TableStats.
+    let f_u16 = tabular.Field { id: 1, name: "day", typ: .Int, required: false, initial: .Null, declared: ["USMALLINT"] }
+    let info_u16: TableInfo = make_sf_table("u16", f_u16)
+    let empty_st = TableStats { rows: 0.0, files: [], partly: true }
+    let expr_day = exec.Ex.call2(.Add, .Date, constant(.Date, 0), exec.Ex.col(0, .Int))
+    let .Some((tlo, thi, tway)) = prove_conversion(info_u16, empty_st, 0, 0, .Int, expr_day) else { assert false; return }
+    assert tlo == 0 && thi == 65535 && tway == 1
+
+    // BIGINT second: epoch_ms(second * 1000) needs file stats.
+    let f_i64 = tabular.Field { id: 1, name: "sec", typ: .Long, required: false, initial: .Null }
+    let info_i64: TableInfo = make_sf_table("i64", f_i64)
+    let expr_ts = exec.Ex.call1(.Call(.Moment(.OfMillis)), .Timestamp, exec.Ex.call2(.Mul, .Int, exec.Ex.col(0, .Int), exec.Ex.int(1000)))
+    // Safe bounds succeed:
+    let good_st = TableStats { rows: 10.0, files: [make_sf_entry(1, .Long, 1372636800, 1375315199)] }
+    let .Some((slo, shi, sway)) = prove_conversion(info_i64, good_st, 0, 0, .Int, expr_ts) else { assert false; return }
+    assert slo == 1372636800 && shi == 1375315199 && sway == 1
+    // Refusals: partly, unread manifests, missing bounds, i64.MIN, overflow, initial default, evolved type.
+    let partly_st = TableStats { partly: true, ..good_st.clone() }
+    assert prove_conversion(info_i64, partly_st, 0, 0, .Int, expr_ts) is .None
+    let unread_st = TableStats { unread: [iceberg.Manifest { url: "mem://m.avro", size: 1, seq: 1, min_seq: 1, spec_id: 0, deletes: false, rows: 10, files: 1, parts: [] }], ..good_st.clone() }
+    assert prove_conversion(info_i64, unread_st, 0, 0, .Int, expr_ts) is .None
+    let nobounds_st = TableStats { rows: 10.0, files: [make_entry("mem://f0.parquet", 0, [], [])] }
+    assert prove_conversion(info_i64, nobounds_st, 0, 0, .Int, expr_ts) is .None
+    let min_st = TableStats { rows: 10.0, files: [make_sf_entry(1, .Long, std.i64.MIN, 100)] }
+    assert prove_conversion(info_i64, min_st, 0, 0, .Int, exec.Ex.call2(.Add, .Int, exec.Ex.col(0, .Int), exec.Ex.int(1))) is .None
+    let ov_st = TableStats { rows: 10.0, files: [make_sf_entry(1, .Long, 0, 10_000_000_000_000_000)] }
+    assert prove_conversion(info_i64, ov_st, 0, 0, .Int, expr_ts) is .None
+    let init_info: TableInfo = make_sf_table("init", tabular.Field { id: 1, name: "sec", typ: .Long, required: false, initial: .Int(0) })
+    assert prove_conversion(init_info, good_st, 0, 0, .Int, expr_ts) is .None
+    let evolved_info = TableInfo { path: ["ev"], table: tabular.Table { past: [tabular.Field { id: 1, name: "sec", typ: .Int, required: false, initial: .Null }], ..mock_table([f_i64.clone()]) } }
+    assert prove_conversion(evolved_info, good_st, 0, 0, .Int, expr_ts) is .None
+    // Non-declared columns (rowid, row group, PLACE) are refused.
+    let rowid_info: TableInfo = make_sf_table("rid", tabular.Field { id: tabular.COUNT_ID, name: "rowid", typ: .Long, required: true, initial: .Null })
+    assert prove_conversion(rowid_info, good_st, 0, 0, .Int, exec.Ex.call2(.Add, .Int, exec.Ex.col(0, .Int), exec.Ex.int(1))) is .None
+    let grp_info: TableInfo = make_sf_table("grp", tabular.Field { id: tabular.GROUP_ID, name: "_row_group", typ: .Long, required: true, initial: .Null })
+    assert prove_conversion(grp_info, good_st, 0, 0, .Int, exec.Ex.call2(.Add, .Int, exec.Ex.col(0, .Int), exec.Ex.int(1))) is .None
+    assert prove_conversion(info_i64, good_st, PLACE, 0, .Int, exec.Ex.call2(.Add, .Int, exec.Ex.col(0, .Int), exec.Ex.int(1))) is .None
+    // Within check on original expression: INTEGER x + 1 overflows at i32.MAX, must refuse when hi == i32.MAX.
+    let f_i32 = tabular.Field { id: 1, name: "x", typ: .Int, required: false, initial: .Null }
+    let info_i32: TableInfo = make_sf_table("i32", f_i32)
+    let within_plus1 = exec.Ex { op: .Call(.Maths(.Within)), typ: .Int, args: [exec.Ex.call2(.Add, .Int, exec.Ex.col(0, .Int), exec.Ex.int(1)), exec.Ex.int(2)] }
+    let bad_i32_st = TableStats { rows: 10.0, files: [make_sf_entry(1, .Int, 0, std.i32.MAX.to_i64())] }
+    assert prove_conversion(info_i32, bad_i32_st, 0, 0, .Int, within_plus1) is .None
+    let ok_i32_st = TableStats { rows: 10.0, files: [make_sf_entry(1, .Int, 0, 1000)] }
+    assert prove_conversion(info_i32, ok_i32_st, 0, 0, .Int, within_plus1) is .Some(_)
+    // Unsubstituted Param, Try, draws(), DATE infinity result, DATE infinity bound, and UHUGEINT are refused.
+    assert prove_conversion(info_i32, ok_i32_st, 0, 0, .Int, exec.Ex.call2(.Add, .Int, exec.Ex.col(0, .Int), exec.Ex { op: .Param, typ: .Int, v: 0 })) is .None
+    assert prove_conversion(info_i32, ok_i32_st, 0, 0, .Int, exec.Ex.call1(.Try, .Int, within_plus1)) is .None
+    let make_dt = exec.Ex.call1(.Call(.Moment(.Same)), .Date, exec.Ex.col(0, .Int))
+    assert prove_conversion(info_i32, bad_i32_st, 0, 0, .Int, make_dt) is .None
+    let f_date = tabular.Field { id: 1, name: "d", typ: .Date, required: false, initial: .Null }
+    let info_date: TableInfo = make_sf_table("dt", f_date)
+    let inf_date_st = TableStats { rows: 10.0, files: [make_sf_entry(1, .Date, 0, exec.FAR_DAY)] }
+    assert prove_conversion(info_date, inf_date_st, 0, 0, .Date, exec.Ex.call1(.Call(.Year), .Int, exec.Ex.col(0, .Date))) is .None
+    let f_uh = tabular.Field { id: 1, name: "uh", typ: .Text, required: false, initial: .Null, declared: ["UHUGEINT"] }
+    let info_uh: TableInfo = make_sf_table("uh", f_uh)
+    assert prove_conversion(info_uh, ok_i32_st, 0, 0, .Int, exec.Ex.call2(.Add, .Int, exec.Ex.col(0, .Int), exec.Ex.int(1))) is .None
+}
+
+test "sort rewrite prunes unused converted column and keeps output column intact" {
+    let f_u16 = tabular.Field { id: 1, name: "day", typ: .Int, required: false, initial: .Null, declared: ["USMALLINT"] }
+    let f_str = tabular.Field { id: 2, name: "s", typ: .Text, required: false, initial: .Null }
+    let info = TableInfo { path: ["t"], table: mock_table([f_u16, f_str]) }
+    let st = TableStats { rows: 10.0, files: [] }
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "day", typ: .Int },
+        ColumnInfo { name: "s", typ: .Text },
+        ColumnInfo { name: "d", typ: .Date },
+    ]
+    let d_expr = exec.Ex.call2(.Add, .Date, constant(.Date, 0), exec.Ex.col(0, .Int))
+    let scan = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+    let proj = Plan.Project { input: scan, items: [(1, exec.Ex.col(1, .Text)), (2, d_expr.clone())] }
+    let sort = Plan.Sort { input: proj, keys: [exec.SortKey { id: 2, descending: false, nulls_first: false }], limit: .Some(1), offset: 0 }
+    // Case 1: converted column #2 is NOT in output ([1]). Must be pruned from Project.
+    let s1 = Statement { plan: sort.clone(), output: [1], names: ["s"], columns: cols.clone(), shared: [], params: [] }
+    let notes1: Vec<str> = []
+    let .Some(out1) = with_stored_forms(s1, [info.clone()], [st.clone()], mut notes1) else { assert false; return }
+    assert out1.columns.len() == 4
+    let .Sort { input: .Project { items: items1, .. }, keys: keys1, .. } = out1.plan else { assert false; return }
+    assert keys1[0].id == 3 && !items1.any(|x: (u64, exec.Ex)| -> bool { x.0 == 2 })
+    // Case 2: converted column #2 IS in output ([1, 2]). Must remain in Project.
+    let s2 = Statement { plan: sort, output: [1, 2], names: ["s", "d"], columns: cols, shared: [], params: [] }
+    let notes2: Vec<str> = []
+    let .Some(out2) = with_stored_forms(s2, [info], [st], mut notes2) else { assert false; return }
+    assert out2.columns.len() == 4
+    let .Sort { input: .Project { items: items2, .. }, keys: keys2, .. } = out2.plan else { assert false; return }
+    assert keys2[0].id == 3 && items2.any(|x: (u64, exec.Ex)| -> bool { x.0 == 2 })
+}
+
+test "filters rewrite each op, both directions, non-strict, and empty equality preimage" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let _ = run_sf(d, "create table t (day USMALLINT, sec BIGINT, ts TIMESTAMP, x INT)")?
+        let _ = run_sf(d, "insert into t values (15887, 1372636800, TIMESTAMP '2013-07-01 01:00:00', 10), (15890, 1372896000, TIMESTAMP '2013-07-04 12:30:00', -5), (15917, 1375228800, TIMESTAMP '2013-07-31 23:59:59', 20), (NULL, NULL, NULL, NULL)")?
+        let v: str = "(select DATE '1970-01-01' + day::INTEGER as d, epoch_ms(sec * 1000) as t, -x as nx, date_trunc('day', ts) as td, * from t) v"
+        let queries: Vec<str> = [
+            "select count(*) from $v where d between DATE '2013-07-01' and DATE '2013-07-31'",
+            "select count(*) from $v where d = DATE '2013-07-04'",
+            "select count(*) from $v where DATE '2013-07-04' = d",
+            "select count(*) from $v where d <> DATE '2013-07-04'",
+            "select count(*) from $v where d < DATE '2013-07-10'",
+            "select count(*) from $v where DATE '2013-07-04' <= d",
+            "select count(*) from $v where d in (DATE '2013-07-01', DATE '2013-07-31', DATE '2099-01-01')",
+            "select count(*) from $v where t = TIMESTAMP '2013-07-01 00:00:00.5'",
+            "select count(*) from $v where t <> TIMESTAMP '2013-07-01 00:00:00.5'",
+            "select count(*) from $v where nx > -15",
+            "select count(*) from $v where nx <= 5",
+            "select count(*) from $v where -10 = nx",
+            "select count(*) from $v where td = TIMESTAMP '2013-07-04 00:00:00'",
+            "select count(*) from $v where td <> TIMESTAMP '2013-07-04 00:00:00'",
+            "select count(*) from $v where td in (TIMESTAMP '2013-07-01 00:00:00', TIMESTAMP '2013-07-31 00:00:00')",
+            "select count(*) from $v where month(ts) = 7",
+        ]
+        for q in queries {
+            let (got, trace) = run_sf(d, q)?
+            let (want, trace_off) = run_sf(d, q, without_sf())?
+            assert got == want
+            assert has_trace(trace, "stored forms:")
+            assert !has_trace(trace_off, "stored forms:")
+        }
+        // Empty equality preimage returns 0 rows.
+        let (zero, _) = run_sf(d, "select count(*) from $v where t = TIMESTAMP '2013-07-01 00:00:00.5'")?
+        assert zero == ["0"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "order by and top-n rewrite strictly monotonic keys and prune unused converted columns" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let _ = run_sf(d, "create table t (day USMALLINT, sec BIGINT, x INT, s VARCHAR)")?
+        let _ = run_sf(d, "insert into t values (15890, 1372896000, 10, 'b'), (15887, 1372636800, -5, 'a'), (15917, 1375228800, 20, 'c'), (NULL, NULL, NULL, 'n')")?
+        let v: str = "(select DATE '1970-01-01' + day::INTEGER as d, epoch_ms(sec * 1000) as t, -x as nx, x // 10 as qx, s from t) v"
+        let queries: Vec<str> = [
+            "select s from $v order by t limit 2",
+            "select s, t from $v order by t desc nulls first limit 3",
+            "select s from $v order by d nulls last limit 2",
+            "select s from $v order by nx asc nulls first",
+            "select s, nx from $v order by nx desc nulls last limit 2",
+            "select s from $v order by d desc nulls first, nx asc nulls last limit 3",
+        ]
+        for q in queries {
+            let (got, trace) = run_sf(d, q)?
+            let (want, _) = run_sf(d, q, without_sf())?
+            assert got == want
+            assert has_trace(trace, "stored forms:")
+        }
+        // Non-strict sort key (integer division) must not fire sort rewrite.
+        let (got_ns, trace_ns) = run_sf(d, "select s from $v order by qx, s limit 2")?
+        let (want_ns, _) = run_sf(d, "select s from $v order by qx, s limit 2", without_sf())?
+        assert got_ns == want_ns
+        assert !has_trace(trace_ns, "stored forms:")
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "refusals preserve errors and block unsafe types, zones, tries, random, and snapshots after insert" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let _ = run_sf(d, "create table t (sec BIGINT, x INT, f DOUBLE, dec DECIMAL(9, 2), h HUGEINT, ub UBIGINT, ts TIMESTAMPTZ, dt DATE)")?
+        let _ = run_sf(d, "insert into t values (1372636800, 10, 1.5, 12.34, 5, 5, TIMESTAMPTZ '2024-03-10 06:00:00+00', DATE '2024-01-15'), (1372896000, 20, 2.5, 23.45, 9, 9, TIMESTAMPTZ '2025-06-10 06:00:00+00', DATE '2025-06-15')")?
+        // Refused expressions must NOT trigger stored-forms:
+        let refused_queries: Vec<str> = [
+            "select count(*) from t where f + 1.0 > 2.0",
+            "select count(*) from t where dec + 1.00 > 15.00",
+            "select count(*) from t where h + 1 > 6",
+            "select count(*) from t where ub + 1 > 6",
+            "select count(*) from t where (ts AT TIME ZONE 'America/New_York')::DATE = DATE '2024-03-10'",
+            "select count(*) from t where try(epoch_ms(sec * 1000)) = TIMESTAMP '2013-07-01 00:00:00'",
+            "select count(*) from t where month(dt) = 6",
+            "select count(*) from t where rowid + 1 > 1",
+            "select count(*) from t where x + floor(random())::INT > 5",
+        ]
+        for q in refused_queries {
+            let (got, trace) = run_sf(d, q)?
+            let (want, _) = run_sf(d, q, without_sf())?
+            assert got == want
+            assert !has_trace(trace, "stored forms:")
+        }
+        // Snapshot safety in ONE session: queries succeed with rewrite, then INSERT overflowing row,
+        // then filtered query stops rewriting and sort/neq queries fail identically to --without stored-forms.
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 } }
+        let q_eq: str = "select count(*) from t where epoch_ms(sec * 1000) = TIMESTAMP '2013-07-01 00:00:00'"
+        let q_neq: str = "select count(*) from t where epoch_ms(sec * 1000) <> TIMESTAMP '2013-07-01 00:00:00'"
+        let q_ord: str = "select x from (select epoch_ms(sec * 1000) as ts2, x from t) v order by ts2 limit 1"
+        for q in [q_eq.clone(), q_neq.clone(), q_ord.clone()] {
+            let a1: Answer = execute(q, [], mut lake, pool, lim)?
+            assert a1.rows() == 1 && has_trace(a1.trace(), "stored forms:")
+            a1.close()
+        }
+        let ins: Answer = execute("insert into t values (10000000000000000, 1, 1.0, 1.00, 1, 1, TIMESTAMPTZ '2024-01-01 00:00:00+00', DATE '2024-01-01')", [], mut lake, pool, lim)?
+        ins.close()
+        let a_eq2: Answer = execute(q_eq, [], mut lake, pool, lim)?
+        assert !has_trace(a_eq2.trace(), "stored forms:")
+        a_eq2.close()
+        for q in [q_neq.clone(), q_ord.clone()] {
+            let err_on: str = match (try execute(q, [], mut lake, pool, lim)) {
+                .Ok(a) => { a.close(); "" }
+                .Err(e) => "$e",
+            }
+            let err_off: str = fail_sf(d, q, without_sf())?
+            assert err_on.len() > 0 && err_on == err_off
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
