@@ -1,0 +1,662 @@
+/// Shared typed primitive widening, validity bitmap copying, and Arrow batch ingestion
+/// directly into scan `Batch` buffers and `parquet.StrTable`s.
+namespace rowsource
+
+/// Interns or appends `bs` into `tbl` according to `tbl.loose`.
+@inline
+pub fn intern_bytes(mut tbl: parquet.StrTable, bs: [u8]) -> u32 {
+    if tbl.loose { tbl.add(bs) } else { tbl.intern(bs) }
+}
+
+/// Linear lookup in `one_of` for string columns with a pushed small `IN` set.
+@inline
+pub fn find_one_of(one_of: [Vec<u8>], bs: [u8]) -> Option<u32> {
+    for i in 0..one_of.len() {
+        if one_of[i].view_of() == bs { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Clears bit `r` of chunk selection bitmap `sel`.
+@inline
+pub fn clear_sel_bit(mut sel: Vec<u64>, r: u64) {
+    sel[r / 64] = sel[r / 64] & (std.u64.MAX ^ (1u64 << (r % 64)))
+}
+
+/// Ensures `valid[c]` has `parquet.BATCH_WORDS` words allocated.
+@inline
+pub fn ensure_valid_words(mut valid: Vec<Vec<u64>>, c: u64) {
+    if valid[c].len() < parquet.BATCH_WORDS {
+        valid[c] = Vec<u64> { items: std.buf.filled<u64>(parquet.BATCH_WORDS, 0) }
+    }
+}
+
+/// Ensures `high[c]` has `parquet.BATCH` words allocated for wide (128-bit) columns.
+@inline
+pub fn ensure_high_words(mut high: Vec<Vec<i64>>, c: u64) {
+    if high[c].len() < parquet.BATCH {
+        high[c] = Vec<i64> { items: std.buf.filled<i64>(parquet.BATCH, 0) }
+    }
+}
+
+/// Copies `chunk` LSB-first validity bits from `bm` starting at `bit_off` into `dst` (64-bit words).
+/// Returns true if any bit in `[0..chunk)` is 0 (i.e. the chunk contains at least one NULL).
+@overflow(wrap)
+pub fn fill_valid_from_bytes(bm: [u8], bit_off: u64, chunk: u64, mut dst: [u64]) -> bool {
+    let words: u64 = (chunk + 63) / 64
+    let full: u64 = chunk / 64
+    let rem: u64 = chunk % 64
+    let any_null: bool = false
+    if bit_off % 8 == 0 {
+        let byte_base: u64 = bit_off / 8
+        for w in 0..full {
+            let v: u64 = std.bytes.load_u64_le(bm, byte_base + w * 8)
+            dst[w] = v
+            if v != std.u64.MAX { any_null = true }
+        }
+        if rem > 0 {
+            let mask: u64 = (1u64 << rem) - 1
+            let b0: u64 = byte_base + full * 8
+            let tail_bytes: u64 = (rem + 7) / 8
+            let v: u64 = 0
+            for k in 0..tail_bytes {
+                v = v | (bm[b0 + k].to_u64() << (k * 8))
+            }
+            v = v & mask
+            dst[full] = v
+            if v != mask { any_null = true }
+        }
+    } else {
+        let shift: u64 = bit_off % 8
+        let byte_base: u64 = bit_off / 8
+        for w in 0..words {
+            let nbits: u64 = if w < full { 64 } else { rem }
+            let b0: u64 = byte_base + w * 8
+            let need: u64 = (shift + nbits + 7) / 8
+            let lo: u64 = 0
+            let hi: u64 = 0
+            for k in 0..need {
+                let b: u64 = bm[b0 + k].to_u64()
+                if k < 8 { lo = lo | (b << (k * 8)) } else { hi = b }
+            }
+            let v: u64 = (lo >> shift) | (hi << (64 - shift))
+            let mask: u64 = if nbits == 64 { std.u64.MAX } else { (1u64 << nbits) - 1 }
+            v = v & mask
+            dst[w] = v
+            if v != mask { any_null = true }
+        }
+    }
+    for w in words..parquet.BATCH_WORDS { dst[w] = 0 }
+    any_null
+}
+
+/// Converts a Date64 millisecond timestamp to days since 1970-01-01, matching `pkg/arrow_c`.
+@inline
+@overflow(wrap)
+pub fn date64_ms_to_days(ms: i64) -> i64 fails { Error } {
+    let rem: i64 = ms % 86_400_000
+    let day: i64 = ms / 86_400_000 - (if rem < 0 { 1 } else { 0 })
+    if day < -2_147_483_648 || day > 2_147_483_647 {
+        fail .InvalidData { what: "Date64 value $ms out of range" }
+    }
+    day
+}
+
+/// Scales a temporal `i64` in `unit` to Iceblood's canonical unit (microseconds for s/ms/us,
+/// nanoseconds for ns), rejecting signed 64-bit overflow.
+@inline
+@overflow(wrap)
+pub fn scale_temporal_i64(v: i64, unit: arrow.TimeUnit) -> i64 fails { Error } {
+    match unit {
+        .Second => {
+            let hi: i64 = std.i64.MAX / 1_000_000
+            let lo: i64 = std.i64.MIN / 1_000_000
+            if v > hi || v < lo { fail .InvalidData { what: "temporal second value $v overflows microseconds" } }
+            v * 1_000_000
+        }
+        .Millisecond => {
+            let hi: i64 = std.i64.MAX / 1_000
+            let lo: i64 = std.i64.MIN / 1_000
+            if v > hi || v < lo { fail .InvalidData { what: "temporal millisecond value $v overflows microseconds" } }
+            v * 1_000
+        }
+        _ => v,
+    }
+}
+
+/// Options for [[fill_prim_bytes]].
+@derive(Copy, Eq)
+pub struct PrimFlags {
+    pub wide: bool = false,
+    pub has_null: bool = false,
+}
+
+/// Shared typed widening/conversion kernel over contiguous little-endian primitive bytes.
+/// Used by BOTH flat physical-width columns AND Arrow primitive arrays, dispatching ONCE
+/// per chunk on `dt` with zero per-row type dispatch.
+@overflow(wrap)
+pub fn fill_prim_bytes(
+    dt: arrow.DataType,
+    raw: [u8],
+    base: u64,
+    chunk: u64,
+    flags: PrimFlags,
+    valid_words: [u64],
+    mut ints: [i64],
+    mut high: [i64],
+) fails { Error } {
+    let wide: bool = flags.wide
+    let has_null: bool = flags.has_null
+    match dt {
+        .Boolean => {
+            for r in 0..chunk {
+                ints[r] = if raw[base + r] != 0 { 1 } else { 0 }
+            }
+        }
+        .Int8 => {
+            for r in 0..chunk {
+                ints[r] = raw[base + r].to_i8().to_i64()
+            }
+        }
+        .Int16 => {
+            let off: u64 = base * 2
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_i16_le(raw, off + r * 2).to_i64()
+            }
+        }
+        .Int32 | .Date32 => {
+            let off: u64 = base * 4
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_i32_le(raw, off + r * 4).to_i64()
+            }
+        }
+        .Int64 | .Float64 | .Time64 { unit: .Microsecond | .Nanosecond } | .Timestamp { unit: .Microsecond | .Nanosecond, .. } => {
+            let off: u64 = base * 8
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_i64_le(raw, off + r * 8)
+            }
+        }
+        .UInt8 => {
+            for r in 0..chunk {
+                ints[r] = raw[base + r].to_i64()
+            }
+        }
+        .UInt16 => {
+            let off: u64 = base * 2
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_u16_le(raw, off + r * 2).to_i64()
+            }
+        }
+        .UInt32 => {
+            let off: u64 = base * 4
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_u32_le(raw, off + r * 4).to_i64()
+            }
+        }
+        .UInt64 => {
+            let off: u64 = base * 8
+            for r in 0..chunk {
+                ints[r] = std.bytes.load_u64_le(raw, off + r * 8).to_i64()
+            }
+            if wide {
+                for r in 0..chunk { high[r] = 0 }
+            }
+        }
+        .Float32 => {
+            let off: u64 = base * 4
+            for r in 0..chunk {
+                let f: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, off + r * 4))
+                ints[r] = f.to_f64().to_bits().to_i64()
+            }
+        }
+        .Date64 => {
+            let off: u64 = base * 8
+            for r in 0..chunk {
+                if has_null && ((valid_words[r / 64] >> (r % 64)) & 1 == 0) {
+                    ints[r] = 0
+                } else {
+                    ints[r] = date64_ms_to_days(std.bytes.load_i64_le(raw, off + r * 8))?
+                }
+            }
+        }
+        .Time32 { unit } => {
+            let off: u64 = base * 4
+            match unit {
+                .Second => {
+                    for r in 0..chunk { ints[r] = std.bytes.load_i32_le(raw, off + r * 4).to_i64() * 1_000_000 }
+                }
+                .Millisecond => {
+                    for r in 0..chunk { ints[r] = std.bytes.load_i32_le(raw, off + r * 4).to_i64() * 1_000 }
+                }
+                _ => {
+                    for r in 0..chunk { ints[r] = std.bytes.load_i32_le(raw, off + r * 4).to_i64() }
+                }
+            }
+        }
+        .Time64 { unit } | .Timestamp { unit, .. } => {
+            let off: u64 = base * 8
+            for r in 0..chunk {
+                if has_null && ((valid_words[r / 64] >> (r % 64)) & 1 == 0) {
+                    ints[r] = 0
+                } else {
+                    ints[r] = scale_temporal_i64(std.bytes.load_i64_le(raw, off + r * 8), unit)?
+                }
+            }
+        }
+        .Decimal128 { .. } => {
+            let off: u64 = base * 16
+            if wide {
+                for r in 0..chunk {
+                    let at: u64 = off + r * 16
+                    ints[r] = std.bytes.load_i64_le(raw, at)
+                    high[r] = std.bytes.load_i64_le(raw, at + 8)
+                }
+            } else {
+                for r in 0..chunk {
+                    ints[r] = std.bytes.load_i64_le(raw, off + r * 16)
+                }
+            }
+        }
+        .IntervalMonthDayNano => {
+            let off: u64 = base * 16
+            for r in 0..chunk {
+                let at: u64 = off + r * 16
+                let months: i64 = std.bytes.load_i32_le(raw, at).to_i64()
+                let days: i64 = std.bytes.load_i32_le(raw, at + 4).to_i64()
+                let nanos: i64 = std.bytes.load_i64_le(raw, at + 8)
+                let micros: i64 = nanos / 1000
+                ints[r] = micros
+                if wide { high[r] = (months << 32) + days + (micros >> 63) }
+            }
+        }
+        other => fail .Unsupported { what: "unsupported primitive type $other" },
+    }
+}
+
+/// Converts slice `[start..start + chunk)` of an `arrow.Array` directly into batch buffers & `tables[c]`.
+@overflow(wrap)
+pub fn fill_arrow_col(
+    c: u64,
+    target: ColTarget,
+    arr: arrow.Array,
+    start: u64,
+    chunk: u64,
+    table_gen: u64,
+    mut sel: Vec<u64>,
+    mut ints: Vec<Vec<i64>>,
+    mut high: Vec<Vec<i64>>,
+    mut ids: Vec<Vec<u32>>,
+    mut has_nulls: Vec<bool>,
+    mut valid: Vec<Vec<u64>>,
+    mut tables: Vec<parquet.StrTable>,
+    mut arrow_dict_map: Vec<u32>,
+    mut arrow_dict_gen: u64,
+    mut nested_buf: Vec<u8>,
+) fails { Error } {
+    has_nulls[c] = false
+    let has_one_of: bool = target.one_of.len() > 0
+    match arr {
+        .Null(_) => {
+            if target.is_str {
+                for r in 0..chunk {
+                    ids[c][r] = parquet.NULL_ID
+                    if has_one_of { clear_sel_bit(mut sel, r) }
+                }
+            } else {
+                ensure_valid_words(mut valid, c)
+                for w in 0..parquet.BATCH_WORDS { valid[c][w] = 0 }
+                for r in 0..chunk { ints[c][r] = 0 }
+                has_nulls[c] = true
+            }
+        }
+        .Boolean(ba) => {
+            if ba.null_count() > 0 {
+                ensure_valid_words(mut valid, c)
+                let nv: arrow.NullView = ba.nulls_view()
+                has_nulls[c] = fill_valid_from_bytes(nv.raw_bytes(), nv.bit_offset() + start, chunk, mut valid[c])
+            }
+            for r in 0..chunk {
+                ints[c][r] = if ba.value(start + r) { 1 } else { 0 }
+            }
+        }
+        .Primitive(pa) => {
+            let has_null: bool = false
+            if pa.null_count() > 0 {
+                ensure_valid_words(mut valid, c)
+                let nv: arrow.NullView = pa.nulls_view()
+                has_null = fill_valid_from_bytes(nv.raw_bytes(), nv.bit_offset() + start, chunk, mut valid[c])
+                has_nulls[c] = has_null
+            }
+            if target.wide { ensure_high_words(mut high, c) }
+            fill_prim_bytes(pa.data_type(), pa.raw_values(), pa.offset() + start, chunk, PrimFlags { wide: target.wide, has_null: has_null }, valid[c], mut ints[c], mut high[c])?
+        }
+        .Binary(ba) => {
+            let has_null: bool = ba.null_count() > 0
+            for r in 0..chunk {
+                let row: u64 = start + r
+                if has_null && !ba.is_valid(row) {
+                    ids[c][r] = parquet.NULL_ID
+                    if has_one_of { clear_sel_bit(mut sel, r) }
+                } else if has_one_of {
+                    match find_one_of(target.one_of, ba.bytes_at(row)) {
+                        .Some(idx) => { ids[c][r] = idx }
+                        .None => {
+                            ids[c][r] = parquet.NULL_ID
+                            clear_sel_bit(mut sel, r)
+                        }
+                    }
+                } else {
+                    ids[c][r] = intern_bytes(mut tables[c], ba.bytes_at(row))
+                }
+            }
+        }
+        .FixedSizeBinary(fb) => {
+            let has_null: bool = fb.null_count() > 0
+            for r in 0..chunk {
+                let row: u64 = start + r
+                if has_null && !fb.is_valid(row) {
+                    ids[c][r] = parquet.NULL_ID
+                    if has_one_of { clear_sel_bit(mut sel, r) }
+                } else if has_one_of {
+                    match find_one_of(target.one_of, fb.bytes_at(row)) {
+                        .Some(idx) => { ids[c][r] = idx }
+                        .None => {
+                            ids[c][r] = parquet.NULL_ID
+                            clear_sel_bit(mut sel, r)
+                        }
+                    }
+                } else {
+                    ids[c][r] = intern_bytes(mut tables[c], fb.bytes_at(row))
+                }
+            }
+        }
+        .Dictionary(da) => {
+            fill_arrow_dict_col(c, target, da, start, chunk, table_gen, mut sel, mut ints, mut high, mut ids, mut has_nulls, mut valid, mut tables, mut arrow_dict_map, mut arrow_dict_gen, mut nested_buf)?
+        }
+        .List(_) | .FixedSizeList(_) | .Struct(_) => {
+            for r in 0..chunk {
+                let row: u64 = start + r
+                nested_buf.clear()
+                encode_arrow_nested_value(arr, row, mut nested_buf)?
+                if nested_buf.len() == 0 || nested_buf[0] == 0 {
+                    ids[c][r] = parquet.NULL_ID
+                } else {
+                    ids[c][r] = intern_bytes(mut tables[c], nested_buf[1..nested_buf.len()])
+                }
+            }
+        }
+    }
+}
+
+priv fn dict_key_at(da: arrow.DictionaryArray, row: u64) -> Option<u64> {
+    let ks: view arrow.PrimitiveArray = da.keys()
+    if ks.null_count() > 0 && !ks.is_valid(row) { return .None }
+    let idx: u64 = match da.key_type() {
+        .Int8 => ks.i8_at(row).to_u64(),
+        .Int16 => ks.i16_at(row).to_u64(),
+        .Int32 => ks.i32_at(row).to_u64(),
+        .Int64 => ks.i64_at(row).to_u64(),
+        .UInt8 => ks.u8_at(row).to_u64(),
+        .UInt16 => ks.u16_at(row).to_u64(),
+        .UInt32 => ks.u32_at(row).to_u64(),
+        .UInt64 => ks.u64_at(row),
+    }
+    .Some(idx)
+}
+
+@overflow(wrap)
+priv fn fill_arrow_dict_col(
+    c: u64,
+    target: ColTarget,
+    da: arrow.DictionaryArray,
+    start: u64,
+    chunk: u64,
+    table_gen: u64,
+    mut sel: Vec<u64>,
+    mut ints: Vec<Vec<i64>>,
+    mut high: Vec<Vec<i64>>,
+    mut ids: Vec<Vec<u32>>,
+    mut has_nulls: Vec<bool>,
+    mut valid: Vec<Vec<u64>>,
+    mut tables: Vec<parquet.StrTable>,
+    mut arrow_dict_map: Vec<u32>,
+    mut arrow_dict_gen: u64,
+    mut nested_buf: Vec<u8>,
+) fails { Error } {
+    let vals: view arrow.Array = da.values()
+    let has_one_of: bool = target.one_of.len() > 0
+    if target.is_str {
+        if arrow_dict_gen != table_gen || arrow_dict_map.len() != vals.len() {
+            arrow_dict_map.clear()
+            match vals {
+                .Binary(ba) => {
+                    let v_nulls: bool = ba.null_count() > 0
+                    for d in 0..ba.len() {
+                        if v_nulls && !ba.is_valid(d) {
+                            arrow_dict_map.push(parquet.NULL_ID)
+                        } else if has_one_of {
+                            arrow_dict_map.push(find_one_of(target.one_of, ba.bytes_at(d)) ?? parquet.NULL_ID)
+                        } else {
+                            arrow_dict_map.push(intern_bytes(mut tables[c], ba.bytes_at(d)))
+                        }
+                    }
+                }
+                .FixedSizeBinary(fb) => {
+                    let v_nulls: bool = fb.null_count() > 0
+                    for d in 0..fb.len() {
+                        if v_nulls && !fb.is_valid(d) {
+                            arrow_dict_map.push(parquet.NULL_ID)
+                        } else if has_one_of {
+                            arrow_dict_map.push(find_one_of(target.one_of, fb.bytes_at(d)) ?? parquet.NULL_ID)
+                        } else {
+                            arrow_dict_map.push(intern_bytes(mut tables[c], fb.bytes_at(d)))
+                        }
+                    }
+                }
+                _ => {
+                    for d in 0..vals.len() {
+                        nested_buf.clear()
+                        encode_arrow_nested_value(vals, d, mut nested_buf)?
+                        if nested_buf.len() == 0 || nested_buf[0] == 0 {
+                            arrow_dict_map.push(parquet.NULL_ID)
+                        } else {
+                            arrow_dict_map.push(intern_bytes(mut tables[c], nested_buf[1..nested_buf.len()]))
+                        }
+                    }
+                }
+            }
+            arrow_dict_gen = table_gen
+        }
+        for r in 0..chunk {
+            if dict_key_at(da, start + r) is .Some(di) {
+                let id: u32 = arrow_dict_map[di]
+                ids[c][r] = id
+                if has_one_of && id == parquet.NULL_ID { clear_sel_bit(mut sel, r) }
+            } else {
+                ids[c][r] = parquet.NULL_ID
+                if has_one_of { clear_sel_bit(mut sel, r) }
+            }
+        }
+        return
+    }
+    ensure_valid_words(mut valid, c)
+    for w in 0..parquet.BATCH_WORDS { valid[c][w] = 0 }
+    if target.wide { ensure_high_words(mut high, c) }
+    let any_null: bool = false
+    for r in 0..chunk {
+        let .Some(di) = dict_key_at(da, start + r) else {
+            ints[c][r] = 0
+            if target.wide { high[c][r] = 0 }
+            any_null = true
+            continue
+        }
+        match vals {
+            .Boolean(ba) => {
+                if ba.null_count() > 0 && !ba.is_valid(di) {
+                    ints[c][r] = 0
+                    any_null = true
+                } else {
+                    ints[c][r] = if ba.value(di) { 1 } else { 0 }
+                    valid[c][r / 64] = valid[c][r / 64] | (1u64 << (r % 64))
+                }
+            }
+            .Primitive(pa) => {
+                if pa.null_count() > 0 && !pa.is_valid(di) {
+                    ints[c][r] = 0
+                    if target.wide { high[c][r] = 0 }
+                    any_null = true
+                } else {
+                    let (lo, hi) = arrow_prim_at(pa, di)?
+                    ints[c][r] = lo
+                    if target.wide { high[c][r] = hi }
+                    valid[c][r / 64] = valid[c][r / 64] | (1u64 << (r % 64))
+                }
+            }
+            _ => {
+                ints[c][r] = 0
+                any_null = true
+            }
+        }
+    }
+    has_nulls[c] = any_null
+}
+
+@overflow(wrap)
+priv fn arrow_prim_at(pa: arrow.PrimitiveArray, row: u64) -> (i64, i64) fails { Error } {
+    match pa.data_type() {
+        .Int8 => { let v: i64 = pa.i8_at(row).to_i64(); (v, v >> 63) }
+        .Int16 => { let v: i64 = pa.i16_at(row).to_i64(); (v, v >> 63) }
+        .Int32 => { let v: i64 = pa.i32_at(row).to_i64(); (v, v >> 63) }
+        .Int64 => { let v: i64 = pa.i64_at(row); (v, v >> 63) }
+        .UInt8 => (pa.u8_at(row).to_i64(), 0),
+        .UInt16 => (pa.u16_at(row).to_i64(), 0),
+        .UInt32 => (pa.u32_at(row).to_i64(), 0),
+        .UInt64 => (pa.u64_at(row).to_i64(), 0),
+        .Float32 => (pa.f32_at(row).to_f64().to_bits().to_i64(), 0),
+        .Float64 => (pa.f64_at(row).to_bits().to_i64(), 0),
+        .Date32 => { let v: i64 = pa.i32_at(row).to_i64(); (v, v >> 63) }
+        .Date64 => {
+            let d: i64 = date64_ms_to_days(pa.i64_at(row))?
+            (d, d >> 63)
+        }
+        .Time32 { unit } => {
+            let v: i64 = pa.i32_at(row).to_i64()
+            let us: i64 = match unit { .Second => v * 1_000_000, .Millisecond => v * 1000, _ => v }
+            (us, us >> 63)
+        }
+        .Time64 { unit } => {
+            let out: i64 = scale_temporal_i64(pa.i64_at(row), unit)?
+            (out, out >> 63)
+        }
+        .Timestamp { unit, .. } => {
+            let out: i64 = scale_temporal_i64(pa.i64_at(row), unit)?
+            (out, out >> 63)
+        }
+        .Decimal128 { .. } => {
+            let (lo, hi) = pa.decimal128_at(row)
+            (lo.to_i64(), hi)
+        }
+        .IntervalMonthDayNano => {
+            let raw: [u8] = pa.raw_values()
+            let at: u64 = (pa.offset() + row) * 16
+            let months: i64 = std.bytes.load_i32_le(raw, at).to_i64()
+            let days: i64 = std.bytes.load_i32_le(raw, at + 4).to_i64()
+            let nanos: i64 = std.bytes.load_i64_le(raw, at + 8)
+            let micros: i64 = nanos / 1000
+            let hi: i64 = (months << 32) + days + (micros >> 63)
+            (micros, hi)
+        }
+        other => fail .Unsupported { what: "unsupported Arrow primitive type $other" },
+    }
+}
+
+priv fn push_word_le(mut out: Vec<u8>, v: i64) {
+    let b: u64 = v.to_u64()
+    for i in 0..8 { out.push(((b >> (i * 8).to_u32()) & 255).to_u8()) }
+}
+
+priv fn push_len_bytes(mut out: Vec<u8>, s: [u8]) {
+    let n: u64 = s.len()
+    for i in 0..4 { out.push(((n >> (i * 8).to_u32()) & 255).to_u8()) }
+    out.push_bytes(s)
+}
+
+@overflow(wrap)
+priv fn encode_arrow_nested_value(arr: arrow.Array, row: u64, mut out: Vec<u8>) fails { Error } {
+    match arr {
+        .Null(_) => out.push(0),
+        .Boolean(ba) => {
+            if ba.null_count() > 0 && !ba.is_valid(row) { out.push(0); return }
+            out.push(1)
+            push_word_le(mut out, if ba.value(row) { 1 } else { 0 })
+        }
+        .Primitive(pa) => {
+            if pa.null_count() > 0 && !pa.is_valid(row) { out.push(0); return }
+            out.push(1)
+            let (lo, hi) = arrow_prim_at(pa, row)?
+            push_word_le(mut out, lo)
+            let is_wide: bool = match pa.data_type() {
+                .UInt64 => true,
+                .Decimal128 { precision, .. } => precision > 18,
+                .IntervalMonthDayNano => true,
+                _ => false,
+            }
+            if is_wide { push_word_le_hi(mut out, hi) }
+        }
+        .Binary(ba) => {
+            if ba.null_count() > 0 && !ba.is_valid(row) { out.push(0); return }
+            out.push(1)
+            push_len_bytes(mut out, ba.bytes_at(row))
+        }
+        .FixedSizeBinary(fb) => {
+            if fb.null_count() > 0 && !fb.is_valid(row) { out.push(0); return }
+            out.push(1)
+            push_len_bytes(mut out, fb.bytes_at(row))
+        }
+        .Dictionary(da) => {
+            let .Some(di) = dict_key_at(da, row) else { out.push(0); return }
+            encode_arrow_nested_value(da.values(), di, mut out)?
+        }
+        .List(la) => {
+            if la.null_count() > 0 && !la.is_valid(row) { out.push(0); return }
+            out.push(1)
+            let (lo, hi) = la.value_range(row)
+            let count: u32 = (hi - lo).to_u32()
+            for k in 0..4u32 { out.push(((count >> (k * 8)) & 255).to_u8()) }
+            let vals: view arrow.Array = la.values()
+            if la.item_field().data_type is .Struct { fields } && fields.len() == 2 && vals is .Struct(sa) && la.item_field().name == "entries" {
+                for idx in lo..hi {
+                    encode_arrow_nested_value(sa.column(0), idx, mut out)?
+                    encode_arrow_nested_value(sa.column(1), idx, mut out)?
+                }
+            } else {
+                for idx in lo..hi {
+                    encode_arrow_nested_value(vals, idx, mut out)?
+                }
+            }
+        }
+        .FixedSizeList(fl) => {
+            if fl.null_count() > 0 && !fl.is_valid(row) { out.push(0); return }
+            out.push(1)
+            let n: u64 = fl.list_size()
+            let count: u32 = n.to_u32()
+            for k in 0..4u32 { out.push(((count >> (k * 8)) & 255).to_u8()) }
+            let base: u64 = (fl.offset() + row) * n
+            let vals: view arrow.Array = fl.values()
+            for k in 0..n {
+                encode_arrow_nested_value(vals, base + k, mut out)?
+            }
+        }
+        .Struct(sa) => {
+            if sa.null_count() > 0 && !sa.is_valid(row) { out.push(0); return }
+            out.push(1)
+            for f in 0..sa.num_fields() {
+                encode_arrow_nested_value(sa.column(f), row, mut out)?
+            }
+        }
+    }
+}
+
+priv fn push_word_le_hi(mut out: Vec<u8>, v: i64) {
+    push_word_le(mut out, v)
+}

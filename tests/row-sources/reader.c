@@ -24,7 +24,7 @@ _Static_assert(sizeof(ib_rs_filter_spec) == 32, "ib_rs_filter_spec size");
 _Static_assert(sizeof(ib_rs_scan_request) == 80, "ib_rs_scan_request size");
 _Static_assert(sizeof(ib_rs_scan_reply) == 24, "ib_rs_scan_reply size");
 _Static_assert(sizeof(ib_rs_batch) == 64, "ib_rs_batch size");
-_Static_assert(sizeof(ib_rs_batch_col) == 248, "ib_rs_batch_col size");
+_Static_assert(sizeof(ib_rs_batch_col) == 272, "ib_rs_batch_col size");
 
 /* ---- RSF1 type tags ---- */
 enum {
@@ -66,7 +66,8 @@ enum {
     MODE_AUTO = 0,
     MODE_ARROW = 1,
     MODE_FLAT = 2,
-    MODE_MIXED = 3
+    MODE_MIXED = 3,
+    MODE_VIEWS = 4
 };
 
 enum {
@@ -93,7 +94,11 @@ enum {
     BAD_ERR_STEP_SCAN = 14,
     BAD_ERR_NEXT_READ = 15,
     BAD_LIMIT = 16,
-    BAD_FLAT_DISALLOWED = 17
+    BAD_FLAT_DISALLOWED = 17,
+    BAD_VIEW_INDEX = 18,
+    BAD_VIEW_OFFSET = 19,
+    BAD_VIEW_NEG_LEN = 20,
+    BAD_UNKNOWN_DICT_REF = 21
 };
 
 /* ---- Global lifecycle and release counters ---- */
@@ -271,6 +276,7 @@ typedef struct {
     uint32_t n_sel;
     uint32_t pos;
     int all_rows;
+    uint64_t *last_dict_id; /* per projected column on this worker */
 } rsf_worker_cur;
 
 typedef struct {
@@ -1259,8 +1265,92 @@ static int tag_supports_flat(uint8_t tag) {
     return tag == T_UTF8 || tag == T_BINARY || tag == T_DICT_UTF8;
 }
 
+static int build_string_view_col(const rsf_col_view *cv, uint32_t n_rows,
+                                 const uint32_t *sel, uint32_t start_row, uint32_t n_sel, int all_rows,
+                                 int bad, rsf_batch_owner *bo, ib_rs_batch_col *out_col) {
+    out_col->kind = IB_RS_COL_STRING_VIEW;
+    int contig_zc = all_rows && (!cv->valid || (start_row % 8u == 0));
+    if (contig_zc) {
+        out_col->valid = cv->valid ? cv->valid + (start_row / 8u) : NULL;
+        out_col->valid_len = cv->valid ? (n_sel + 7u) / 8u : 0;
+    } else {
+        uint8_t *bm = NULL;
+        (void)count_nulls_sel(cv->valid, sel, n_sel, &bm);
+        rsf_batch_add_extra(bo, bm);
+        out_col->valid = bm;
+        out_col->valid_len = bm ? (n_sel + 7u) / 8u : 0;
+    }
+    const uint8_t *src_bytes = cv->body + (size_t)(n_rows + 1u) * 4u;
+    uint32_t total_src_bytes = rd_u32(cv->body + (size_t)n_rows * 4u);
+    uint8_t *views = (uint8_t *)calloc(n_sel ? (size_t)n_sel : 1u, 16u);
+    rsf_batch_add_extra(bo, views);
+
+    /* Point out-of-line views straight into rg_buf's string bytes buffer (zero-copy!). */
+    const void **buf_ptrs = (const void **)malloc(sizeof(void *));
+    uint64_t *buf_lens = (uint64_t *)malloc(sizeof(uint64_t));
+    buf_ptrs[0] = src_bytes;
+    buf_lens[0] = total_src_bytes;
+    rsf_batch_add_extra(bo, (void *)buf_ptrs);
+    rsf_batch_add_extra(bo, buf_lens);
+
+    for (uint32_t i = 0; i < n_sel; i++) {
+        uint32_t r = all_rows ? (start_row + i) : sel[i];
+        if (!bit_get(cv->valid, r)) continue;
+        uint32_t lo = rd_u32(cv->body + (size_t)r * 4u);
+        uint32_t hi = rd_u32(cv->body + (size_t)(r + 1u) * 4u);
+        int32_t slen = (int32_t)(hi - lo);
+        uint8_t *v = views + (size_t)i * 16u;
+        memcpy(v, &slen, 4);
+        if (slen <= 12) {
+            if (slen > 0) memcpy(v + 4, src_bytes + lo, (size_t)slen);
+        } else {
+            memcpy(v + 4, src_bytes + lo, 4);
+            int32_t bidx = 0;
+            int32_t boff = (int32_t)lo;
+            memcpy(v + 8, &bidx, 4);
+            memcpy(v + 12, &boff, 4);
+        }
+    }
+    if (n_sel > 0 && (bad == BAD_VIEW_INDEX || bad == BAD_VIEW_OFFSET || bad == BAD_VIEW_NEG_LEN)) {
+        /* Force row 0 valid and inject the requested malformed view. */
+        if (out_col->valid) {
+            uint8_t *bm = (uint8_t *)malloc((n_sel + 7u) / 8u);
+            memcpy(bm, out_col->valid, (n_sel + 7u) / 8u);
+            bit_set(bm, 0);
+            rsf_batch_add_extra(bo, bm);
+            out_col->valid = bm;
+        }
+        uint8_t *v = views;
+        if (bad == BAD_VIEW_NEG_LEN) {
+            int32_t neg = -3;
+            memcpy(v, &neg, 4);
+        } else if (bad == BAD_VIEW_INDEX) {
+            int32_t slen = 20;
+            int32_t bidx = 5;
+            int32_t boff = 0;
+            memcpy(v, &slen, 4);
+            memcpy(v + 8, &bidx, 4);
+            memcpy(v + 12, &boff, 4);
+        } else if (bad == BAD_VIEW_OFFSET) {
+            int32_t slen = 20;
+            int32_t bidx = 0;
+            int32_t boff = (int32_t)(total_src_bytes + 100u);
+            memcpy(v, &slen, 4);
+            memcpy(v + 8, &bidx, 4);
+            memcpy(v + 12, &boff, 4);
+        }
+    }
+    out_col->values = views;
+    out_col->values_len = n_sel;
+    out_col->data_buffers = buf_ptrs;
+    out_col->data_buffer_lens = buf_lens;
+    out_col->n_data_buffers = 1;
+    return 1;
+}
+
 static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_t n_rows,
-                          const uint32_t *sel, uint32_t start_row, uint32_t n_sel, int all_rows, uint64_t dict_id,
+                          const uint32_t *sel, uint32_t start_row, uint32_t n_sel, int all_rows,
+                          uint64_t dict_id, int reuse_dict, int use_views,
                           int bad, rsf_batch_owner *bo, ib_rs_batch_col *out_col) {
     int contig_zc = all_rows && (!cv->valid || (start_row % 8u == 0));
     uint32_t pkind = 0;
@@ -1312,6 +1402,9 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
         return 1;
     }
     if (cd->tag == T_UTF8 || cd->tag == T_BINARY) {
+        if (use_views || bad == BAD_VIEW_INDEX || bad == BAD_VIEW_OFFSET || bad == BAD_VIEW_NEG_LEN) {
+            return build_string_view_col(cv, n_rows, sel, start_row, n_sel, all_rows, bad, bo, out_col);
+        }
         out_col->kind = IB_RS_COL_STRING;
         if (all_rows && start_row == 0 && n_sel == n_rows && bad != BAD_OFFSETS_FLAT) {
             const uint32_t *offs = (const uint32_t *)cv->body;
@@ -1367,13 +1460,25 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
         const uint8_t *dbytes = doff_p + (size_t)(dlen + 1u) * 4u;
         const uint8_t *codes_p = dbytes + dbytes_len;
 
+        if (bad == BAD_UNKNOWN_DICT_REF) {
+            /* Intentionally reference an unknown dict_id with offsets == NULL. */
+            reuse_dict = 1;
+            dict_id = 0xdeadbeefULL;
+        }
         if (contig_zc && bad != BAD_DICT_CODE_FLAT) {
             out_col->valid = cv->valid ? cv->valid + (start_row / 8u) : NULL;
             out_col->valid_len = cv->valid ? (n_sel + 7u) / 8u : 0;
-            out_col->offsets = (const uint32_t *)doff_p;
-            out_col->offsets_len = (uint64_t)dlen + 1u;
-            out_col->bytes = dbytes;
-            out_col->bytes_len = dbytes_len;
+            if (reuse_dict) {
+                out_col->offsets = NULL;
+                out_col->offsets_len = 0;
+                out_col->bytes = NULL;
+                out_col->bytes_len = 0;
+            } else {
+                out_col->offsets = (const uint32_t *)doff_p;
+                out_col->offsets_len = (uint64_t)dlen + 1u;
+                out_col->bytes = dbytes;
+                out_col->bytes_len = dbytes_len;
+            }
             out_col->codes = (const uint32_t *)(codes_p + (size_t)start_row * 4u);
             out_col->codes_len = n_sel;
             out_col->dict_id = dict_id;
@@ -1393,10 +1498,17 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
         }
         out_col->valid = bm;
         out_col->valid_len = bm ? (n_sel + 7u) / 8u : 0;
-        out_col->offsets = (const uint32_t *)doff_p;
-        out_col->offsets_len = (uint64_t)dlen + 1u;
-        out_col->bytes = dbytes;
-        out_col->bytes_len = dbytes_len;
+        if (reuse_dict) {
+            out_col->offsets = NULL;
+            out_col->offsets_len = 0;
+            out_col->bytes = NULL;
+            out_col->bytes_len = 0;
+        } else {
+            out_col->offsets = (const uint32_t *)doff_p;
+            out_col->offsets_len = (uint64_t)dlen + 1u;
+            out_col->bytes = dbytes;
+            out_col->bytes_len = dbytes_len;
+        }
         out_col->codes = codes;
         out_col->codes_len = n_sel;
         out_col->dict_id = dict_id;
@@ -1498,6 +1610,7 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
             if (opt_eq(options[i].value, "arrow")) mode = MODE_ARROW;
             else if (opt_eq(options[i].value, "flat")) mode = MODE_FLAT;
             else if (opt_eq(options[i].value, "mixed")) mode = MODE_MIXED;
+            else if (opt_eq(options[i].value, "views")) mode = MODE_VIEWS;
             else { set_err(error, "rsf: unknown mode"); return 0; }
         } else if (opt_eq(options[i].key, "filter_mode")) {
             if (opt_eq(options[i].value, "exact")) fmode = FMODE_EXACT;
@@ -1522,6 +1635,10 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
             else if (opt_eq(options[i].value, "err_next_read")) bad = BAD_ERR_NEXT_READ;
             else if (opt_eq(options[i].value, "bad_limit")) bad = BAD_LIMIT;
             else if (opt_eq(options[i].value, "flat_disallowed")) bad = BAD_FLAT_DISALLOWED;
+            else if (opt_eq(options[i].value, "bad_view_index")) bad = BAD_VIEW_INDEX;
+            else if (opt_eq(options[i].value, "bad_view_offset")) bad = BAD_VIEW_OFFSET;
+            else if (opt_eq(options[i].value, "bad_view_neg_len")) bad = BAD_VIEW_NEG_LEN;
+            else if (opt_eq(options[i].value, "unknown_dict_ref")) bad = BAD_UNKNOWN_DICT_REF;
             else { set_err(error, "rsf: unknown bad switch"); return 0; }
         } else if (opt_eq(options[i].key, "batch_rows")) {
             char *tmp = dup_str(options[i].value.data, (size_t)options[i].value.size);
@@ -1760,6 +1877,11 @@ static int32_t cb_scan(void *table_job, const ib_rs_scan_request *req,
     s->slots = (rsf_rg_slot *)calloc(parent->num_groups ? (size_t)parent->num_groups : 1u, sizeof(rsf_rg_slot));
     s->id_to_group = (uint64_t *)calloc(parent->num_groups + 2u, sizeof(uint64_t));
     s->wcur = (rsf_worker_cur *)calloc(s->max_workers ? (size_t)s->max_workers : 1u, sizeof(rsf_worker_cur));
+    for (uint32_t w = 0; w < (s->max_workers ? s->max_workers : 1u); w++) {
+        if (s->n_proj > 0) {
+            s->wcur[w].last_dict_id = (uint64_t *)calloc((size_t)s->n_proj, sizeof(uint64_t));
+        }
+    }
     for (uint64_t g = 0; g < parent->num_groups; g++) {
         if (parent->fmode != FMODE_REFUSE && !rg_may_match_filters(&parent->groups[g], parent, s->n_filters, s->filters)) {
             s->slots[g].state = RG_DONE; /* pruned whole row group */
@@ -1981,10 +2103,19 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
 
     uint64_t bnum = atomic_fetch_add(&s->batches_out, 1);
     int want_flat = 0;
-    if (parent->bad == BAD_FLAT_DISALLOWED) want_flat = 1;
-    else if (allow_flat) {
+    int want_views = 0;
+    if (parent->bad == BAD_FLAT_DISALLOWED || parent->bad == BAD_VIEW_INDEX ||
+        parent->bad == BAD_VIEW_OFFSET || parent->bad == BAD_VIEW_NEG_LEN ||
+        parent->bad == BAD_UNKNOWN_DICT_REF) {
+        want_flat = 1;
+    } else if (allow_flat) {
         if (parent->mode == MODE_FLAT || parent->mode == MODE_AUTO) want_flat = 1;
-        else if (parent->mode == MODE_MIXED) want_flat = (bnum % 2 == 1);
+        else if (parent->mode == MODE_VIEWS) { want_flat = 1; want_views = 1; }
+        else if (parent->mode == MODE_MIXED) {
+            uint64_t rem = bnum % 3u;
+            want_flat = (rem != 0);
+            want_views = (rem == 2);
+        }
     }
 
     if (!IB_HAS(batch, ib_rs_batch, owner) || !IB_ELEM_HAS(batch->col_size, ib_rs_batch_col, arrow)) {
@@ -2020,14 +2151,26 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
         if (want_flat && tag_supports_flat(cd->tag) &&
             col_bad != BAD_WRONG_COUNT && col_bad != BAD_WRONG_NULL_COUNT &&
             col_bad != BAD_OFFSETS_ARROW && col_bad != BAD_DICT_CODE_ARROW && col_bad != BAD_NO_BUFFERS) {
-            uint64_t dict_id = 0; /* per-group dict unless shared; unique per group */
-            if (cd->tag == T_DICT_UTF8) dict_id = (claimed_g + 1u) * 1000u + col_idx + 1u;
-            if (!sel && (cd->tag == T_UTF8 || cd->tag == T_BINARY) && (slice_start != 0 || n_sel != n_rows)) {
+            uint64_t dict_id = 0;
+            int reuse_dict = 0;
+            if (cd->tag == T_DICT_UTF8) {
+                dict_id = (claimed_g + 1u) * 1000u + col_idx + 1u;
+                if (wc->last_dict_id && wc->last_dict_id[i] == dict_id) {
+                    reuse_dict = 1;
+                } else if (wc->last_dict_id) {
+                    wc->last_dict_id[i] = dict_id;
+                }
+            }
+            int col_views = want_views;
+            if (parent->mode == MODE_MIXED && (cd->tag == T_UTF8 || cd->tag == T_BINARY)) {
+                col_views = ((bnum + i) % 2u == 1u);
+            }
+            if (!sel && !col_views && (cd->tag == T_UTF8 || cd->tag == T_BINARY) && (slice_start != 0 || n_sel != n_rows)) {
                 temp_sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
                 for (uint32_t k = 0; k < n_sel; k++) temp_sel[k] = slice_start + k;
                 sel = temp_sel;
             }
-            if (!build_flat_col(cd, &cv, n_rows, sel, slice_start, n_sel, all_rows, dict_id, col_bad, bo, dst_col)) {
+            if (!build_flat_col(cd, &cv, n_rows, sel, slice_start, n_sel, all_rows, dict_id, reuse_dict, col_views, col_bad, bo, dst_col)) {
                 free(temp_sel);
                 set_err(error, "rsf: failed to build flat column");
                 return IB_RS_STEP_ERROR;
@@ -2239,6 +2382,7 @@ static void cb_close(void *job) {
             for (uint32_t w = 0; w < nw; w++) {
                 free(s->wcur[w].rg_buf);
                 free(s->wcur[w].sel);
+                free(s->wcur[w].last_dict_id);
             }
             free(s->wcur);
         }

@@ -250,6 +250,7 @@ struct ArrowArray {
 #define IB_RS_COL_UINT32      12 /* values: uint32_t[n_rows] */
 #define IB_RS_COL_UINT64      13 /* values: uint64_t[n_rows] */
 #define IB_RS_COL_FLOAT32     14 /* values: float[n_rows] */
+#define IB_RS_COL_STRING_VIEW 15 /* values: 16-byte Arrow string views + data_buffers */
 
 /* Struct versioning:
    The host allocates ib_rs_host, ib_rs_estimate, ib_rs_read_req,
@@ -354,9 +355,14 @@ typedef struct {
     uint64_t values_len;
     /* IB_RS_COL_STRING: offsets has offsets_len (>= n_rows + 1) monotonic uint32_t
        offsets with offsets[n_rows] <= bytes_len.
-       IB_RS_COL_DICT_STRING: codes has codes_len (>= n_rows) uint32_t indices < dict_len,
-       offsets has offsets_len (dict_len + 1) monotonic uint32_t dictionary offsets with
-       offsets[dict_len] <= bytes_len, and dict_id is a nonzero cache key (0 = uncached). */
+       IB_RS_COL_DICT_STRING: codes has codes_len (>= n_rows) uint32_t indices < dict_len.
+       When offsets != NULL, offsets has offsets_len (dict_len + 1) monotonic uint32_t
+       dictionary offsets with offsets[dict_len] <= bytes_len; if dict_id != 0 the host
+       caches this dictionary on the calling worker for this column.
+       When offsets == NULL and dict_id != 0, the host reuses the dictionary that THIS
+       SAME WORKER most recently sent for THIS COLUMN under the same dict_id (never
+       across workers); referencing any other dict_id or omitting offsets with dict_id == 0
+       fails the query. Codes are bounds-checked in every batch. */
     const uint32_t *offsets;
     uint64_t offsets_len;
     const uint8_t *bytes;
@@ -364,6 +370,15 @@ typedef struct {
     const uint32_t *codes;
     uint64_t codes_len;
     uint64_t dict_id;
+    /* IB_RS_COL_STRING_VIEW: values points to values_len (>= n_rows) 16-byte Arrow string
+       views ({ int32_t length; uint8_t prefix[4]; int32_t buffer_index; int32_t offset; }).
+       Views with length <= 12 store bytes inline at bytes [4..4 + length). Views with
+       length > 12 reference data_buffers[buffer_index][offset..offset + length) with
+       0 <= buffer_index < n_data_buffers, offset >= 0, and
+       (uint64_t)offset + (uint64_t)length <= data_buffer_lens[buffer_index]. */
+    const void *const *data_buffers;
+    const uint64_t *data_buffer_lens;
+    uint64_t n_data_buffers;
     /* IB_RS_COL_ARROW: optional per-batch ArrowSchema (leave schema.format == NULL to
        use the column's describe() schema; set it e.g. to send a DictionaryArray for a
        Utf8 column). If schema.release != NULL, the host calls it once, even on error.
