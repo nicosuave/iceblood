@@ -307,8 +307,8 @@ Described with their indexes on the page about [full-text search](../search.md#f
 
 | Function | Returns | Description |
 |---|---|---|
-| `bm25(column, query)` | DOUBLE | BM25 score of the row |
-| `bm25f(columns, query [, weights])` | DOUBLE | BM25F score over several columns |
+| `bm25(column, query [, stemmer])` | DOUBLE | BM25 score of the row |
+| `bm25f(columns, query [, weights] [, stemmer])` | DOUBLE | BM25F score over several columns |
 
 ```sql
 CREATE TABLE notes (id INTEGER, title VARCHAR, body VARCHAR);

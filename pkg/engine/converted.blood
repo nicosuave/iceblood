@@ -1,0 +1,381 @@
+/// Comparisons and top-N keys of a conversion of a stored integer, as ones of the stored column: with `DATE '1970-01-01' + day::INTEGER AS d`,
+/// `d = '2013-07-04'` becomes `day = 15890`, and `ORDER BY d LIMIT 1` becomes `ORDER BY day LIMIT 1`. The scan then counts by metadata, skips by
+/// dictionaries and runs the filter on encoded values, and a top-N skips row groups past its bar and reads the other columns last.
+/// [[span_of]] only skips by such a filter, which still runs on every row that is left. This one replaces it.
+///
+/// That needs a proof that the conversion fails for no stored value: `epoch_ms(second * 1000)` overflows for some BIGINTs, and a query that
+/// fails has to go on failing. It is computed for the least and the greatest value that the files' metadata, or else the stored type, allow.
+/// Every step of [[climb]] is monotonic and fails only past a limit, so if both ends can be computed, all values between can. Where
+/// a bound is missing and the type doesn't do, the query stays as it was.
+///
+/// Constants between two images, as half a second is for whole ones, and those past all of them come out right as the last value for which
+/// the comparison holds is searched for, with the code that folds constants. What nothing passes is `x <= k` with `k` below all
+/// values, not `false`, so that it is still null for nulls under a `NOT`.
+namespace engine
+
+/// Up to here a double has every whole number.
+priv const EXACT_REAL: i64 = 9_007_199_254_740_992
+
+/// `s` with such comparisons and keys rewritten, or nothing if it has none.
+priv fn with_stored_columns(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStats>) -> Option<Statement> {
+    let t = StoringColumns { tables: tables, stats: stats }
+    let plan: Option<Plan> = t.node(s.plan)
+    let shared: Vec<Option<Plan>> = [t.node(p) for p in s.shared]
+    let params: Vec<Option<Plan>> = [t.node(q.plan) for q in s.params]
+    if plan is .None && !shared.any(|x: Option<Plan>| -> bool { x is .Some(_) }) && !params.any(|x: Option<Plan>| -> bool { x is .Some(_) }) { return .None }
+    let out: Statement = s.clone()
+    if plan is .Some(q) { out.plan = move q }
+    for i in 0..out.shared.len() { if std.mem.replace<Option<Plan>>(mut shared[i], .None) is .Some(q) { out.shared[i] = move q } }
+    for i in 0..out.params.len() { if std.mem.replace<Option<Plan>>(mut params[i], .None) is .Some(q) { out.params[i].plan = move q } }
+    .Some(move out)
+}
+
+@derive(Copy)
+priv struct StoringColumns {
+    priv tables: view Vec<TableInfo>,
+    priv stats: view Vec<TableStats>,
+}
+
+impl PlanTransform for StoringColumns {
+    fn node(mut t: Self, p: Plan) -> Option<Plan> {
+        let child: Option<Plan> = transform_inputs(p, mut t)
+        match move child {
+            .Some(q) => {
+                let next: Option<Plan> = storing_node(q, t.tables, t.stats)
+                if next is .Some(_) { next } else { .Some(move q) }
+            }
+            .None => storing_node(p, t.tables, t.stats),
+        }
+    }
+}
+
+priv fn storing_node(p: Plan, tables: Vec<TableInfo>, stats: Vec<TableStats>) -> Option<Plan> {
+    match p {
+        .Scan { table, ids, fields, filter, extra } => {
+            if !filter.any(|e: exec.Ex| -> bool { asks_converted(e) }) { return .None }
+            let all: Vec<(u64, u64)> = [(ids[i], fields[i]) for i in 0..ids.len()]
+            all.append_copy(extra)
+            let some: bool = false
+            let new: Vec<exec.Ex> = []
+            for e in filter {
+                let used: Vec<Converted> = []
+                if on_stored(e, all, tables[table], stats[table], mut used) is .Some(x) && within_wanted(x, used) is .Some(y) {
+                    y.conjuncts(mut new)
+                    some = true
+                } else { new.push(e.clone()) }
+            }
+            if some { .Some(Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move new, extra: extra.clone() }) } else { .None }
+        }
+        // Without a limit the order of the stored column saves nothing that [[sort_elim]] doesn't find.
+        .Sort { input, keys, limit: .Some(n), offset } if n > 0 && keys.len() > 0 => sorted_by_stored(input, keys, n, offset, tables, stats),
+        _ => .None,
+    }
+}
+
+// ---- Filters ----
+
+/// Whether `e` has a comparison of something computed that [[on_stored]] may rewrite, by its shape alone.
+priv fn asks_converted(e: exec.Ex) -> bool {
+    match e.op {
+        .And | .Or | .Not => e.args.any(|a: exec.Ex| -> bool { asks_converted(a) }),
+        .Eq | .NotEq | .Less | .LessEq | .Same => e.args[0].op == .Const && is_step(e.args[1]) || e.args[1].op == .Const && is_step(e.args[0]),
+        .In | .IsNull => is_step(e.args[0]),
+        _ => false,
+    }
+}
+
+/// Whether [[climb]] knows the outermost step of `e`.
+priv fn is_step(e: exec.Ex) -> bool { e.op is .Add | .Sub | .Mul | .Neg | .Div | .IntDiv | .Cast | .Call(.Maths(.Within)) | .Call(.Moment(.OfMillis | .OfSeconds | .OfNumber | .Same)) }
+
+/// `e`, which [[on_stored]] made with the conversions `used`, for a scan that may be given other files than it wanted before. What is known
+/// of a column may be from the files that some scan wants alone: others were ruled out by the filters as they were, and the new ones needn't
+/// do that. So these keep to the values that are known, which takes a filter that leaves out nulls as well.
+priv fn within_wanted(e: exec.Ex, used: Vec<Converted>) -> Option<exec.Ex> {
+    if !used.any(|c: Converted| -> bool { c.part }) { return .Some(e.clone()) }
+    let c: Converted = used[0]
+    if !fails_for_null(e, c.id) { return .None }
+    .Some(both(both(e.clone(), c.limit(c.lo, false)), c.limit(c.hi, true)))
+}
+
+/// Whether `e` is made of comparisons of column `id` with constants, so that it isn't true where that is null.
+priv fn fails_for_null(e: exec.Ex, id: u64) -> bool {
+    match e.op {
+        .And | .Or | .Not => e.args.all(|a: exec.Ex| -> bool { fails_for_null(a, id) }),
+        .Eq | .NotEq | .Less | .LessEq | .In => e.args.all(|a: exec.Ex| -> bool { a.op == .Const || a.op == .Col && a.v.to_u64() == id }),
+        _ => false,
+    }
+}
+
+/// `e` with its comparisons of conversions on the stored columns among `all`, or nothing if none can be. It is true, false and null for the
+/// same rows of the files that the statement wants. `used` gets the conversions.
+priv fn on_stored(e: exec.Ex, all: Vec<(u64, u64)>, info: TableInfo, st: TableStats, mut used: Vec<Converted>) -> Option<exec.Ex> {
+    if e.op is .And | .Or | .Not {
+        let out: exec.Ex = e.clone()
+        let some: bool = false
+        for i in 0..out.args.len() {
+            if on_stored(e.args[i], all, info, st, mut used) is .Some(x) {
+                out.args[i] = move x
+                some = true
+            }
+        }
+        return if some { .Some(move out) } else { .None }
+    }
+    if !asks_converted(e) { return .None }
+    let flipped: bool = e.args[0].op == .Const
+    let f: view exec.Ex = if flipped { e.args[1] } else { e.args[0] }
+    let c: Converted = converted(f, all, info, st)?
+    used.push(c)
+    match e.op {
+        .IsNull => .Some(exec.Ex.call1(.IsNull, .Bool, c.column())),
+        .Less | .LessEq => {
+            let small: bool = c.up != flipped
+            .Some(c.limit(c.turn(e, small)?, small))
+        }
+        .Eq | .NotEq | .Same => c.equal(e.op, f, if flipped { e.args[0] } else { e.args[1] }),
+        .In => {
+            if e.args.len() - 1 > MAX_LISTED { return .None }
+            let args: Vec<exec.Ex> = [c.column()]
+            for v in e.args[1..] {
+                if v.op != .Const { return .None }
+                let (from, to) = c.images(f, v)?
+                // Several values with one image would be a range.
+                if from < to { return .None }
+                if from == to && !args[1..].any(|x: exec.Ex| -> bool { x.v == from }) { args.push(exec.Ex.int(from)) }
+            }
+            .Some(if args.len() == 1 { c.limit(c.lo - 1, true) } else if args.len() == 2 { exec.Ex.eq(c.column(), args[1].clone()) } else { exec.Ex { op: .In, typ: .Bool, args: move args } })
+        }
+        _ => .None,
+    }
+}
+
+/// A conversion that fails for no value of its column, which are all from `lo` to `hi`.
+@derive(Copy)
+priv struct Converted {
+    priv id: u64,
+    priv lo: i64,
+    priv hi: i64,
+    /// Whether it goes up with the column rather than down.
+    priv up: bool,
+    /// Whether no two values have the same image.
+    priv strict: bool,
+    /// Whether there are files that no scan of the statement wants, which may have other values.
+    priv part: bool,
+}
+
+priv fn Converted.column(c: Converted) -> exec.Ex { exec.Ex.col(c.id, .Int) }
+
+/// `x <= k` if the comparison holds for `small` values of the column, or else `k <= x`.
+priv fn Converted.limit(c: Converted, k: i64, small: bool) -> exec.Ex {
+    if small { exec.Ex.call2(.LessEq, .Bool, c.column(), exec.Ex.int(k)) } else { exec.Ex.call2(.LessEq, .Bool, exec.Ex.int(k), c.column()) }
+}
+
+/// The last value of the column for which `check` holds if it does for `small` ones, or else the first. One past the values if it holds for none.
+priv fn Converted.turn(c: Converted, check: exec.Ex, small: bool) -> Option<i64> {
+    let (a, z): (i64, i64) = (c.lo, c.hi)
+    while a <= z {
+        // The middle, without a sum that could overflow.
+        let m: i64 = (a & z) + ((a ^ z) >> 1)
+        if (holds(check, c.id, .Int, m)?) == small { a = m + 1 } else { z = m - 1 }
+    }
+    // `a` is the first value on the other side.
+    .Some(if small { z } else { a })
+}
+
+/// The first and the last value of the column whose image by `f` is `v`. The first is after the last if there is none.
+priv fn Converted.images(c: Converted, f: exec.Ex, v: exec.Ex) -> Option<(i64, i64)> {
+    let to: i64 = c.turn(exec.Ex.call2(.LessEq, .Bool, f.clone(), v.clone()), c.up)?
+    let from: i64 = c.turn(exec.Ex.call2(.LessEq, .Bool, v.clone(), f.clone()), !c.up)?
+    .Some(if c.up { (from, to) } else { (to, from) })
+}
+
+/// `f op v` for an `op` that asks for equality.
+priv fn Converted.equal(c: Converted, op: exec.Op, f: exec.Ex, v: exec.Ex) -> Option<exec.Ex> {
+    let (from, to) = c.images(f, v)?
+    if from == to { return .Some(exec.Ex.call2(op, .Bool, c.column(), exec.Ex.int(from))) }
+    // `IS NOT DISTINCT FROM` is never null, and there is no such range.
+    if op == .Same { return .None }
+    if from > to { return .Some(if op == .Eq { c.limit(c.lo - 1, true) } else { c.limit(c.lo, false) }) }
+    .Some(if op == .Eq { both(c.limit(from, false), c.limit(to, true)) } else { either(c.limit(from - 1, true), c.limit(to + 1, false)) })
+}
+
+// ---- Keys ----
+
+/// The sort of `input` with keys that are strictly monotonic conversions replaced by their stored columns, which then come out of it too.
+/// Equal keys stay equal and nulls stay null, so ties and `NULLS FIRST` are as before. A falling conversion turns the order around.
+/// Rows of files that weren't wanted may have other values, but pass no filter.
+priv fn sorted_by_stored(input: Plan, keys: Vec<exec.SortKey>, limit: u64, offset: u64, tables: Vec<TableInfo>, stats: Vec<TableStats>) -> Option<Plan> {
+    if !keys.any(|k: exec.SortKey| -> bool { is_computed(input, k.id) }) { return .None }
+    let .Some(.Scan { table, ids, fields, .. }) = lone_scan(input) else { return .None }
+    let all: Vec<(u64, u64)> = [(ids[i], fields[i]) for i in 0..ids.len()]
+    let (below, by): (Plan, Vec<exec.SortKey>) = (input.clone(), keys.clone())
+    let some: bool = false
+    for k in mut by {
+        let .Some(e) = source_of_key(input, k.id) else { continue }
+        if e.op == .Col { continue }
+        let .Some(c) = converted(e, all, tables[table], stats[table]) else { continue }
+        if !c.strict { continue }
+        let .Some(more) = with_column(below, c.id) else { continue }
+        below = move more
+        k = exec.SortKey { id: c.id, descending: k.descending == c.up, nulls_first: k.nulls_first }
+        some = true
+    }
+    if some { .Some(Plan.Sort { input: move below, keys: move by, limit: .Some(limit), offset: offset }) } else { .None }
+}
+
+/// Whether a projection above the scan computes column `id`, so that [[source_of_key]] is worth a look.
+priv fn is_computed(p: Plan, id: u64) -> bool {
+    match p {
+        .Project { input, items } => {
+            for (o, e) in items { if o == id { return if e.op == .Col { is_computed(input, e.v.to_u64()) } else { is_step(e) } } }
+            false
+        }
+        .Filter { input, .. } => is_computed(input, id),
+        .Region { inner } => inner.parts.len() == 1 && inner.hung.len() == 0 && is_computed(inner.parts[0], id),
+        _ => false,
+    }
+}
+
+/// Column `id` of `p` in terms of the columns of its [[lone_scan]].
+priv fn source_of_key(p: Plan, id: u64) -> Option<exec.Ex> {
+    match p {
+        .Project { input, items } => {
+            for (o, e) in items {
+                if o != id { continue }
+                let from: Vec<u64> = e.column_list()
+                let to: Vec<exec.Ex> = []
+                for c in from { to.push(source_of_key(input, c)?) }
+                return .Some(e.replace(from, to))
+            }
+            .None
+        }
+        .Filter { input, .. } => source_of_key(input, id),
+        .Region { inner } => if inner.parts.len() == 1 && inner.hung.len() == 0 && inner.made.len() == 0 { source_of_key(inner.parts[0], id) } else { .None },
+        .Scan { ids, .. } => if ids.contains(id) { .Some(exec.Ex.col(id, .Int)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `p` with column `id` of its [[lone_scan]], a whole number, among its outputs.
+priv fn with_column(p: Plan, id: u64) -> Option<Plan> {
+    match p {
+        .Project { input, items } => {
+            for (o, e) in items { if o == id { return if e.op == .Col && e.v.to_u64() == id { .Some(p.clone()) } else { .None } } }
+            let all: Vec<(u64, exec.Ex)> = items.clone()
+            all.push((id, exec.Ex.col(id, .Int)))
+            .Some(Plan.Project { input: with_column(input, id)?, items: move all })
+        }
+        .Filter { input, all } => .Some(Plan.Filter { input: with_column(input, id)?, all: all.clone() }),
+        .Region { inner } => {
+            let out: Region = inner.clone()
+            out.parts = [with_column(inner.parts[0], id)?]
+            if !out.ids.contains(id) { out.ids.push(id) }
+            .Some(Plan.Region { inner: move out })
+        }
+        .Scan { ids, .. } => if ids.contains(id) { .Some(p.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+// ---- What is known of a conversion ----
+
+/// `f` as a conversion of one whole number among the columns `all` of a scan, if it is monotonic and no stored value makes it fail.
+priv fn converted(f: exec.Ex, all: Vec<(u64, u64)>, info: TableInfo, st: TableStats) -> Option<Converted> {
+    let cols: Vec<u64> = f.column_list()
+    if cols.len() != 1 { return .None }
+    for (id, field) in all {
+        if id != cols[0] { continue }
+        if field == PLACE { return .None }
+        let (lo, hi, part) = stored_ends(info, st, field)?
+        // One past each end stands for no value.
+        if lo == std.i64.MIN || hi == std.i64.MAX { return .None }
+        let (up, strict) = climb(f, id, lo, hi)?
+        return .Some(Converted { id: id, lo: lo, hi: hi, up: up, strict: strict, part: part })
+    }
+    .None
+}
+
+/// Between which numbers field `k` of a table is in every file that the statement wants, and whether there are others.
+priv fn stored_ends(info: TableInfo, st: TableStats, k: u64) -> Option<(i64, i64, bool)> {
+    let f: view tabular.Field = info.table.fields[k]
+    // Columns that the scan makes, or that rows inherit from their file's entry, have no bounds.
+    let plain: bool = f.id <= tabular.PLAIN_ID
+    if !(f.typ is .Int | .Long) || f.nested.len() > 0 || f.inside || !(plain || info.files.len() == 0 && f.id > 0 && f.id < tabular.FILE_SEQ_ID) { return .None }
+    if bounds_of_files(st, f) is .Some((lo, hi)) { return .Some((lo, hi, st.files.any(|e: tabular.Entry| -> bool { e.unwanted }))) }
+    // Of plain files without metadata of their own, the type is the first one's.
+    if f.typ == .Int && info.source is .None && (!plain || info.files.len() == 1 && info.files[0].format == "parquet") { .Some((std.i32.MIN.to_i64(), std.i32.MAX.to_i64(), false)) } else { .None }
+}
+
+/// The least and greatest bounds of `f` in the files of `st` that aren't unwanted, if these are all files and each has bounds or no values. They
+/// may be wider than the values.
+priv fn bounds_of_files(st: TableStats, f: tabular.Field) -> Option<(i64, i64)> {
+    if st.partly || st.unread.len() > 0 || st.listed is .Some(_) { return .None }
+    let ends: Option<(i64, i64)> = .None
+    for e in st.files {
+        // The bounds of unwanted ones weren't read.
+        if e.content != .Data || e.unwanted || e.counted && (e.rows == 0 || tabular.null_count(e, f.id) == .Some(e.rows)) { continue }
+        let (lo, hi) = file_bounds(e, f)?
+        if lo > hi { return .None }
+        ends = .Some(if ends is .Some((x, y)) { (std.num.min(x, lo), std.num.max(y, hi)) } else { (lo, hi) })
+    }
+    ends
+}
+
+/// Whether `e` goes up or down as column `id` goes from `lo` to `hi`, and whether strictly, if all of its steps are monotonic and can be
+/// computed for both ends, and so for everything between: a step fails only for results past a limit.
+priv fn climb(e: exec.Ex, id: u64, lo: i64, hi: i64) -> Option<(bool, bool)> {
+    if e.op == .Col { return if e.typ == .Int && e.v.to_u64() == id { .Some((true, true)) } else { .None } }
+    if !is_step(e) { return .None }
+    let at: u64 = if e.args[0].op == .Const { 1 } else { 0 }
+    if at >= e.args.len() { return .None }
+    let x: view exec.Ex = e.args[at]
+    for i in 0..e.args.len() { if i != at && !is_usual(e.args[i]) { return .None } }
+    let (up, strict) = climb(x, id, lo, hi)?
+    let (first, last): (exec.Ex, exec.Ex) = (value_at(e, id, lo)?, value_at(e, id, hi)?)
+    // Days added to an infinite date leave it where it is.
+    if !is_usual(first) || !is_usual(last) { return .None }
+    let exact: bool = e.typ.is_exact() || e.typ == .Date
+    match e.op {
+        .Add | .Sub => {
+            if e.args.len() != 2 || !(is_counted(e.typ) && is_counted(e.args[0].typ) && is_counted(e.args[1].typ)) { return .None }
+            .Some((if e.op == .Sub && at == 1 { !up } else { up }, strict && exact))
+        }
+        .Neg => if e.typ.is_exact() || e.typ == .Double { .Some((!up, strict)) } else { .None },
+        .Mul => if e.typ.is_exact() || e.typ == .Double { .Some((up == (sign_of(e.args[1 - at])? > 0), strict && exact)) } else { .None },
+        .Div | .IntDiv => if at == 0 && (e.typ.is_exact() || e.typ == .Double) { .Some((up == (sign_of(e.args[1])? > 0), false)) } else { .None },
+        .Cast => .Some((up, keeps_apart(x.typ, e.typ, lo, hi, x.op == .Col)? && strict)),
+        .Call(.Maths(.Within)) => if at == 0 { .Some((up, strict)) } else { .None },
+        // A double that is strict is a whole number, and those are a million microseconds apart: more than rounding takes within 64 bits.
+        .Call(.Moment(_)) => if at == 0 && e.args.len() == 1 { .Some((up, strict)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `e` where its column is `x`, if that can be computed and isn't null.
+priv fn value_at(e: exec.Ex, id: u64, x: i64) -> Option<exec.Ex> {
+    let v: exec.Ex = (try refold(e.replace([id], [exec.Ex.int(x)]))).ok()?
+    if v.op == .Const { .Some(move v) } else { .None }
+}
+
+/// Whether `e` is a constant that arithmetic treats as any other: no infinity and no NaN.
+priv fn is_usual(e: exec.Ex) -> bool {
+    if e.op != .Const { return false }
+    match e.typ {
+        .Double => std.f64.is_finite(std.f64.from_bits(e.v.to_u64())),
+        .Date => !exec.is_far(e.v, exec.FAR_DAY),
+        .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => !exec.is_far(e.v, exec.FAR),
+        _ => true,
+    }
+}
+
+priv fn is_counted(t: exec.Type) -> bool { t.is_exact() || t is .Double | .Date }
+
+/// Whether a cast from `from` to `to` gives different values different results, or nothing if it may not be monotonic. `bare` says that it is the
+/// column itself that is cast, from `lo` to `hi`.
+priv fn keeps_apart(from: exec.Type, to: exec.Type, lo: i64, hi: i64, bare: bool) -> Option<bool> {
+    if from == to { return .Some(true) }
+    if from == .Date && to == .Timestamp { return .Some(true) }
+    if from == .Timestamp && to == .Date { return .Some(false) }
+    if !((from.is_exact() || from == .Double) && (to.is_exact() || to == .Double)) { return .None }
+    if to == .Double { return .Some(bare && lo >= 0 - EXACT_REAL && hi <= EXACT_REAL) }
+    .Some(from.is_exact() && to.scale() >= from.scale())
+}

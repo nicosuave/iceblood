@@ -1,83 +1,197 @@
-/// The first rows by a score, chosen by a text index before the table is read. See pkg/scan/best.blood.
+/// The first rows by a score, chosen by text indexes before the table is read. See pkg/scan/best.blood.
 namespace engine
 
 /// The most rows worth choosing so.
 priv const MOST_BEST: u64 = 10_000
 
-/// Where filters drop rows, how many times as many are chosen as should do, and the least part of all rows that they
-/// may leave. With fewer the others are found sooner by the filters.
+/// Where filters drop rows, how many times as many are chosen as should do.
 priv const SPARE: f64 = 3.0
+
+/// The least part of all rows that filters may leave where they can't run first. With fewer the rows are found sooner by the filters.
 priv const LEAST_LEFT: f64 = 0.02
 
+/// For each row that is read alone a scan of the filters' columns goes over about as many as these, and so few rows are always read alone.
+priv const ROWS_FOR_ONE: f64 = 2000.0
+priv const FEW_ROWS: f64 = 1000.0
+
+/// Bytes of a row's place.
+priv const PLACE_BYTES: f64 = 8.0
+
+/// What came of choosing rows by an index.
+@derive(Copy)
+priv enum Ranked {
+    /// The table with the rows asked for.
+    Made(u64)
+    /// Fewer rows have a word of the score than are asked for.
+    TooFew
+    /// The index can't tell, or filters dropped too many of the rows it chose.
+    Unsure
+}
+
 /// The table with rows `offset..offset + limit` of `input` in the order of `keys`, the first of which is a score
-/// made as `score`. Filters may drop rows that were chosen. If enough are left the others can't be among the first,
-/// as they score less than any of these; else it gives `.None`.
-priv fn chosen(mut r: Runner, input: Plan, score: exec.Ex, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
+/// made as `score`. With `only_these` rows without a word of the score don't pass the filters, so that fewer do as well if they are all.
+///
+/// Filters that ask for words of a ranked text go to the index with the score. For others there are two ways: to choose more rows than are wanted and
+/// see which pass, or to run the filters first and choose among the rows that they leave.
+priv fn chosen(mut r: Runner, input: Plan, score: exec.Ex, keys: Vec<exec.SortKey>, limit: u64, offset: u64, only_these: bool, pool: objstore.Pool) -> Ranked
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let all: u64 = std.u64.saturating_add(limit, offset)
-    if all > MOST_BEST { return .None }
-    let .Some(.Scan { table, ids, fields, filter, extra }) = lone_scan(input) else { return .None }
-    let f = Formula {}
-    if !terms_of(score, mut f) || f.terms.len() == 0 || !f.empty.all(|x: Vec<u64>| -> bool { x.contains(f.column) }) { return chosen_multi(mut r, input, score, keys, limit, offset, pool)? }
-    let .Ok(i) = try ids.index_of(f.column) else { return .None }
-    // The column as others read it.
-    let texts: Vec<u64> = [id for (id, x) in extra if x == fields[i]]
-    for k in 0..ids.len() { if fields[k] == fields[i] && ids[k] != f.column { texts.push(ids[k]) } }
-    let left: Vec<exec.Ex> = [e.clone() for e in filter if !holds_for_chosen(e, texts, f)]
-    // Filters that need the text itself of many rows cost more than this saves.
-    if left.any(|e: exec.Ex| -> bool { reads_any(e, texts) }) || filters_by(input, texts) { return .None }
-    let thin: Plan = over_leaf(input, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: left.clone(), extra: [x for x in extra if left.any(|e: exec.Ex| -> bool { e.column_list().contains(x.0) })] })
-    // Whatever else is counted in the column reads what is found here too, such as another score.
-    for w in r.columns[f.column].tally { if w.len() > 0 && !f.terms.any(|x: (Vec<u8>, f64)| -> bool { x.0 == w }) { f.terms.push((w.clone(), 0.0)) } }
-    let from = ScoredColumn { table: table, field: fields[i], score: move f }
-    if left.len() == 0 && !has_filter(thin) { return among(mut r, thin, from, all, keys, limit, offset, pool)? }
-    let (some, _) = estimate(mut r, thin)
-    let (whole, _) = estimate(mut r, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: [], extra: [] })
-    let part: f64 = some / std.num.max(whole, 1.0)
-    if part < LEAST_LEFT { return .None }
-    among(mut r, thin, from, (all.to_f64() * std.num.max(SPARE / part, SPARE)).to_u64(), keys, limit, offset, pool)?
+    if all > MOST_BEST { return .Unsure }
+    let .Some(.Scan { table, ids, fields, filter, extra }) = lone_scan(input) else { return .Unsure }
+    let .Some(f) = formula_of(score) else { return .Unsure }
+    let at: Vec<u64> = []
+    for c in f.columns {
+        let .Ok(i) = try ids.index_of(c.id) else { return .Unsure }
+        if fields[i] == PLACE { return .Unsure }
+        at.push(fields[i])
+    }
+    let t: view tabular.Table = r.tables[table].table
+    let text: scan.RankedText = ranked_text(r, t, f, at)
+    // The columns that others read the ranked texts by, each with the number of the ranked one.
+    let texts: Vec<(u64, u64)> = []
+    let every: Vec<(u64, u64)> = [(ids[i], fields[i]) for i in 0..ids.len()]
+    every.append_copy(extra)
+    for (id, x) in every { if !is_ranked_by(f, id) { for c in 0..at.len() { if at[c] == x { texts.push((id, c)) } } } }
+    let p = Choosing { input: input.clone(), table: table, more: every.clone(), counted: [c.id for c in f.columns], keys: keys.clone(), limit: limit, offset: offset, only_these: only_these }
+    let (needed, tests): (Vec<(u64, u64)>, Vec<scan.WordStep>) = ([], [])
+    for e in filter {
+        if holds_for_chosen(e, texts, f) || holds_for_all(e, texts, f) { continue }
+        if needed_words(e, texts, text.words) is .None && asks_words(e, texts, f, text.words, tests.len()) {
+            if tests.len() > 0 { put_steps(e, texts, mut text, mut tests); tests.push(.Both) } else { put_steps(e, texts, mut text, mut tests) }
+            // The index says how often its rows have these words, and a text of a file that it doesn't cover is counted.
+            let own: Vec<u64> = [new_id(mut r, .Text) for _ in at]
+            for c in 0..at.len() {
+                r.columns[own[c]].tally = words_asked(e, texts, c)
+                if r.columns[own[c]].tally.len() == 0 { continue }
+                p.more.push((own[c], at[c]))
+                p.told.push((own[c], c))
+            }
+            p.checks.push(by_counts(e, texts, own))
+            continue
+        }
+        let .Some((c, words)) = needed_words(e, texts, text.words) else { p.left.push(e.clone()); continue }
+        for w in words { needed.push((c, number_word(mut text, c, w))) }
+        // A column of its own, which the index can answer whatever else reads the text.
+        let own: u64 = new_id(mut r, .Text)
+        r.columns[own].tally = words.clone()
+        p.more.push((own, at[c]))
+        p.asked.push(own)
+        let check: exec.Ex = e.clone()
+        check.args[0] = exec.Ex.col(own, .Text)
+        p.checks.push(move check)
+    }
+    let above: exec.Ex = exec.Ex { op: .Less, typ: .Bool, args: [double_const(0.0), exec.Ex.col(keys[0].id, .Double)] }
+    let later: Vec<exec.Ex> = []
+    filters_above(input, mut later)
+    later = [e.clone() for e in later if e != above]
+    // Filters that aren't the scan's and need the text itself of many rows cost more than this saves.
+    if later.any(|e: exec.Ex| -> bool { reads_text(e, texts) }) { return .Unsure }
+    let .Some(whole) = ranked_table(mut r, table, t.fields[at[0]].id, text.words, pool)? else { return .Unsure }
+    let opened: Option<scan.Ranking> = scan.open_ranking(t, whole, text, needed, tests, pool) catch { e => fail .Scan { error: e.clone() } }
+    let .Some(index) = move opened else { return .Unsure }
+    if p.left.len() == 0 && later.len() == 0 { return ranked_of(mut r, p, whole, index, all, .None, pool)? }
+
+    let (some, _) = estimate(mut r, p.with(p.left))
+    let (rows, _) = estimate(mut r, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: [], extra: [] })
+    let part: f64 = some / std.num.max(rows, 1.0)
+    let want: f64 = all.to_f64() * std.num.max(SPARE / part, SPARE)
+    let textual: Vec<exec.Ex> = [e.clone() for e in p.left if reads_text(e, texts)]
+    // The filters can run first if they are all of the scan, need no scores, and find the texts they look for by an index.
+    let first: bool = later.len() == 0 && !p.left.any(|e: exec.Ex| -> bool { e.column_list().any(|c: u64| -> bool { is_ranked_by(f, c) }) })
+        && textual.all(|e: exec.Ex| -> bool { is_searched(r, table, p.more, e) }) && some * PLACE_BYTES <= (r.ctx.memory() / 16).to_f64()
+    // How many rows are as well read one by one as the filters' columns are in one go.
+    let cheap: f64 = std.num.max(rows / ROWS_FOR_ONE, FEW_ROWS)
+    let all_fit: bool = index.matches.to_f64() <= cheap
+    if all_fit || (textual.len() == 0 && want <= cheap) || (!first && part >= LEAST_LEFT) {
+        let most: u64 = if all_fit { std.num.max(index.matches + 1, all) } else { want.to_u64() }
+        let one: Ranked = ranked_of(mut r, p, whole, index, most, .None, pool)?
+        if !(one is .Unsure) { return one }
+    }
+    if !first { return .Unsure }
+    let kept: Vec<scan.FileRows> = passing_rows(mut r, p, pool)?
+    p.left = []
+    ranked_of(mut r, p, whole, index, all, .Some(kept), pool)?
 }
 
-/// A column with the score that its words make.
-priv struct ScoredColumn {
+/// The plan of a ranking whose first rows an index chooses.
+priv struct Choosing {
+    priv input: Plan,
     priv table: u64,
-    priv field: u64,
-    priv score: Formula,
+    /// The scan's filters that a row of the index may fail, and those that only rows of other files may.
+    priv left: Vec<exec.Ex> = [],
+    priv checks: Vec<exec.Ex> = [],
+    /// The columns that filters may read, with their fields.
+    priv more: Vec<(u64, u64)>,
+    /// The columns whose words are counted, and those that `checks` read.
+    priv counted: Vec<u64>,
+    priv asked: Vec<u64> = [],
+    /// Columns that `checks` count words in, each with the number of the ranked one that it is.
+    priv told: Vec<(u64, u64)> = [],
+    priv keys: Vec<exec.SortKey>,
+    priv limit: u64,
+    priv offset: u64,
+    /// Whether the filters leave no row without a word of the score.
+    priv only_these: bool,
 }
 
-/// What [[chosen]] gives if the `want` best rows are enough.
-priv fn among(mut r: Runner, input: Plan, from: ScoredColumn, want: u64, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
+/// The input of the ranking with the filters `these` on its scan.
+priv fn Choosing.with(p: Choosing, these: Vec<exec.Ex>) -> Plan {
+    let .Some(.Scan { table, ids, fields, .. }) = lone_scan(p.input) else { return p.input.clone() }
+    over_leaf(p.input, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: these.clone(), extra: [x for x in p.more if !ids.contains(x.0) && these.any(|e: exec.Ex| -> bool { e.column_list().contains(x.0) })] })
+}
+
+/// What the `want` best rows of `index` make, or those of `only` if there are any.
+priv fn ranked_of(mut r: Runner, p: Choosing, whole: scan.WholeTable, index: scan.Ranking, want: u64, only: Option<Vec<scan.FileRows>>, pool: objstore.Pool) -> Ranked
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let f: view Formula = from.score
-    let t: view tabular.Table = r.tables[from.table].table
-    let field: i32 = t.fields[from.field].id
-    let words: Vec<Vec<u8>> = [w.clone() for (w, _) in f.terms]
-    let .Some(all) = ranked_table(mut r, from.table, field, words, pool)? else { return .None }
-    let best: Option<scan.BestRows> = scan.best_rows(t, all, field, scan.WordScore { words: f.terms.clone(), base: f.base, slope: f.slope }, want, pool) catch { e => fail .Scan { error: e.clone() } }
-    let .Some(b) = best else { return .None }
-    let p: Pipe = lower(mut r, scoring(input, keys, b.bar), [], pool)?
-    let .Scan(d) = p.source else { return .None }
+    let best: Option<scan.BestRows> = index.best(whole, want, p.keys.len() == 1, only, pool) catch { e => fail .Scan { error: e.clone() } }
+    let .Some(b) = best else { return .Unsure }
+    let these: Vec<exec.Ex> = p.left.clone()
+    these.append_cloned(p.checks)
+    let q: Pipe = lower(mut r, scoring(p.with(these), p.keys, b.bar, b.whole), [], pool)?
+    let .Scan(d) = q.source else { return .Unsure }
     let own: ScanDraft = d.clone()
-    let .Ok(c) = try own.ids.index_of(f.column) else { return .None }
-    if own.spec.columns[c].tally.len() == 0 { return .None }
+    for i in 0..p.counted.len() {
+        let .Ok(c) = try own.ids.index_of(p.counted[i]) else { return .Unsure }
+        if own.spec.columns[c].tally.len() == 0 { return .Unsure }
+        own.spec.columns[c].told = b.tallies[i].clone()
+    }
+    // The rows that the index chose have the words that these ask for. Those of other files have their texts read.
+    for id in p.asked {
+        let .Ok(c) = try own.ids.index_of(id) else { continue }
+        own.spec.columns[c].told = [if x.of.len() == 0 { scan.Tally {} } else { scan.Tally { rows: x.rows.clone(), of: [0 for _ in x.rows], texts: [fts.ALL_FOUND.to_vec()] } } for x in b.tallies[0]]
+    }
+    for (id, c) in p.told { if (try own.ids.index_of(id)) is .Ok(i) { own.spec.columns[i].told = b.tallies[c].clone() } }
     own.spec.only = .Some(b.rows.clone())
-    own.spec.columns[c].told = b.tallies.clone()
-    p.source = .Scan(move own)
-    let made: u64 = finish(mut r, p, .Top { ids: input.outputs(), keys: keys.clone(), limit: limit, offset: offset }, pool)?
-    if r.ctx.rows(made) < limit { return .None }
+    q.source = .Scan(move own)
+    let made: u64 = finish(mut r, q, .Top { ids: p.input.outputs(), keys: p.keys.clone(), limit: p.limit, offset: p.offset }, pool)?
+    if r.ctx.rows(made) < p.limit && !(b.whole && p.only_these) { return if b.whole { .TooFew } else { .Unsure } }
     let rows: u64 = 0
     for x in b.rows { rows += x.rows.len() }
-    r.trace.push("the text index chose $rows rows with the best scores, by ${b.read} of ${b.pieces} pieces of text lengths")
-    .Some(made)
+    let across: str = if p.counted.len() == 1 { "" } else { " across ${p.counted.len()} columns" }
+    r.trace.push("the text index chose $rows rows with the best scores$across, by ${b.read} of ${b.pieces} pieces of text lengths")
+    .Made(made)
+}
+
+/// The rows that the filters `left` of the scan leave.
+priv fn passing_rows(mut r: Runner, p: Choosing, pool: objstore.Pool) -> Vec<scan.FileRows>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let place: u64 = new_id(mut r, .Int)
+    let from: Pipe = lower(mut r, .Scan { table: p.table, ids: [place], fields: [PLACE], filter: p.left.clone(), extra: [x for x in p.more if p.left.any(|e: exec.Ex| -> bool { e.column_list().contains(x.0) })] }, [], pool)?
+    let t: u64 = finish(mut r, from, .Collect { ids: [place] }, pool)?
+    r.ctx.load(t)?
+    r.trace.push("the filters left ${r.ctx.rows(t)} rows for the text index to choose from")
+    rows_by_file(r.ctx, t, place, place)
 }
 
 /// `input` without rows that score less than `bar`: a row of a file that the index doesn't cover may, and rows that it does cover and
-/// didn't name may come before that one. Then it doesn't count as one of enough.
-priv fn scoring(input: Plan, keys: Vec<exec.SortKey>, bar: f64) -> Plan {
-    if !(bar > 0.0) { return input.clone() }
-    .Filter { input: input.clone(), all: [exec.Ex { op: .LessEq, typ: .Bool, args: [double_const(bar), exec.Ex.col(keys[0].id, .Double)] }] }
+/// didn't name may come before that one. Then it doesn't count as one of enough. Where the index named the `whole` of the rows
+/// with a word, those are all that score above 0.
+priv fn scoring(input: Plan, keys: Vec<exec.SortKey>, bar: f64, whole: bool) -> Plan {
+    if !whole && !(bar > 0.0) { return input.clone() }
+    .Filter { input: input.clone(), all: [exec.Ex { op: if whole { .Less } else { .LessEq }, typ: .Bool, args: [double_const(if whole { 0.0 } else { bar }), exec.Ex.col(keys[0].id, .Double)] }] }
 }
 
 /// What [[scan.whole_table]] has of table `table`, if its column `field` has a text index that may know `words`.
@@ -92,49 +206,197 @@ priv fn ranked_table(mut r: Runner, table: u64, field: i32, words: Vec<Vec<u8>>,
     found
 }
 
-/// Whether filter `e` is true for every row with one of the words of `f`, as those that are chosen have.
-priv fn holds_for_chosen(e: exec.Ex, texts: Vec<u64>, f: Formula) -> bool {
+/// Whether filter `e` is true for every row that the index chooses. `texts` has the columns by which the ranked texts are read, with the numbers of those.
+priv fn holds_for_chosen(e: exec.Ex, texts: Vec<(u64, u64)>, f: Formula) -> bool {
     let some: exec.Ex = if e.op == .Not && e.args[0].op == .IsNull { e.args[0].clone() } else { e.clone() }
-    if some.args.len() == 0 || some.args[0].op != .Col || !texts.contains(some.args[0].v.to_u64()) { return false }
-    if e.op == .Not { return some.op == .IsNull }
-    // 0 asks for any of the words.
-    if e.op != .Call(.HasWords) || e.v != 0 { return false }
+    if some.args.len() == 0 || some.args[0].op != .Col || column_read(texts, some.args[0].v.to_u64()) is .None { return false }
+    // A sum is null if one of its columns is. Joined ones needn't all have a text.
+    if e.op == .Not { return !f.joined || f.columns.len() == 1 }
+    // 0 asks for any of the words. Of several columns another may have the one that counts.
+    if e.op != .Call(.HasWords) || e.v != 0 || f.columns.len() > 1 { return false }
     let words: Vec<Vec<u8>> = [exec.bytes_of(a.typ, a.s) for a in e.args[1..]]
-    f.terms.all(|x: (Vec<u8>, f64)| -> bool { words.contains(x.0) })
+    f.columns[0].terms.all(|x: (Vec<u8>, f64)| -> bool { words.contains(x.0) })
 }
 
-priv fn reads_any(e: exec.Ex, ids: Vec<u64>) -> bool { e.column_list().any(|c: u64| -> bool { ids.contains(c) }) }
-
-/// Whether a filter above the scan reads any of `ids`.
-priv fn filters_by(p: Plan, ids: Vec<u64>) -> bool {
-    if p is .Filter { all, .. } { if all.any(|e: exec.Ex| -> bool { reads_any(e, ids) }) { return true } }
-    p.inputs().any(|i: Plan| -> bool { filters_by(i, ids) })
+/// The number of the ranked text and the words that it has to have for `e` to hold, if that is all that `e` asks and they are of the same kind as `ranked`.
+priv fn needed_words(e: exec.Ex, texts: Vec<(u64, u64)>, ranked: Vec<Vec<u8>>) -> Option<(u64, Vec<Vec<u8>>)> {
+    if e.op != .Call(.HasWords) || e.args.len() < 2 || e.args[0].op != .Col { return .None }
+    let .Some(c) = column_read(texts, e.args[0].v.to_u64()) else { return .None }
+    let words: Vec<Vec<u8>> = [exec.bytes_of(a.typ, a.s) for a in e.args[1..]]
+    // 1 asks for all of them. A single word is the same however it is asked for.
+    if e.v != 1 && words.len() > 1 || words.any(|w: Vec<u8>| -> bool { fts.is_pattern(w) }) { return .None }
+    let both: Vec<Vec<u8>> = words.clone()
+    both.append_cloned(ranked)
+    if fts.kind_of(both) is .None { return .None }
+    .Some((c, move words))
 }
 
-priv fn has_filter(p: Plan) -> bool { p is .Filter { .. } || p.inputs().any(|i: Plan| -> bool { has_filter(i) }) }
+/// Whether `e` is made of nothing but questions whether ranked texts have words of the kind of `ranked`, so that the index can answer it with the ranking.
+/// `had` is how many steps other such filters take.
+priv fn asks_words(e: exec.Ex, texts: Vec<(u64, u64)>, f: Formula, ranked: Vec<Vec<u8>>, had: u64) -> bool {
+    // The rows that are chosen have a text in every column, unless those are joined. So no answer is null.
+    if f.joined && f.columns.len() > 1 { return false }
+    let words: Vec<Vec<u8>> = ranked.clone()
+    if !note_asked(e, texts, mut words) || had + words.len() - ranked.len() > 64 { return false }
+    fts.kind_of(words) is .Some(_)
+}
 
-/// A score as [[scan.WordScore]] has it, for one column.
+priv fn note_asked(e: exec.Ex, texts: Vec<(u64, u64)>, mut words: Vec<Vec<u8>>) -> bool {
+    match e.op {
+        .And | .Or | .Not => for a in e.args { if !note_asked(a, texts, mut words) { break false } } else { e.args.len() > 0 },
+        .Call(.HasWords) => {
+            if e.args.len() < 2 || e.args[0].op != .Col || column_read(texts, e.args[0].v.to_u64()) is .None || !(e.v == 0 || e.v == 1 || e.args.len() == 2) { return false }
+            for a in e.args[1..] {
+                let w: Vec<u8> = exec.bytes_of(a.typ, a.s)
+                if fts.is_pattern(w) { return false }
+                words.push(move w)
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Adds the steps of `e`, for which [[asks_words]] holds, and its words to `text`.
+priv fn put_steps(e: exec.Ex, texts: Vec<(u64, u64)>, mut text: scan.RankedText, mut out: Vec<scan.WordStep>) {
+    if e.op == .Call(.HasWords) {
+        let c: u64 = column_read(texts, e.args[0].v.to_u64()) ?? 0
+        for i in 1..e.args.len() {
+            out.push(.Has { column: c, word: number_word(mut text, c, exec.bytes_of(e.args[i].typ, e.args[i].s)) })
+            if i > 1 { out.push(if e.v == 0 { .Either } else { .Both }) }
+        }
+        return
+    }
+    for i in 0..e.args.len() {
+        put_steps(e.args[i], texts, mut text, mut out)
+        if i > 0 { out.push(if e.op == .Or { .Either } else { .Both }) }
+    }
+    if e.op == .Not { out.push(.Not) }
+}
+
+/// The words that `e` asks of ranked text `c`.
+priv fn words_asked(e: exec.Ex, texts: Vec<(u64, u64)>, c: u64) -> Vec<Vec<u8>> {
+    if e.op == .Call(.HasWords) { return if column_read(texts, e.args[0].v.to_u64()) == .Some(c) { [exec.bytes_of(a.typ, a.s) for a in e.args[1..]] } else { [] } }
+    let out: Vec<Vec<u8>> = []
+    for a in e.args { for w in words_asked(a, texts, c) { if !out.contains(w) { out.push(w.clone()) } } }
+    out
+}
+
+/// `e` by how often the columns `own`, one for each ranked text, have the words.
+priv fn by_counts(e: exec.Ex, texts: Vec<(u64, u64)>, own: Vec<u64>) -> exec.Ex {
+    let out: exec.Ex = e.clone()
+    if e.op != .Call(.HasWords) {
+        out.args = [by_counts(a, texts, own) for a in e.args]
+        return out
+    }
+    let text: exec.Ex = exec.Ex.col(own[column_read(texts, e.args[0].v.to_u64()) ?? 0], .Text)
+    let each: Vec<exec.Ex> = [exec.Ex { op: .Less, typ: .Bool, args: [exec.Ex.int(0), exec.Ex { op: .Call(.CountWords), typ: .Int, args: [text.clone(), w.clone()] }] } for w in e.args[1..]]
+    if each.len() == 1 { each[0].clone() } else { exec.Ex { op: if e.v == 0 { .Or } else { .And }, typ: .Bool, args: move each } }
+}
+
+/// The number of the ranked text that column `id` is.
+priv fn column_read(texts: Vec<(u64, u64)>, id: u64) -> Option<u64> {
+    for (i, c) in texts { if i == id { return .Some(c) } }
+    .None
+}
+
+priv fn reads_text(e: exec.Ex, texts: Vec<(u64, u64)>) -> bool { e.column_list().any(|c: u64| -> bool { column_read(texts, c) is .Some(_) }) }
+
+/// Whether an index tells in which rows `e` can hold. `every` has the columns that it may read.
+priv fn is_searched(r: Runner, table: u64, every: Vec<(u64, u64)>, e: exec.Ex) -> bool {
+    let rest: Vec<exec.Ex> = []
+    let read: Vec<(u64, u64)> = [x for x in every if e.column_list().contains(x.0)]
+    let t: view tabular.Table = r.tables[table].table
+    let d: ScanDraft = draft_scan(t, table, [], [], read, [e.clone()], r.columns, mut rest)
+    d.spec.search.any(|g: Vec<scan.WordFilter>| -> bool { g.len() > 0 && g.all(|w: scan.WordFilter| -> bool { scan.has_text_index(t, d.spec.columns[w.col].field_id, w.words) }) })
+}
+
+/// Adds the filters of `p` that are above its scan to `all`.
+priv fn filters_above(p: Plan, mut all: Vec<exec.Ex>) {
+    if p is .Filter { all: es, .. } { all.append_cloned(es) }
+    for i in p.inputs() { filters_above(i, mut all) }
+}
+
+/// A score as [[scan.RankedText]] has it.
 priv struct Formula {
-    priv column: u64 = 0,
-    priv terms: Vec<(Vec<u8>, f64)> = [],
-    priv base: f64 = 0.0,
-    priv slope: f64 = 0.0,
+    priv columns: Vec<FormulaColumn> = [],
+    priv joined: bool = false,
+    /// How many times a word adds to the score, and whether some do so with a factor.
+    priv added: u64 = 0,
+    priv scaled: bool = false,
+    /// Whether some are added to each other before they are added to the rest.
+    priv nested: bool = false,
     /// Where all columns of one of these are null, so is the score.
     priv empty: Vec<Vec<u64>> = [],
 }
 
-/// Whether `e` is what [[bm25]] makes, whose words go to `f`. It is once its totals are known.
-priv fn terms_of(e: exec.Ex, mut f: Formula) -> bool {
+priv struct FormulaColumn {
+    priv id: u64,
+    priv share: f64 = 1.0,
+    priv base: f64,
+    priv slope: f64,
+    priv terms: Vec<(Vec<u8>, f64)> = [],
+}
+
+priv fn is_ranked_by(f: Formula, id: u64) -> bool { f.columns.any(|c: FormulaColumn| -> bool { c.id == id }) }
+
+/// What makes score `e`, if a text index can rank by that.
+priv fn formula_of(e: exec.Ex) -> Option<Formula> {
+    let f = Formula {}
+    if terms_of(e, 1.0, mut f) && f.columns.len() > 0 {
+        // Rows without a text in some column that isn't ranked can't be told by the index.
+        return if f.empty.all(|x: Vec<u64>| -> bool { x.any(|id: u64| -> bool { is_ranked_by(f, id) }) }) { .Some(move f) } else { .None }
+    }
+    let m = MultiFormula {}
+    if !terms_of_multi(e, 1.0, mut m) || m.cols.len() == 0 || m.terms.len() == 0 || !m.empty.all(|x: Vec<u64>| -> bool { m.cols.all(|c: (u64, f64)| -> bool { x.contains(c.0) }) }) { return .None }
+    .Some(Formula { joined: true, columns: [FormulaColumn { id: id, share: w, base: m.base, slope: m.slope, terms: m.terms.clone() } for (id, w) in m.cols] })
+}
+
+/// `f` over the fields `at` of table `t`, with the other words that are counted in the same columns, such as those of another score.
+priv fn ranked_text(r: Runner, t: tabular.Table, f: Formula, at: Vec<u64>) -> scan.RankedText {
+    let out = scan.RankedText { words: [], columns: [scan.RankedColumn { field: t.fields[at[c]].id, share: f.columns[c].share, base: f.columns[c].base, slope: f.columns[c].slope, weights: [] } for c in 0..at.len()], joined: f.joined, exact: !f.joined && f.added == 1 && !f.scaled, ordered: !f.joined && !f.scaled && !f.nested && at.len() == 1 && f.added == f.columns[0].terms.len() }
+    for c in 0..at.len() {
+        for (w, x) in f.columns[c].terms {
+            let k: u64 = number_word(mut out, c, w)
+            out.columns[c].weights[k] = .Some(x)
+        }
+        for w in r.columns[f.columns[c].id].tally { if w.len() > 0 { number_word(mut out, c, w) } }
+    }
+    out
+}
+
+/// The number of word `w`, which is now looked for in column `c` too.
+priv fn number_word(mut t: scan.RankedText, c: u64, w: Vec<u8>) -> u64 {
+    let k: u64 = 0
+    while k < t.words.len() && t.words[k] != w { k += 1 }
+    if k == t.words.len() {
+        t.words.push(w.clone())
+        for x in mut t.columns { x.weights.push(.None) }
+    }
+    if t.columns[c].weights[k] is .None { t.columns[c].weights[k] = .Some(0.0) }
+    k
+}
+
+/// Whether `e` is `by` times what [[bm25]] makes, or a sum of such, whose columns and words go to `f`. It is once its totals are known.
+priv fn terms_of(e: exec.Ex, by: f64, mut f: Formula) -> bool {
     match e.op {
         .Const => double_of(e) == .Some(0.0),
-        .Add => terms_of(e.args[0], mut f) && terms_of(e.args[1], mut f),
+        .Add => {
+            let before: u64 = f.added
+            if !terms_of(e.args[0], by, mut f) { return false }
+            let first: u64 = f.added
+            if !terms_of(e.args[1], by, mut f) { return false }
+            if first > before && f.added > first + 1 { f.nested = true }
+            true
+        }
+        .Mul => if double_of(e.args[1]) is .Some(x) { x > 0.0 && terms_of(e.args[0], by * x, mut f) } else if double_of(e.args[0]) is .Some(x) { x > 0.0 && terms_of(e.args[1], by * x, mut f) } else { false },
         .Null | .Case if e.op == .Null || (e.args.len() == 3 && e.args[0].op == .IsNull) => {
             let columns: Vec<u64> = []
             if !null_with(e, mut columns) { return false }
             f.empty.push(move columns)
             true
         }
-        .Case if e.args.len() == 3 && e.args[0].op == .Eq => double_of(e.args[1]) == .Some(0.0) && take_term(e.args[0].args[0], e.args[2], mut f),
+        .Case if e.args.len() == 3 && e.args[0].op == .Eq => double_of(e.args[1]) == .Some(0.0) && take_term(e.args[0].args[0], e.args[2], by, mut f),
         _ => false,
     }
 }
@@ -148,7 +410,7 @@ priv fn null_with(e: exec.Ex, mut columns: Vec<u64>) -> bool {
 }
 
 /// Takes `weight - weight / (1 + count / (base + length * slope))`.
-priv fn take_term(count: exec.Ex, e: exec.Ex, mut f: Formula) -> bool {
+priv fn take_term(count: exec.Ex, e: exec.Ex, by: f64, mut f: Formula) -> bool {
     if e.op != .Sub || e.args[1].op != .Div || e.args[1].args[1].op != .Add { return false }
     let share: view exec.Ex = e.args[1].args[1]
     let (weight, again): (Option<f64>, Option<f64>) = (double_of(e.args[0]), double_of(e.args[1].args[0]))
@@ -159,19 +421,22 @@ priv fn take_term(count: exec.Ex, e: exec.Ex, mut f: Formula) -> bool {
     let .Some(id) = length_of(norm.args[1].args[0].args[0]) else { return false }
     let (.Some(w), .Some(base), .Some(slope)) = (weight, double_of(norm.args[0]), double_of(norm.args[1].args[1])) else { return false }
     if count.op != .Call(.CountWords) || count.args.len() != 2 || count.args[0].op != .Col || count.args[0].v.to_u64() != id { return false }
-    if !(w > 0.0 && base > 0.0 && slope >= 0.0) || !std.f64.is_finite(w) || !std.f64.is_finite(slope) { return false }
-    if f.terms.len() > 0 && (f.column != id || f.base != base || f.slope != slope) { return false }
-    f.column = id
-    f.base = base
-    f.slope = slope
+    let all: f64 = w * by
+    if !(all > 0.0 && base > 0.0 && slope >= 0.0) || !std.f64.is_finite(all) || !std.f64.is_finite(slope) { return false }
+    f.added += 1
+    if by != 1.0 { f.scaled = true }
+    let c: u64 = 0
+    while c < f.columns.len() && f.columns[c].id != id { c += 1 }
+    if c == f.columns.len() { f.columns.push(FormulaColumn { id: id, base: base, slope: slope }) }
+    if f.columns[c].base != base || f.columns[c].slope != slope { return false }
     let word: Vec<u8> = exec.bytes_of(count.args[1].typ, count.args[1].s)
     // A word that is given twice counts twice.
-    for k in 0..f.terms.len() { if f.terms[k].0 == word { f.terms[k].1 += w; return true } }
-    f.terms.push((move word, w))
+    for k in 0..f.columns[c].terms.len() { if f.columns[c].terms[k].0 == word { f.columns[c].terms[k].1 += all; return true } }
+    f.columns[c].terms.push((move word, all))
     true
 }
 
-/// A multi-column BM25F score as [[scan.FieldScore]] has it.
+/// The score of columns that are ranked as one text.
 priv struct MultiFormula {
     /// Each `(column_id, weight)` in order.
     priv cols: Vec<(u64, f64)> = [],
@@ -182,93 +447,25 @@ priv struct MultiFormula {
     priv empty: Vec<Vec<u64>> = [],
 }
 
-/// Multi-column `bm25f` top-k pruning via [[scan.best_fields]].
-priv fn chosen_multi(mut r: Runner, input: Plan, score: exec.Ex, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
-{
-    let all: u64 = std.u64.saturating_add(limit, offset)
-    if all > MOST_BEST { return .None }
-    let .Some(.Scan { table, ids, fields, filter, extra }) = lone_scan(input) else { return .None }
-    let f = MultiFormula {}
-    if !terms_of_multi(score, mut f) || f.cols.len() == 0 || f.terms.len() == 0 { return .None }
-    if !f.empty.all(|x: Vec<u64>| -> bool { f.cols.all(|c: (u64, f64)| -> bool { x.contains(c.0) }) }) { return .None }
-    let col_fields: Vec<u64> = []
-    let texts: Vec<u64> = []
-    for (col_id, _) in f.cols {
-        let .Ok(i) = try ids.index_of(col_id) else { return .None }
-        if fields[i] == PLACE { return .None }
-        col_fields.push(fields[i])
-        for (id, x) in extra { if x == fields[i] && !texts.contains(id) { texts.push(id) } }
-        for k in 0..ids.len() { if fields[k] == fields[i] && ids[k] != col_id && !texts.contains(ids[k]) { texts.push(ids[k]) } }
-    }
-    let reads: Vec<(u64, u64)> = [(ids[k], fields[k]) for k in 0..ids.len()]
-    reads.append_copy(extra)
-    let filter: Vec<exec.Ex> = [e.clone() for e in filter if !holds_for_fields(e, f, reads)]
-    if filter.any(|e: exec.Ex| -> bool { reads_any(e, texts) }) || filters_by(input, texts) { return .None }
-    let thin: Plan = over_leaf(input, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: filter.clone(), extra: [x for x in extra if filter.any(|e: exec.Ex| -> bool { e.column_list().contains(x.0) })] })
-    for (col_id, _) in f.cols {
-        for w in r.columns[col_id].tally { if w.len() > 0 && !f.terms.any(|x: (Vec<u8>, f64)| -> bool { x.0 == w }) { f.terms.push((w.clone(), 0.0)) } }
-    }
-    if filter.len() == 0 && !has_filter(thin) { return among_multi(mut r, thin, table, col_fields, f, all, keys, limit, offset, pool)? }
-    let (some, _) = estimate(mut r, thin)
-    let (whole, _) = estimate(mut r, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: [], extra: [] })
-    let part: f64 = some / std.num.max(whole, 1.0)
-    if part < LEAST_LEFT { return .None }
-    among_multi(mut r, thin, table, col_fields, f, (all.to_f64() * std.num.max(SPARE / part, SPARE)).to_u64(), keys, limit, offset, pool)?
-}
-
-priv fn among_multi(
-    mut r: Runner, input: Plan, table: u64, col_fields: Vec<u64>, f: MultiFormula,
-    want: u64, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool,
-) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
-    let t: view tabular.Table = r.tables[table].table
-    let words: Vec<Vec<u8>> = [w.clone() for (w, _) in f.terms]
-    let field_weights: Vec<(i32, f64)> = []
-    for i in 0..col_fields.len() {
-        let fid: i32 = t.fields[col_fields[i]].id
-        if !scan.has_text_index(t, fid, words) { return .None }
-        field_weights.push((fid, f.cols[i].1))
-    }
-    if r.opt.part == 0 { return .None }
-    let .Some(all) = ranked_table(mut r, table, field_weights[0].0, words, pool)? else { return .None }
-    let best: Option<scan.BestMulti> = scan.best_fields(t, all, scan.FieldScore { fields: move field_weights, words: f.terms.clone(), base: f.base, slope: f.slope }, want, pool) catch { e => fail .Scan { error: e.clone() } }
-    let .Some(b) = best else { return .None }
-    let p: Pipe = lower(mut r, scoring(input, keys, b.bar), [], pool)?
-    let .Scan(d) = p.source else { return .None }
-    let own: ScanDraft = d.clone()
-    for i in 0..f.cols.len() {
-        let .Ok(c) = try own.ids.index_of(f.cols[i].0) else { return .None }
-        if own.spec.columns[c].tally.len() == 0 { return .None }
-        own.spec.columns[c].told = b.tallies[i].clone()
-    }
-    own.spec.only = .Some(b.rows.clone())
-    p.source = .Scan(move own)
-    let made: u64 = finish(mut r, p, .Top { ids: input.outputs(), keys: keys.clone(), limit: limit, offset: offset }, pool)?
-    if r.ctx.rows(made) < limit { return .None }
-    let rows: u64 = 0
-    for x in b.rows { rows += x.rows.len() }
-    r.trace.push("the text index chose $rows rows with the best scores across ${f.cols.len()} columns, by ${b.read} of ${b.pieces} pieces of text lengths")
-    .Some(made)
-}
-
-/// Whether `e` is what [[bm25f]] makes, whose columns and words go to `f`.
-priv fn terms_of_multi(e: exec.Ex, mut f: MultiFormula) -> bool {
+/// Whether `e` is `by` times what [[bm25f]] makes, whose columns and words go to `f`.
+priv fn terms_of_multi(e: exec.Ex, by: f64, mut f: MultiFormula) -> bool {
     match e.op {
         .Const => double_of(e) == .Some(0.0),
-        .Add => terms_of_multi(e.args[0], mut f) && terms_of_multi(e.args[1], mut f),
+        .Add => terms_of_multi(e.args[0], by, mut f) && terms_of_multi(e.args[1], by, mut f),
+        .Mul => if double_of(e.args[1]) is .Some(x) { x > 0.0 && terms_of_multi(e.args[0], by * x, mut f) } else if double_of(e.args[0]) is .Some(x) { x > 0.0 && terms_of_multi(e.args[1], by * x, mut f) } else { false },
         .Null | .Case if e.op == .Null || (e.args.len() == 3 && e.args[0].op == .IsNull) => {
             let columns: Vec<u64> = []
             if !null_with(e, mut columns) { return false }
             f.empty.push(move columns)
             true
         }
-        .Case if e.args.len() == 3 && e.args[0].op == .Eq => double_of(e.args[1]) == .Some(0.0) && double_of(e.args[0].args[1]) == .Some(0.0) && take_multi_term(e.args[0].args[0], e.args[2], mut f),
+        .Case if e.args.len() == 3 && e.args[0].op == .Eq => double_of(e.args[1]) == .Some(0.0) && double_of(e.args[0].args[1]) == .Some(0.0) && take_multi_term(e.args[0].args[0], e.args[2], by, mut f),
         _ => false,
     }
 }
 
-/// Parses one `bm25f` term `weight - weight / (1 + tf / norm)`.
-priv fn take_multi_term(tf_ex: exec.Ex, e: exec.Ex, mut f: MultiFormula) -> bool {
+/// Parses one `bm25f` term, `by` times `weight - weight / (1 + tf / norm)`.
+priv fn take_multi_term(tf_ex: exec.Ex, e: exec.Ex, by: f64, mut f: MultiFormula) -> bool {
     if e.op != .Sub || e.args[1].op != .Div || e.args[1].args[1].op != .Add { return false }
     let share: view exec.Ex = e.args[1].args[1]
     let (weight, again): (Option<f64>, Option<f64>) = (double_of(e.args[0]), double_of(e.args[1].args[0]))
@@ -279,7 +476,8 @@ priv fn take_multi_term(tf_ex: exec.Ex, e: exec.Ex, mut f: MultiFormula) -> bool
     let norm: view exec.Ex = share.args[1].args[1]
     if norm.op != .Add || norm.args[1].op != .Mul { return false }
     let (.Some(w), .Some(base), .Some(slope)) = (weight, double_of(norm.args[0]), double_of(norm.args[1].args[1])) else { return false }
-    if !(w > 0.0 && base > 0.0 && slope >= 0.0) || !std.f64.is_finite(w) || !std.f64.is_finite(slope) { return false }
+    let all: f64 = w * by
+    if !(all > 0.0 && base > 0.0 && slope >= 0.0) || !std.f64.is_finite(all) || !std.f64.is_finite(slope) { return false }
     let len_cols: Vec<(u64, f64)> = []
     let no_word: Option<Vec<u8>> = .None
     if !collect_weighed(norm.args[1].args[0], mut no_word, false, mut len_cols) || len_cols.len() == 0 { return false }
@@ -291,8 +489,8 @@ priv fn take_multi_term(tf_ex: exec.Ex, e: exec.Ex, mut f: MultiFormula) -> bool
     f.cols = move len_cols
     f.base = base
     f.slope = slope
-    for k in 0..f.terms.len() { if f.terms[k].0 == term { f.terms[k].1 += w; return true } }
-    f.terms.push((move term, w))
+    for k in 0..f.terms.len() { if f.terms[k].0 == term { f.terms[k].1 += all; return true } }
+    f.terms.push((move term, all))
     true
 }
 

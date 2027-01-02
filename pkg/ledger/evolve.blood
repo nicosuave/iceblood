@@ -16,14 +16,16 @@ pub enum Edit {
     /// `props` are properties that name the column, as they are then.
     Rename { name: str, to: str, props: Vec<(str, str)> = [] }
     /// `typ` as metadata names it.
-    Retype { name: str, typ: str }
+    /// `props` come and `gone` go with it: the collation and the declared type of the column.
+    Retype { name: str, typ: str, props: Vec<(str, str)> = [], gone: Vec<str> = [] }
     /// Puts column `by` where `name` is, under its name, and takes `name` out. The caller knows that `by` has a value wherever one is
     /// required.
     Replace { name: str, by: str }
     /// Whoever asks for a value in every row must know that all have one.
     Require { name: str, required: bool }
-    /// What new rows get that don't say, as JSON, or empty for null.
-    Default { name: str, value: str }
+    /// What new rows get that don't say, as JSON, or empty for null. Defaults that the schema has no place for are properties, of which
+    /// `props` come and `gone` go with it.
+    Default { name: str, value: str, props: Vec<(str, str)> = [], gone: Vec<str> = [] }
     /// What a comment says about the column, or empty for none.
     Doc { name: str, text: str }
     SetProps { items: Vec<(str, str)> }
@@ -35,20 +37,33 @@ pub enum Edit {
     PartFields { drop: Vec<NewPart>, add: Vec<NewPart> }
 }
 
-/// Makes the change on top of the newest version, again if other writers get in between. With `pinned` it only
-/// holds for the snapshot that `o` has, and is a conflict otherwise.
-pub fn evolve(mut o: Open, e: Edit, pinned: bool, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
-    let was: Option<i64> = snapshot_id(o)
+/// What a change was worked out from besides its edit, and what therefore has to be as it was when it is committed.
+@derive(Copy, Eq, Show)
+pub enum Grounds {
+    Nothing
+    /// The columns.
+    Columns
+    /// The columns and the rows, as for SET NOT NULL.
+    Rows
+    /// All of the metadata, such as the constraints, indexes, partitions and order that name a column which is to go.
+    Table
+}
+
+/// Makes the change on top of the newest version, again if other writers get in between. It is a conflict if they changed what `on` says.
+pub fn evolve(mut o: Open, e: Edit, on: Grounds, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let (was, columns): (Option<i64>, i64) = (snapshot_id(o), schema_id(o))
+    let branches: Vec<Ref> = if on == .Rows { [r.clone() for r in o.refs()? if r.branch && r.name != "main"] } else { [] }
     let last: LedgerError = .Conflict { name: o.name.clone() }
-    for k in 0..COMMIT_TRIES {
+    for k in 0..(if on == .Table { 1 } else { COMMIT_TRIES }) {
         if k > 0 {
             wait_turn()?
             o = o.again(mut cat, pool)?
-            if pinned && snapshot_id(o) != was { fail .Conflict { name: o.name.clone() } }
+            if on != .Nothing && schema_id(o) != columns || on == .Rows && (snapshot_id(o) != was || [r.clone() for r in o.refs()? if r.branch && r.name != "main"] != branches) { fail .Conflict { name: o.name.clone() } }
         }
         let (needs_, us) = edit_table(o, e)?
         if us.len() == 0 { return }
-        if pinned { needs_.push(.Main { snapshot: was }) }
+        for n in needs_on(on, o) { if !needs_.contains(n) { needs_.push(n.clone()) } }
+        for r in branches { needs_.push(.At { ref: r.name.clone(), snapshot: .Some(r.snapshot) }) }
         let done: Result<(), LedgerError> = try commit(mut o, needs_, us, mut cat, pool)
         match done {
             .Ok(_) => return,
@@ -57,6 +72,16 @@ pub fn evolve(mut o: Open, e: Edit, pinned: bool, mut cat: Vec<catalog.Catalog>,
         }
     }
     fail last
+}
+
+/// What a commit on these grounds requires. There is no requirement about properties, but ADD CONSTRAINT, which is one, makes a snapshot in a
+/// catalog.
+priv fn needs_on(g: Grounds, o: Open) -> Vec<Need> {
+    let out: Vec<Need> = []
+    if g != .Nothing { out.push(.Schema { id: schema_id(o) }) }
+    if g is .Rows | .Table { out.push(.Main { snapshot: snapshot_id(o) }) }
+    if g == .Table { out.append_cloned([Need.Spec { id: o.spec_id().to_i64() }, .Order { id: o.doc.long("default-sort-order-id") ?? 0 }]) }
+    out
 }
 
 /// What the change needs and does. Nothing, if the table is like that already.
@@ -106,10 +131,16 @@ priv fn editing(o: Open, e: Edit) -> (Vec<Need>, Vec<Update>) fails { LedgerErro
     let path: Vec<str> = path_of(s, match e { .Add { column } => column.name.clone(), .Drop { name, .. } | .Rename { name, .. } | .Retype { name, .. } | .Require { name, .. } | .Default { name, .. } | .Doc { name, .. } | .Replace { name, .. } => name.clone(), _ => "" }, e is .Add { .. })?
     let x = Editor { o: o.clone(), e: e.clone(), next: last + 1 }
     let made: str = x.in_struct(s, path)?
-    if made == s.encode() { return ([], []) }
     let d: Doc = Doc.parse(made)?
-    let gone: Vec<str> = if e is .Drop { props, .. } { props.clone() } else { [] }
-    let named: Vec<(str, str)> = if e is .Rename { props, .. } { props.clone() } else { [] }
+    let ps: Doc = o.doc.object("properties")?
+    let gone: Vec<str> = match e { .Drop { props, .. } => props.clone(), .Default { gone, .. } | .Retype { gone, .. } => [k.clone() for k in gone if ps.get(k) is .Some(_)], _ => [] }
+    let named: Vec<(str, str)> = match e { .Rename { props, .. } => props.clone(), .Default { props, .. } | .Retype { props, .. } => [(k.clone(), v.clone()) for (k, v) in props if ps.text(k) != .Some(v.clone())], _ => [] }
+    if made == s.encode() {
+        if !(e is .Default { .. } | .Retype { .. }) || gone.len() + named.len() == 0 { return ([], []) }
+        let only: Vec<Update> = if gone.len() > 0 { [.RemoveProps { keys: gone }] } else { [] }
+        if named.len() > 0 { only.push(.SetProps { items: named }) }
+        return ([.Schema { id: now }], move only)
+    }
     // Columns that an earlier schema had are that schema again, as in Iceberg. A catalog would add nothing then, and
     // refuse to pick what was added last.
     if x.next - 1 == last {
@@ -141,7 +172,10 @@ priv fn editing(o: Open, e: Edit) -> (Vec<Need>, Vec<Update>) fails { LedgerErro
     }
     if gone.len() > 0 { out.push(.RemoveProps { keys: gone }) }
     if named.len() > 0 { out.push(.SetProps { items: named }) }
-    ([.Schema { id: now }, .LastField { id: last.to_i64() }], move out)
+    let asks: Vec<Need> = [.Schema { id: now }, .LastField { id: last.to_i64() }]
+    // It is only possible as long as there are no rows, see [[Editor.in_struct]].
+    if e is .Add { column } && column.required && column.initial.len() == 0 { asks.push(.Main { snapshot: snapshot_id(o) }) }
+    (move asks, move out)
 }
 
 /// A schema without its id, written one way whatever order and spaces its writer likes.
@@ -271,7 +305,8 @@ priv fn Editor.in_struct(mut x: Editor, s: Doc, path: Vec<str>) -> str fails { L
         x.free_name(path[0])?
         let c: NewColumn = column.clone()
         c.name = path[0].clone()
-        if c.required && c.initial.len() == 0 && x.o.table.snapshot is .Some(_) { fail wrong("rows that are there already would have no value in ${c.name}, so it needs a DEFAULT to be NOT NULL") }
+        // Those of a branch count as well: it has the same columns.
+        if c.required && c.initial.len() == 0 && (x.o.table.snapshot is .Some(_) || x.o.refs()?.any(|r: Ref| -> bool { r.branch })) { fail wrong("rows that are there already would have no value in ${c.name}, so it needs a DEFAULT to be NOT NULL") }
         if (c.initial.len() > 0 || c.write.len() > 0) && x.o.table.version < 3 { fail wrong("defaults need a table of format version 3, which ALTER TABLE .. SET ('format-version' = '3') makes of this one") }
         let id: i32 = x.next
         x.next += 1
