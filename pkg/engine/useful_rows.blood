@@ -1,0 +1,109 @@
+/// Rows that can't help their group pass the filter on its aggregates, left out before they are grouped: with
+/// `HAVING max(ts) >= DATE '2026-09-20'` the rows before that day, and with `HAVING count(*) FILTER (WHERE kind = 'refund') > 0` all but refunds.
+/// The condition becomes a filter of the scan, which skips files and row groups by it. The filter on the groups stays.
+///
+/// It takes two things. Each aggregate has to come out the same without those rows wherever the group passes, so a plain `count(*)` rules it out.
+/// And a group that passes has to have one of the rows that stay, or it would be missing.
+///
+/// StarRocks (`PushDownAggFunPredicateRule`) and Doris (`MaxMinFilterPushDown`) do this for a single MIN or MAX. DuckDB 2.0.1 doesn't.
+namespace engine
+
+/// More conditions than this are likely to leave most rows.
+priv const MOST_USES: u64 = 4
+
+/// Has the groupings of `s` read every row, for `--without useful-rows`.
+priv fn keep_useless(mut s: Statement) {
+    let t = EveryRow {}
+    if t.node(s.plan) is .Some(q) { s.plan = move q }
+    for q in mut s.params { if t.node(q.plan) is .Some(r) { q.plan = move r } }
+    for p in mut s.shared { if t.node(p) is .Some(r) { p = move r } }
+}
+
+@derive(Copy)
+priv struct EveryRow {}
+
+impl PlanTransform for EveryRow {
+    fn node(mut t: Self, p: Plan) -> Option<Plan> {
+        let q: Plan = transform_inputs(p, mut t) ?? p.clone()
+        if q is .Aggregate { input, agg } { return .Some(.Aggregate { input: input.clone(), agg: AggInfo { every_row: true, ..agg.clone() } }) }
+        .Some(move q)
+    }
+}
+
+/// The condition for the rows of `agg` that matter to groups for which all of `having` hold, if it leaves any out.
+priv fn useful_rows(agg: AggInfo, having: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Option<exec.Ex> {
+    if agg.every_row || agg.keys.len() == 0 || agg.sets.len() > 0 || agg.aggs.len() == 0 || having.len() == 0 { return .None }
+    let uses: Vec<exec.Ex> = []
+    let sure: bool = false
+    for a in agg.aggs {
+        let (one, needed): (exec.Ex, bool) = use_of(a, having, columns)?
+        sure = sure || needed
+        if !uses.contains(one) { uses.push(move one) }
+    }
+    if !sure || uses.len() > MOST_USES { return .None }
+    let out: exec.Ex = exec.Ex.truth(false)
+    for e in uses { out = either(move out, e.clone()) }
+    if out.is_const() { .None } else { .Some(move out) }
+}
+
+/// Which rows `a` needs, and whether a group that passes has one of them. None if it may need every row.
+priv fn use_of(given: exec.Agg, having: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Option<(exec.Ex, bool)> {
+    if given.kind is .First | .Extension(_) { return .None }
+    let a: exec.Agg = case_to_filter(given) ?? given.clone()
+    let all: Vec<exec.Ex> = a.filter.clone()
+    let needed: bool = false
+    if a.kind == .Sum && !a.distinct && a.arg[0].op == .Case {
+        // `sum(CASE WHEN c THEN 1 ELSE 0 END)`: without other rows it is null instead of 0, which has to fail as well.
+        let e: view exec.Ex = a.arg[0]
+        if e.args.len() != 3 || !is_zero(e.args[2]) || can_fail(e.args[1]) || e.args[1].draws() || !having.any(|h: exec.Ex| -> bool { asks_above_zero(h, a.id) }) { return .None }
+        e.args[0].conjuncts(mut all)
+        needed = true
+    } else if a.kind == .Count {
+        needed = having.any(|h: exec.Ex| -> bool { asks_above_zero(h, a.id) })
+    } else if a.kind is .Min | .Max && a.arg[0].typ == .Bool {
+        // `bool_or(p)`, and `NOT bool_and(p)`.
+        for h in having {
+            if a.kind == .Max && h.op == .Col && h.v.to_u64() == a.id { all.push(a.arg[0].clone()) }
+            else if a.kind == .Min && h.op == .Not && h.args[0].op == .Col && h.args[0].v.to_u64() == a.id { all.push(negate(a.arg[0].clone())) }
+            else { continue }
+            needed = true
+        }
+    } else if a.kind is .Min | .Max && columns[a.id].typ == a.arg[0].typ && orders_plainly(a.arg[0].typ) {
+        for h in having {
+            let b: Option<exec.Ex> = bound_on(h, a)
+            if b is .Some(x) {
+                all.push(x.clone())
+                needed = true
+            }
+        }
+    }
+    if all.len() == 0 || all.any(|e: exec.Ex| -> bool { can_fail(e) || e.draws() }) { return .None }
+    .Some((exec.Ex.all(move all), needed))
+}
+
+priv fn is_zero(e: exec.Ex) -> bool { e.op == .Const && e.v == 0 && e.s.len() == 0 && (e.typ.is_whole() || e.typ is .Decimal { .. }) }
+
+/// Whether MIN and MAX of the type go by the same order as `<`.
+priv fn orders_plainly(t: exec.Type) -> bool { t.is_whole() || t is .Decimal { .. } | .Date | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Time | .Double | .Single | .Text }
+
+/// Whether `h` fails where column `id` is null, zero or less.
+priv fn asks_above_zero(h: exec.Ex, id: u64) -> bool {
+    if !(h.op is .Eq | .Less | .LessEq) { return false }
+    let (low, high): (view exec.Ex, view exec.Ex) = if h.op == .Eq && h.args[0].op == .Col { (h.args[1], h.args[0]) } else { (h.args[0], h.args[1]) }
+    if high.op != .Col || high.v.to_u64() != id || low.op != .Const || low.s.len() > 0 || !(low.typ.is_whole() || low.typ is .Decimal { .. }) { return false }
+    low.v > 0 || low.v == 0 && h.op == .Less
+}
+
+/// What `h` asks of a MIN or MAX, asked of its argument: `max(x) >= 5` needs rows with `x >= 5`. `max(x) = 5` does too, as a greater one
+/// would change it.
+priv fn bound_on(h: exec.Ex, a: exec.Agg) -> Option<exec.Ex> {
+    if !(h.op is .Eq | .Less | .LessEq) { return .None }
+    let first: bool = h.args[0].op == .Col && h.args[0].v.to_u64() == a.id
+    if !first && !(h.args[1].op == .Col && h.args[1].v.to_u64() == a.id) { return .None }
+    let c: view exec.Ex = if first { h.args[1] } else { h.args[0] }
+    if c.op != .Const || c.typ != a.arg[0].typ { return .None }
+    // `max(x) < 5` is met by rows of any size: another of the group can be too large.
+    if h.op != .Eq && first != (a.kind == .Min) { return .None }
+    let op: exec.Op = if h.op == .Eq { .LessEq } else { h.op }
+    .Some(if a.kind == .Min { exec.Ex.call2(op, .Bool, a.arg[0].clone(), c.to_owned()) } else { exec.Ex.call2(op, .Bool, c.to_owned(), a.arg[0].clone()) })
+}
