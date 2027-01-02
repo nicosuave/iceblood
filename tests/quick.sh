@@ -305,6 +305,7 @@ oracles/check.py 1 12
 reals/check.py 1 60
 reals/signed_zero.py 1 40
 functions/column_parts.py 1 12
+functions/copy_arrow.py 1 24
 functions/type_pairs.py 10
 functions/in_between.py 3 300
 functions/nested_calls.py 1 1000
