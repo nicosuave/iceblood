@@ -244,6 +244,16 @@ typedef struct {
 } rsf_rg_slot;
 
 typedef struct {
+    uint64_t g;
+    uint8_t *rg_buf;
+    uint64_t rg_len;
+    uint32_t *sel;
+    uint32_t n_sel;
+    uint32_t pos;
+    int all_rows;
+} rsf_worker_cur;
+
+typedef struct {
     rsf_job_hdr hdr;
     rsf_open_job *parent;
     pthread_mutex_t mu;
@@ -267,6 +277,7 @@ typedef struct {
     uint64_t inflight_count;
     rsf_rg_slot *slots; /* parent->num_groups entries */
     uint64_t *id_to_group; /* maps req_id -> group idx (allocated parent->num_groups + 1) */
+    rsf_worker_cur *wcur; /* max_workers entries */
 } rsf_scan_job;
 
 /* ---- ArrowSchema / ArrowArray release wrappers ---- */
@@ -1180,17 +1191,18 @@ static int build_arrow_col(rsf_ext_state *ext, const rsf_col_def *cd, const rsf_
     return 1;
 }
 
-/* ---- Flat column builder (zero-copy into rg_buf when all rows selected!) ---- */
+/* ---- Flat column builder (zero-copy into rg_buf when contiguous slice selected!) ---- */
 static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_t n_rows,
-                          const uint32_t *sel, uint32_t n_sel, int all_rows, uint64_t dict_id,
+                          const uint32_t *sel, uint32_t start_row, uint32_t n_sel, int all_rows, uint64_t dict_id,
                           int bad, rsf_batch_owner *bo, ib_rs_batch_col *out_col) {
+    int contig_zc = all_rows && (!cv->valid || (start_row % 8u == 0));
     if (cd->tag == T_INT64 || cd->tag == T_FLOAT64) {
         out_col->kind = cd->tag == T_INT64 ? IB_RS_COL_INT64 : IB_RS_COL_DOUBLE;
-        if (all_rows) {
-            out_col->valid = cv->valid;
-            out_col->valid_len = cv->valid ? (n_rows + 7u) / 8u : 0;
-            out_col->values = cv->body;
-            out_col->values_len = n_rows;
+        if (contig_zc) {
+            out_col->valid = cv->valid ? cv->valid + (start_row / 8u) : NULL;
+            out_col->valid_len = cv->valid ? (n_sel + 7u) / 8u : 0;
+            out_col->values = cv->body + (size_t)start_row * 8u;
+            out_col->values_len = n_sel;
             return 1;
         }
         uint8_t *bm = NULL;
@@ -1209,7 +1221,7 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
     }
     if (cd->tag == T_UTF8 || cd->tag == T_BINARY) {
         out_col->kind = IB_RS_COL_STRING;
-        if (all_rows && bad != BAD_OFFSETS_FLAT) {
+        if (all_rows && start_row == 0 && n_sel == n_rows && bad != BAD_OFFSETS_FLAT) {
             const uint32_t *offs = (const uint32_t *)cv->body;
             uint32_t end_off = rd_u32(cv->body + (size_t)n_rows * 4u);
             out_col->valid = cv->valid;
@@ -1263,15 +1275,15 @@ static int build_flat_col(const rsf_col_def *cd, const rsf_col_view *cv, uint32_
         const uint8_t *dbytes = doff_p + (size_t)(dlen + 1u) * 4u;
         const uint8_t *codes_p = dbytes + dbytes_len;
 
-        if (all_rows && bad != BAD_DICT_CODE_FLAT) {
-            out_col->valid = cv->valid;
-            out_col->valid_len = cv->valid ? (n_rows + 7u) / 8u : 0;
+        if (contig_zc && bad != BAD_DICT_CODE_FLAT) {
+            out_col->valid = cv->valid ? cv->valid + (start_row / 8u) : NULL;
+            out_col->valid_len = cv->valid ? (n_sel + 7u) / 8u : 0;
             out_col->offsets = (const uint32_t *)doff_p;
             out_col->offsets_len = (uint64_t)dlen + 1u;
             out_col->bytes = dbytes;
             out_col->bytes_len = dbytes_len;
-            out_col->codes = (const uint32_t *)codes_p;
-            out_col->codes_len = n_rows;
+            out_col->codes = (const uint32_t *)(codes_p + (size_t)start_row * 4u);
+            out_col->codes_len = n_sel;
             out_col->dict_id = dict_id;
             return 1;
         }
@@ -1381,12 +1393,13 @@ static int32_t cb_open(void *user, const ib_rs_host *host,
                        uint64_t opt_count, const ib_rs_option *options,
                        void **job_out, char *error) {
     rsf_ext_state *ext = (rsf_ext_state *)user;
+    (void)host;
     if (url_count == 0) { set_err(error, "rsf: at least one url required"); return 0; }
 
     int mode = MODE_AUTO;
     int fmode = FMODE_EXACT;
     int bad = BAD_NONE;
-    uint32_t batch_rows = host && host->batch_rows > 0 ? (uint32_t)host->batch_rows : 1024u;
+    uint32_t batch_rows = 0; /* 0 = whole row group; > 0 slices each row group into batch_rows chunks */
 
     for (uint64_t i = 0; i < opt_count; i++) {
         if (opt_eq(options[i].key, "mode")) {
@@ -1645,6 +1658,7 @@ static int32_t cb_scan(void *table_job, const ib_rs_scan_request *req,
     s->next_req_id = 1;
     s->slots = (rsf_rg_slot *)calloc(parent->num_groups ? (size_t)parent->num_groups : 1u, sizeof(rsf_rg_slot));
     s->id_to_group = (uint64_t *)calloc(parent->num_groups + 2u, sizeof(uint64_t));
+    s->wcur = (rsf_worker_cur *)calloc(s->max_workers ? (size_t)s->max_workers : 1u, sizeof(rsf_worker_cur));
     for (uint64_t g = 0; g < parent->num_groups; g++) {
         if (parent->fmode != FMODE_REFUSE && !rg_may_match_filters(&parent->groups[g], parent, s->n_filters, s->filters)) {
             s->slots[g].state = RG_DONE; /* pruned whole row group */
@@ -1676,134 +1690,192 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
         return IB_RS_STEP_WAIT;
     }
 
-    /* Claim a ready row group or queue more reads. */
+    rsf_worker_cur *wc = (worker < s->max_workers) ? &s->wcur[worker] : &s->wcur[0];
     uint64_t claimed_g = UINT64_MAX;
     uint8_t *rg_buf = NULL;
     uint64_t rg_len = 0;
-    int all_done = 0;
-    int queued_any = 0;
+    uint32_t *sel = NULL;
+    uint32_t n_sel = 0;
+    uint32_t slice_start = 0;
+    uint32_t slice_n = 0;
+    int all_rows = 1;
+    int free_rg_on_release = 1;
 
-    pthread_mutex_lock(&s->mu);
-    if (s->has_io_err) {
-        set_err(error, s->io_err);
-        pthread_mutex_unlock(&s->mu);
-        return IB_RS_STEP_ERROR;
-    }
-    if (s->cancelled) {
-        pthread_mutex_unlock(&s->mu);
-        return IB_RS_STEP_DONE;
-    }
-    if (s->has_limit && atomic_load(&s->emitted_rows) >= s->limit) {
-        pthread_mutex_unlock(&s->mu);
-        return IB_RS_STEP_DONE;
-    }
+    if (wc->rg_buf != NULL && wc->pos < wc->n_sel) {
+        claimed_g = wc->g;
+        rg_buf = wc->rg_buf;
+        rg_len = wc->rg_len;
+        all_rows = wc->all_rows;
+        slice_start = wc->pos;
+        uint32_t rem = wc->n_sel - wc->pos;
+        slice_n = (parent->batch_rows > 0 && rem > parent->batch_rows) ? parent->batch_rows : rem;
+        wc->pos += slice_n;
+        sel = wc->sel ? (wc->sel + slice_start) : NULL;
+        n_sel = slice_n;
+        if (wc->pos >= wc->n_sel) {
+            /* Last slice of this row group: hand rg_buf ownership to batch release. */
+            free_rg_on_release = 1;
+            wc->rg_buf = NULL;
+            wc->rg_len = 0;
+            wc->n_sel = 0;
+            wc->pos = 0;
+        } else {
+            free_rg_on_release = 0;
+        }
+    } else {
+        /* Claim a ready row group or queue more reads. */
+        int all_done = 0;
+        int queued_any = 0;
 
-    /* Prefetch up to max_workers * 2 row groups into RG_QUEUED */
-    uint64_t prefetch_target = (uint64_t)s->max_workers * 2u;
-    if (prefetch_target < 2) prefetch_target = 2;
-    uint64_t active = 0;
-    for (uint64_t g = 0; g < parent->num_groups; g++) {
-        if (s->slots[g].state == RG_QUEUED || s->slots[g].state == RG_INFLIGHT || s->slots[g].state == RG_READY) {
-            active++;
+        pthread_mutex_lock(&s->mu);
+        if (s->has_io_err) {
+            set_err(error, s->io_err);
+            pthread_mutex_unlock(&s->mu);
+            return IB_RS_STEP_ERROR;
         }
-    }
-    while (active < prefetch_target && s->next_to_queue < parent->num_groups) {
-        uint64_t g = s->next_to_queue++;
-        if (s->slots[g].state == RG_EMPTY) {
-            s->slots[g].state = RG_QUEUED;
-            active++;
-            queued_any = 1;
+        if (s->cancelled) {
+            pthread_mutex_unlock(&s->mu);
+            return IB_RS_STEP_DONE;
         }
-    }
+        if (s->has_limit && atomic_load(&s->emitted_rows) >= s->limit) {
+            pthread_mutex_unlock(&s->mu);
+            return IB_RS_STEP_DONE;
+        }
 
-    /* Pick first READY row group */
-    for (uint64_t g = 0; g < parent->num_groups; g++) {
-        if (s->slots[g].state == RG_READY) {
-            claimed_g = g;
-            rg_buf = s->slots[g].buf;
-            rg_len = s->slots[g].buf_len;
-            s->slots[g].buf = NULL;
-            s->slots[g].buf_len = 0;
-            s->slots[g].state = RG_DONE;
-            break;
-        }
-    }
-    if (claimed_g == UINT64_MAX) {
-        all_done = 1;
+        /* Prefetch up to max_workers * 2 row groups into RG_QUEUED */
+        uint64_t prefetch_target = (uint64_t)s->max_workers * 2u;
+        if (prefetch_target < 2) prefetch_target = 2;
+        uint64_t active = 0;
         for (uint64_t g = 0; g < parent->num_groups; g++) {
-            if (s->slots[g].state != RG_DONE) { all_done = 0; break; }
+            if (s->slots[g].state == RG_QUEUED || s->slots[g].state == RG_INFLIGHT || s->slots[g].state == RG_READY) {
+                active++;
+            }
         }
-    }
-    pthread_mutex_unlock(&s->mu);
+        while (active < prefetch_target && s->next_to_queue < parent->num_groups) {
+            uint64_t g = s->next_to_queue++;
+            if (s->slots[g].state == RG_EMPTY) {
+                s->slots[g].state = RG_QUEUED;
+                active++;
+                queued_any = 1;
+            }
+        }
 
-    if (claimed_g == UINT64_MAX) {
-        if (all_done) return IB_RS_STEP_DONE;
-        return queued_any ? IB_RS_STEP_MORE : IB_RS_STEP_WAIT;
+        /* Pick first READY row group */
+        for (uint64_t g = 0; g < parent->num_groups; g++) {
+            if (s->slots[g].state == RG_READY) {
+                claimed_g = g;
+                rg_buf = s->slots[g].buf;
+                rg_len = s->slots[g].buf_len;
+                s->slots[g].buf = NULL;
+                s->slots[g].buf_len = 0;
+                s->slots[g].state = RG_DONE;
+                break;
+            }
+        }
+        if (claimed_g == UINT64_MAX) {
+            all_done = 1;
+            for (uint64_t g = 0; g < parent->num_groups; g++) {
+                if (s->slots[g].state != RG_DONE) { all_done = 0; break; }
+            }
+        }
+        pthread_mutex_unlock(&s->mu);
+
+        if (claimed_g == UINT64_MAX) {
+            if (all_done) return IB_RS_STEP_DONE;
+            return queued_any ? IB_RS_STEP_MORE : IB_RS_STEP_WAIT;
+        }
+
+        const rsf_group_def *gd = &parent->groups[claimed_g];
+        uint32_t n_rows = gd->n_rows;
+
+        /* Evaluate exact filters if active; otherwise fast-path all rows! */
+        int any_active_filter = 0;
+        if (s->exact_filters) {
+            for (uint64_t fi = 0; fi < s->n_filters; fi++) {
+                if (s->filters[fi].op != 0) { any_active_filter = 1; break; }
+            }
+        }
+
+        uint32_t *full_sel = NULL;
+        uint32_t full_n_sel = n_rows;
+        all_rows = 1;
+        if (any_active_filter) {
+            all_rows = 0;
+            full_sel = (uint32_t *)malloc((n_rows ? (size_t)n_rows : 1u) * sizeof(uint32_t));
+            rsf_col_view *fviews = (rsf_col_view *)calloc(parent->num_cols, sizeof(rsf_col_view));
+            for (uint64_t fi = 0; fi < s->n_filters; fi++) {
+                if (s->filters[fi].op == 0) continue;
+                uint32_t col = s->filters[fi].col;
+                if (!parse_col_view(rg_buf, rg_len, gd->cols[col], n_rows, &fviews[col])) {
+                    free(fviews); free(full_sel); free(rg_buf);
+                    set_err(error, "rsf: corrupt row group column");
+                    return IB_RS_STEP_ERROR;
+                }
+            }
+            full_n_sel = 0;
+            for (uint32_t r = 0; r < n_rows; r++) {
+                int keep = 1;
+                for (uint64_t fi = 0; fi < s->n_filters; fi++) {
+                    if (s->filters[fi].op == 0) continue;
+                    uint32_t col = s->filters[fi].col;
+                    if (!eval_one_filter_row(&parent->cols[col], &fviews[col], n_rows, r, &s->filters[fi])) {
+                        keep = 0;
+                        break;
+                    }
+                }
+                if (keep) full_sel[full_n_sel++] = r;
+            }
+            free(fviews);
+        }
+
+        /* Apply exact LIMIT atomically across workers */
+        if (s->has_limit && full_n_sel > 0) {
+            uint64_t prev = atomic_fetch_add(&s->emitted_rows, full_n_sel);
+            if (prev >= s->limit) {
+                full_n_sel = 0;
+            } else if (prev + full_n_sel > s->limit) {
+                full_n_sel = (uint32_t)(s->limit - prev);
+                all_rows = 0;
+            }
+        }
+        if (full_n_sel == 0) {
+            free(full_sel);
+            free(rg_buf);
+            return IB_RS_STEP_MORE;
+        }
+
+        slice_start = 0;
+        slice_n = (parent->batch_rows > 0 && full_n_sel > parent->batch_rows) ? parent->batch_rows : full_n_sel;
+        free(wc->sel);
+        wc->sel = full_sel;
+        if (slice_n < full_n_sel) {
+            wc->g = claimed_g;
+            wc->rg_buf = rg_buf;
+            wc->rg_len = rg_len;
+            wc->n_sel = full_n_sel;
+            wc->pos = slice_n;
+            wc->all_rows = all_rows;
+            free_rg_on_release = 0;
+        } else {
+            wc->rg_buf = NULL;
+            wc->rg_len = 0;
+            wc->n_sel = 0;
+            wc->pos = 0;
+            free_rg_on_release = 1;
+        }
+        sel = full_sel;
+        n_sel = slice_n;
     }
 
     const rsf_group_def *gd = &parent->groups[claimed_g];
     uint32_t n_rows = gd->n_rows;
 
-    /* Evaluate exact filters if active; otherwise fast-path all rows! */
-    int any_active_filter = 0;
-    if (s->exact_filters) {
-        for (uint64_t fi = 0; fi < s->n_filters; fi++) {
-            if (s->filters[fi].op != 0) { any_active_filter = 1; break; }
-        }
-    }
-
-    uint32_t *sel = NULL;
-    uint32_t n_sel = n_rows;
-    int all_rows = 1;
-    if (any_active_filter) {
-        all_rows = 0;
-        sel = (uint32_t *)malloc((n_rows ? (size_t)n_rows : 1u) * sizeof(uint32_t));
-        rsf_col_view *fviews = (rsf_col_view *)calloc(parent->num_cols, sizeof(rsf_col_view));
-        for (uint64_t fi = 0; fi < s->n_filters; fi++) {
-            if (s->filters[fi].op == 0) continue;
-            uint32_t col = s->filters[fi].col;
-            if (!parse_col_view(rg_buf, rg_len, gd->cols[col], n_rows, &fviews[col])) {
-                free(fviews); free(sel); free(rg_buf);
-                set_err(error, "rsf: corrupt row group column");
-                return IB_RS_STEP_ERROR;
-            }
-        }
-        n_sel = 0;
-        for (uint32_t r = 0; r < n_rows; r++) {
-            int keep = 1;
-            for (uint64_t fi = 0; fi < s->n_filters; fi++) {
-                if (s->filters[fi].op == 0) continue;
-                uint32_t col = s->filters[fi].col;
-                if (!eval_one_filter_row(&parent->cols[col], &fviews[col], n_rows, r, &s->filters[fi])) {
-                    keep = 0;
-                    break;
-                }
-            }
-            if (keep) sel[n_sel++] = r;
-        }
-        free(fviews);
-    }
-
-    /* Apply exact LIMIT atomically across workers */
-    if (s->has_limit && n_sel > 0) {
-        uint64_t prev = atomic_fetch_add(&s->emitted_rows, n_sel);
-        if (prev >= s->limit) {
-            n_sel = 0;
-        } else if (prev + n_sel > s->limit) {
-            n_sel = (uint32_t)(s->limit - prev);
-            all_rows = 0;
-        }
-    }
-    if (n_sel == 0) {
-        free(sel);
-        free(rg_buf);
-        return IB_RS_STEP_MORE;
-    }
-
+    uint32_t *temp_sel = NULL;
     if (!sel && (parent->mode == MODE_ARROW || parent->mode == MODE_MIXED || !allow_flat || !all_rows ||
                  parent->bad == BAD_OFFSETS_FLAT || parent->bad == BAD_DICT_CODE_FLAT)) {
-        sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
-        for (uint32_t i = 0; i < n_sel; i++) sel[i] = i;
+        temp_sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
+        for (uint32_t i = 0; i < n_sel; i++) temp_sel[i] = slice_start + i;
+        sel = temp_sel;
     }
 
     uint64_t bnum = atomic_fetch_add(&s->batches_out, 1);
@@ -1816,12 +1888,12 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
 
     rsf_batch_owner *bo = (rsf_batch_owner *)calloc(1, sizeof(*bo));
     bo->ext = s->hdr.ext;
-    bo->rg_buf = rg_buf;
+    bo->rg_buf = free_rg_on_release ? rg_buf : NULL;
     atomic_fetch_add(&s->hdr.ext->live_batches, 1);
 
     batch->n_rows = n_sel;
     batch->col_count = s->n_proj;
-    batch->bytes = rg_len;
+    batch->bytes = (n_rows > 0) ? ((rg_len * (uint64_t)n_sel) / (uint64_t)n_rows + 1u) : rg_len;
     batch->release = rsf_release_batch;
     batch->owner = bo;
 
@@ -1830,7 +1902,7 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
         const rsf_col_def *cd = &parent->cols[col_idx];
         rsf_col_view cv;
         if (!parse_col_view(rg_buf, rg_len, gd->cols[col_idx], n_rows, &cv)) {
-            free(sel);
+            free(temp_sel);
             set_err(error, "rsf: corrupt projected column");
             return IB_RS_STEP_ERROR;
         }
@@ -1841,24 +1913,34 @@ static int32_t cb_step_scan(void *job, uint32_t worker, uint8_t allow_flat,
             col_bad != BAD_OFFSETS_ARROW && col_bad != BAD_DICT_CODE_ARROW && col_bad != BAD_NO_BUFFERS) {
             uint64_t dict_id = 0; /* per-group dict unless shared; unique per group */
             if (cd->tag == T_DICT_UTF8) dict_id = (claimed_g + 1u) * 1000u + col_idx + 1u;
-            if (!build_flat_col(cd, &cv, n_rows, sel, n_sel, all_rows, dict_id, col_bad, bo, &batch->cols[i])) {
-                free(sel);
+            if (!sel && (cd->tag == T_UTF8 || cd->tag == T_BINARY) && (slice_start != 0 || n_sel != n_rows)) {
+                temp_sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
+                for (uint32_t k = 0; k < n_sel; k++) temp_sel[k] = slice_start + k;
+                sel = temp_sel;
+            }
+            if (!build_flat_col(cd, &cv, n_rows, sel, slice_start, n_sel, all_rows, dict_id, col_bad, bo, &batch->cols[i])) {
+                free(temp_sel);
                 set_err(error, "rsf: failed to build flat column");
                 return IB_RS_STEP_ERROR;
             }
         } else {
             if (!sel) {
-                sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
-                for (uint32_t k = 0; k < n_sel; k++) sel[k] = k;
+                temp_sel = (uint32_t *)malloc((size_t)n_sel * sizeof(uint32_t));
+                for (uint32_t k = 0; k < n_sel; k++) temp_sel[k] = slice_start + k;
+                sel = temp_sel;
             }
             if (!build_arrow_col(s->hdr.ext, cd, &cv, n_rows, sel, n_sel, col_bad, &batch->cols[i])) {
-                free(sel);
+                free(temp_sel);
                 set_err(error, "rsf: failed to build arrow column");
                 return IB_RS_STEP_ERROR;
             }
         }
     }
-    free(sel);
+    free(temp_sel);
+    if (free_rg_on_release && wc->sel) {
+        free(wc->sel);
+        wc->sel = NULL;
+    }
     return IB_RS_STEP_ROWS;
 }
 
@@ -2036,6 +2118,14 @@ static void cb_close(void *job) {
         for (uint64_t g = 0; g < s->parent->num_groups; g++) free(s->slots[g].buf);
         free(s->slots);
         free(s->id_to_group);
+        if (s->wcur) {
+            uint32_t nw = s->max_workers ? s->max_workers : 1u;
+            for (uint32_t w = 0; w < nw; w++) {
+                free(s->wcur[w].rg_buf);
+                free(s->wcur[w].sel);
+            }
+            free(s->wcur);
+        }
         pthread_mutex_destroy(&s->mu);
         free(s);
     }
