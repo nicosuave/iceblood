@@ -95,11 +95,11 @@ By expected effect on peak memory for remote Iceberg scans. Rows with a figure w
 
 | Processor | Queries | NT heap | Segment heap |
 |---|---|---|---|
-| EPYC 7763 | 306 | 1.55 | 1.26 |
+| EPYC 7763 | 307 | 1.55 | 1.26 |
 | EPYC 9V45 | 105 | 1.58 | 1.22 |
 | EPYC 9V74 | 105 | 1.58 | 1.23 |
 
-Page faults over all runs with 4 workers, on machines of each system: 38 million with the NT heap, 17 million with the segment heap, 0.45 million with glibc, which gets 2 MB pages and keeps blocks of up to 32 MB. The working sets peak 16% higher in sum than with the NT heap.
+Page faults over all runs with 4 workers, on machines of each system: 38 million with the NT heap, 17 million with the segment heap, 0.45 million with glibc, which gets 2 MB pages and keeps blocks of up to 32 MB. The working sets peak 16% higher in sum than with the NT heap. Under `--memory 500` and `1000` a sort, a grouping, a join and a window over 6 to 20 million rows stay within the limit with both, and commit up to 110 MB more at their peak with the segment heap.
 
 **macOS.** libmalloc has two allocators for large blocks, and both keep what is freed:
 

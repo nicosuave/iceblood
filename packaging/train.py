@@ -12,7 +12,6 @@ import time
 import urllib.request
 
 ROWS = 1_000_000
-WINDOWS = os.name == "nt"
 CHANGES = """
 CREATE TABLE sales AS SELECT id, customer_id, session_id, event, ts, product_id, category, price, quantity, channel, page, props FROM '{s}';
 CREATE TABLE customers AS SELECT * FROM '{c}';
@@ -44,8 +43,7 @@ SERVED = [
 
 
 def serve(iceblood, folder):
-    server = subprocess.Popen([iceblood, "serve", "--no-init", "--workers", "2", "--folder", folder, "--listen", "127.0.0.1:8479"], stderr=subprocess.DEVNULL,
-                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
+    server = subprocess.Popen([iceblood, "serve", "--no-init", "--workers", "2", "--folder", folder, "--listen", "127.0.0.1:8479"], stderr=subprocess.DEVNULL)
     try:
         for query in SERVED * 5:
             for _ in range(100):
@@ -56,8 +54,7 @@ def serve(iceblood, folder):
                 except OSError: time.sleep(0.1)
             else: sys.exit("the server didn't answer")
     finally:
-        # Ended any other way, it wouldn't write its counts. Windows sends Ctrl+C to no single process, only Ctrl+Break to a group.
-        server.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
+        server.send_signal(signal.SIGINT)
         server.wait(60)
 
 
